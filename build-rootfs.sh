@@ -301,10 +301,10 @@ EOF
   done
 
   cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-mta.conf" <<'EOF'
-d /run/elektrine 1777 root root -
+d /run/elektrine 0770 10001 10001 -
 d /run/rspamd 0755 _rspamd _rspamd -
-d /var/lib/rspamd 0750 _rspamd _rspamd -
-d /var/log/rspamd 0750 _rspamd _rspamd -
+d /var/lib/rspamd 0750 _rspamd elektrine -
+d /var/log/rspamd 0750 _rspamd elektrine -
 d /var/lib/elektrine/dkim 0750 10001 10001 -
 d /var/lib/kt-witness 0750 10001 10001 -
 EOF
@@ -342,11 +342,13 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=_rspamd
-Group=_rspamd
+Group=elektrine
+SupplementaryGroups=_rspamd
 RuntimeDirectory=rspamd
 ExecStartPre=+/bin/mkdir -p /run/elektrine /var/lib/rspamd /var/log/rspamd
-ExecStartPre=+/bin/chmod 1777 /run/elektrine
-ExecStartPre=+/bin/chown -R _rspamd:_rspamd /var/lib/rspamd /var/log/rspamd
+ExecStartPre=+/bin/chown 10001:10001 /run/elektrine
+ExecStartPre=+/bin/chmod 0770 /run/elektrine
+ExecStartPre=+/bin/chown -R _rspamd:elektrine /var/lib/rspamd /var/log/rspamd
 ExecStart=/usr/bin/rspamd -f -c /etc/rspamd/rspamd.conf
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always

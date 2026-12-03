@@ -267,6 +267,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "size=64m,mode=1777,noexec,nosuid,nodev",
             "ExecStart=/usr/local/bin/mta-outbound",
             "ExecStart=/usr/local/bin/mta-inbound",
+            "Group=elektrine",
             "Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1",
             "Environment=MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1",
             "Environment=RAM_ONLY=true",
