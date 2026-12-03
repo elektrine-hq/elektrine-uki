@@ -183,6 +183,24 @@ sanitize_env_file() {
     [[ "$key" =~ $allow_re ]] || continue
     [[ "$key" =~ $deny_re ]] && continue
 
+    # KT_WITNESS_LOGS uses `origin|base64_pubkey` entries separated by `;` (read directly
+    # by systemd EnvironmentFile=, never a shell). Validate its exact grammar before the
+    # generic metacharacter check.
+    if [[ "$key" == "KT_WITNESS_LOGS" ]]; then
+      local kt_logs_re='^[A-Za-z0-9._/-]+\|[A-Za-z0-9+/=]+(;[A-Za-z0-9._/-]+\|[A-Za-z0-9+/=]+)*$'
+      local clean_logs="$val"
+      local dq_re='^"(.*)"$'
+      local sq_re="^'(.*)'$"
+      if [[ "$clean_logs" =~ $dq_re ]]; then
+        clean_logs="${BASH_REMATCH[1]}"
+      elif [[ "$clean_logs" =~ $sq_re ]]; then
+        clean_logs="${BASH_REMATCH[1]}"
+      fi
+      [[ "$clean_logs" =~ $kt_logs_re ]] || continue
+      printf '%s=%s\n' "$key" "$clean_logs" >>"$tmp"
+      continue
+    fi
+
     # Reject shell command substitution / chaining / redirection metacharacters.
     if [[ "$val" == *'$'* || "$val" == *'`'* || "$val" == *';'* || "$val" == *'|'* || "$val" == *'&'* || "$val" == *'<'* || "$val" == *'>'* || "$val" == *'\'* ]]; then
       continue
@@ -208,7 +226,7 @@ sanitize_env_file() {
 MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_KT_VERIFY_PUBKEY_HEX|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_IDENTITY_ED25519_SEED_HEX|MTA_SEAL_ED25519_SEED_HEX|MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_ADMIN_ALLOW_NETBIRD_MESH|MONARCH_LISTEN|MONARCH_NODE_ID)$'
 MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_ADMIN_ALLOW_NETBIRD_MESH|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_ORACLE_ONLY|ELEKTRINE_HTTP_API_LISTEN)$'
 MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MANAGE_INTERFACE|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY)$'
-KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_AUTH_TOKEN|KT_WITNESS_LISTEN|KT_WITNESS_MAX_CLOCK_SKEW_SECS)$'
+KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_LISTEN)$'
 
 copy_regular_tree() {
   local src_root="$1"

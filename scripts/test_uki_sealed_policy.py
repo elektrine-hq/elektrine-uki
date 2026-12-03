@@ -142,11 +142,15 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             "KT_WITNESS_ENV_ALLOW_RE",
             "\n".join(
                 [
-                    "KT_WITNESS_ORIGIN=elektrine.com/kt",
-                    "KT_WITNESS_LISTEN=127.0.0.1:8089",
-                    # Must be stripped so disk cannot redirect witness key/state paths:
+                    "KT_WITNESS_NAME=witness-bg.elektrine.com",
+                    "KT_WITNESS_LOG_ORIGIN=elektrine.com/kt",
+                    "KT_WITNESS_LOG_PUBKEY=abcdef",
+                    "KT_WITNESS_LOGS=elektrine.com/kt|s+tj5mdFFZDIinxr/lFYDNyUyq+dhtAvB5cyPJp5Lrg=",
+                    "KT_WITNESS_LISTEN=0.0.0.0:8090",
+                    # Must be stripped so disk cannot redirect witness key/state paths or disable state:
                     "KT_WITNESS_KEY_FILE=/tmp/evil.key",
                     "KT_WITNESS_STATE_FILE=/tmp/evil.state",
+                    "KT_WITNESS_EPHEMERAL_STATE=1",
                 ]
             )
             + "\n",
@@ -154,8 +158,11 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
         self.assertEqual(
             kt,
             {
-                "KT_WITNESS_ORIGIN": "elektrine.com/kt",
-                "KT_WITNESS_LISTEN": "127.0.0.1:8089",
+                "KT_WITNESS_NAME": "witness-bg.elektrine.com",
+                "KT_WITNESS_LOG_ORIGIN": "elektrine.com/kt",
+                "KT_WITNESS_LOG_PUBKEY": "abcdef",
+                "KT_WITNESS_LOGS": "elektrine.com/kt|s+tj5mdFFZDIinxr/lFYDNyUyq+dhtAvB5cyPJp5Lrg=",
+                "KT_WITNESS_LISTEN": "0.0.0.0:8090",
             },
         )
 
