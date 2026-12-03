@@ -3,7 +3,7 @@
 # from a read-only, noexec disk partition into the measured RAM rootfs at boot.
 set -euo pipefail
 
-MOUNT_DIR="${ELEKTRINE_DATA_MOUNT:-/mnt/data}"
+MOUNT_DIR="${ELEKTRINE_DATA_MOUNT:-/run/elektrine-data}"
 MOUNTED_BY_US=0
 MOUNTED_DEV=""
 
@@ -36,7 +36,10 @@ mount_data_device() {
     return 0
   fi
 
-  mkdir -p "$MOUNT_DIR"
+  if ! mkdir -p "$MOUNT_DIR"; then
+    echo "elektrine-uki-mount-data: ERROR failed to create mount dir ${MOUNT_DIR}" >&2
+    return 1
+  fi
 
   if [[ -n "${ELEKTRINE_DATA_DEV:-}" && -b "${ELEKTRINE_DATA_DEV}" ]]; then
     if mount_ro "$ELEKTRINE_DATA_DEV" "$MOUNT_DIR"; then

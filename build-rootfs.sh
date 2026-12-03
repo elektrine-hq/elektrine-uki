@@ -117,6 +117,7 @@ install -d -m 0755 \
   "${ROOTFS}/etc/systemd/system/multi-user.target.wants" \
   "${ROOTFS}/etc/systemd/system/timers.target.wants" \
   "${ROOTFS}/opt/elektrine/certs" \
+  "${ROOTFS}/mnt/data" \
   "${ROOTFS}/var/lib/elektrine-pull-agent"
 
 install -m 0755 "$MAID_BIN" "${ROOTFS}/usr/local/bin/maid-node"
@@ -590,7 +591,8 @@ set -uo pipefail
   ip route 2>/dev/null | head -n 4 || true
   echo "--- units ---"
   for u in systemd-networkd ssh netbird elektrine-mta-inbound; do
-    printf '%s=%s ' "$u" "$(systemctl is-active "$u" 2>/dev/null || echo unknown)"
+    state="$(systemctl is-active "$u" 2>/dev/null || true)"
+    printf '%s=%s ' "$u" "${state:-unknown}"
   done
   echo ""
   echo "============================"
