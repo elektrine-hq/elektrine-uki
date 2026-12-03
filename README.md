@@ -93,7 +93,11 @@ overlays, and unmounts before services start:
    confirm `elektrine-rspamd`, `elektrine-mta-outbound`, `elektrine-mta-inbound`,
    `elektrine-monarch`, `elektrine-kt-witness`, `elektrine-maid-agent`, and
    `netbird` are active, and re-unseal Monarch Node 1.
-4. Pin the verified `sev_snp_measurement` digest in `.env.production` (for example
-   `SEV_SNP_UKI_MEASUREMENTS=uki-mx-<ver>:<96-hex>`) to display the `Measured Boot UKI`
-   badge linking directly to that GitHub Release on `/transparency` and in the
-   attestation JSON feeds.
+4. Add the verified `sev_snp_measurement` digest to
+   `apps/elektrine/priv/security/uki_measurements.json` (optionally detach-signing
+   it with your canary PGP key via
+   `gpg --armor --detach-sign apps/elektrine/priv/security/uki_measurements.json`),
+   or override via `SEV_SNP_UKI_MEASUREMENTS=uki-mx-<ver>:<96-hex>` in
+   `.env.production`, to display the `Measured Boot UKI` badge linking directly to
+   that GitHub Release on `/transparency` and in the attestation JSON feeds
+   (`/api/attestations/uki-pins` and `/api/attestations/uki-pins.asc`).
