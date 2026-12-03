@@ -105,6 +105,7 @@ install -d -m 0755 \
   "${ROOTFS}/etc/nftables.d" \
   "${ROOTFS}/etc/sysctl.d" \
   "${ROOTFS}/etc/modprobe.d" \
+  "${ROOTFS}/etc/modules-load.d" \
   "${ROOTFS}/etc/systemd/coredump.conf.d" \
   "${ROOTFS}/etc/security/limits.d" \
   "${ROOTFS}/etc/systemd/journald.conf.d" \
@@ -201,6 +202,15 @@ EOF
 chmod 0644 "${ROOTFS}/etc/sysctl.d/92-elektrine-uki.conf"
 
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/modprobe-blacklist.conf" "${ROOTFS}/etc/modprobe.d/90-elektrine-blacklist.conf"
+cat > "${ROOTFS}/etc/modules-load.d/elektrine-vpn.conf" <<'EOF'
+wireguard
+nf_nat
+nft_chain_nat
+nft_masq
+xt_MASQUERADE
+xt_conntrack
+EOF
+chmod 0644 "${ROOTFS}/etc/modules-load.d/elektrine-vpn.conf"
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/no-coredump-systemd.conf" "${ROOTFS}/etc/systemd/coredump.conf.d/90-elektrine-no-coredump.conf"
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/no-coredump-limits.conf" "${ROOTFS}/etc/security/limits.d/90-elektrine-no-coredump.conf"
 install -m 0644 "${REPO_SRC}/deploy/host/etc/ssh/sshd_config.d/00-elektrine-hardening.conf" "${ROOTFS}/etc/ssh/sshd_config.d/00-elektrine-hardening.conf"
