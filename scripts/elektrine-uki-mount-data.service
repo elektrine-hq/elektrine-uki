@@ -1,0 +1,13 @@
+[Unit]
+Description=Load sanitized Elektrine config and TLS data from read-only disk
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service
+Before=systemd-networkd.service ssh.service netbird.service elektrine-rspamd.service elektrine-mta-outbound.service elektrine-mta-inbound.service elektrine-monarch.service elektrine-kt-witness.service elektrine-pull-agent.service elektrine-maid-agent.service elektrine-cert-sync.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/elektrine-uki-mount-data
+
+[Install]
+WantedBy=multi-user.target
