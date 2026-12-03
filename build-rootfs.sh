@@ -295,6 +295,8 @@ EOF
   cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-mta.conf" <<'EOF'
 d /run/elektrine 1777 root root -
 d /run/rspamd 0755 _rspamd _rspamd -
+d /var/lib/rspamd 0750 _rspamd _rspamd -
+d /var/log/rspamd 0750 _rspamd _rspamd -
 d /var/lib/elektrine/dkim 0750 10001 10001 -
 d /var/lib/kt-witness 0750 10001 10001 -
 EOF
@@ -397,7 +399,7 @@ EOF
 Description=Elektrine MTA Inbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
 ConditionPathExists=/opt/elektrine/certs/elektrine.com.fullchain.pem
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service
+After=network-online.target systemd-tmpfiles-setup.service netbird.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service
 Wants=network-online.target elektrine-rspamd.service elektrine-mta-outbound.service
 
 [Service]
