@@ -429,6 +429,9 @@ def _load_yaml_dict(text: str) -> dict:
 def parse_netplan_files(mount_dir: str) -> list[InterfaceConfig]:
     netplan_dir = os.path.join(mount_dir, "etc", "netplan")
     files = list_safe_files(netplan_dir, suffixes=(".yaml", ".yml"))
+    cidata_netcfg = os.path.join(mount_dir, "network-config")
+    if not os.path.islink(cidata_netcfg) and os.path.isfile(cidata_netcfg):
+        files.append(cidata_netcfg)
     merged: dict[str, InterfaceConfig] = {}
 
     for path in files:
@@ -437,9 +440,10 @@ def parse_netplan_files(mount_dir: str) -> list[InterfaceConfig]:
             continue
         doc = _load_yaml_dict(text)
         network = doc.get("network")
-        if not isinstance(network, dict):
-            continue
-        ethernets = network.get("ethernets")
+        if isinstance(network, dict):
+            ethernets = network.get("ethernets")
+        else:
+            ethernets = doc.get("ethernets")
         if not isinstance(ethernets, dict):
             continue
 

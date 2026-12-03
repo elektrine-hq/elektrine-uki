@@ -24,6 +24,12 @@ has_elektrine_markers() {
   return 1
 }
 
+mount_ro() {
+  local dev="$1" target="$2"
+  mount -o ro,noload,noexec,nosuid,nodev "$dev" "$target" 2>/dev/null \
+    || mount -o ro,noexec,nosuid,nodev "$dev" "$target" 2>/dev/null
+}
+
 mount_data_device() {
   if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
     MOUNTED_DEV="${MOUNTED_DEV:-$MOUNT_DIR}"
@@ -33,19 +39,21 @@ mount_data_device() {
   mkdir -p "$MOUNT_DIR"
 
   if [[ -n "${ELEKTRINE_DATA_DEV:-}" && -b "${ELEKTRINE_DATA_DEV}" ]]; then
-    mount -o ro,noexec,nosuid,nodev "$ELEKTRINE_DATA_DEV" "$MOUNT_DIR"
-    MOUNTED_BY_US=1
-    MOUNTED_DEV="$ELEKTRINE_DATA_DEV"
-    return 0
+    if mount_ro "$ELEKTRINE_DATA_DEV" "$MOUNT_DIR"; then
+      MOUNTED_BY_US=1
+      MOUNTED_DEV="$ELEKTRINE_DATA_DEV"
+      return 0
+    fi
   fi
 
   if [[ -b /dev/disk/by-label/elektrine-data ]]; then
     local label_dev=""
     label_dev="$(readlink -f /dev/disk/by-label/elektrine-data)"
-    mount -o ro,noexec,nosuid,nodev "$label_dev" "$MOUNT_DIR"
-    MOUNTED_BY_US=1
-    MOUNTED_DEV="$label_dev"
-    return 0
+    if mount_ro "$label_dev" "$MOUNT_DIR"; then
+      MOUNTED_BY_US=1
+      MOUNTED_DEV="$label_dev"
+      return 0
+    fi
   fi
 
   local -a raw_devs=(
@@ -80,7 +88,7 @@ mount_data_device() {
   done
 
   for dev in ${candidates[@]+"${candidates[@]}"}; do
-    if mount -o ro,noexec,nosuid,nodev "$dev" "$MOUNT_DIR" 2>/dev/null; then
+    if mount_ro "$dev" "$MOUNT_DIR"; then
       if has_elektrine_markers "$MOUNT_DIR"; then
         MOUNTED_BY_US=1
         MOUNTED_DEV="$dev"
@@ -91,6 +99,36 @@ mount_data_device() {
   done
 
   return 1
+}
+
+import_cidata_network() {
+  [[ -x /usr/local/libexec/elektrine-uki-import-network ]] || return 0
+
+  local -a iso_devs=()
+  if [[ -b /dev/disk/by-label/cidata ]]; then
+    iso_devs+=("$(readlink -f /dev/disk/by-label/cidata)")
+  fi
+  if [[ -b /dev/sr0 ]]; then
+    iso_devs+=(/dev/sr0)
+  fi
+
+  local cidata_mnt="" dev=""
+  cidata_mnt="$(mktemp -d /run/elektrine-cidata.XXXXXX)"
+  for dev in ${iso_devs[@]+"${iso_devs[@]}"}; do
+    [[ -b "$dev" ]] || continue
+    if mount -o ro,noexec,nosuid,nodev "$dev" "$cidata_mnt" 2>/dev/null; then
+      /usr/local/libexec/elektrine-uki-import-network "$cidata_mnt" /etc/systemd/network || true
+      umount "$cidata_mnt" 2>/dev/null || true
+      shopt -s nullglob
+      local -a found=(/etc/systemd/network/10-elektrine-disk-*.network)
+      shopt -u nullglob
+      if [[ "${#found[@]}" -gt 0 ]]; then
+        echo "elektrine-uki-mount-data: imported network from ${dev} (cidata)"
+        break
+      fi
+    fi
+  done
+  rmdir "$cidata_mnt" 2>/dev/null || true
 }
 
 # Copies strictly non-executable KEY=VALUE lines into `dest`, rejecting
@@ -192,8 +230,8 @@ copy_ssh_host_keys() {
 }
 
 main() {
-  local mod="" attempt=0 mounted=0
-  for mod in virtio_pci virtio_blk virtio_scsi sd_mod ahci nvme scsi_mod ext4 virtio_net e1000 e1000e; do
+  local mod="" attempt=0 mounted=0 status_file="/run/elektrine-uki-mount.status"
+  for mod in virtio_pci virtio_blk virtio_scsi sd_mod ahci nvme scsi_mod ext4 sr_mod cdrom isofs virtio_net e1000 e1000e; do
     modprobe -q "$mod" 2>/dev/null || true
   done
   udevadm trigger --type=subsystems --action=add 2>/dev/null || true
@@ -209,25 +247,15 @@ main() {
     udevadm settle --timeout=2 2>/dev/null || true
   done
 
+  : > "$status_file"
+  chmod 0644 "$status_file"
+
   if [[ "$mounted" -eq 1 ]]; then
     echo "elektrine-uki-mount-data: mounted ${MOUNTED_DEV} (ro)"
+    printf 'data_dev=%s\n' "$MOUNTED_DEV" >> "$status_file"
 
     if [[ -x /usr/local/libexec/elektrine-uki-import-network ]]; then
       /usr/local/libexec/elektrine-uki-import-network "${MOUNT_DIR}" /etc/systemd/network || true
-    fi
-
-    shopt -s nullglob
-    local -a imported_nets=(/etc/systemd/network/10-elektrine-disk-*.network)
-    shopt -u nullglob
-    if [[ "${#imported_nets[@]}" -gt 0 ]]; then
-      local net_file="" summary=""
-      for net_file in "${imported_nets[@]}"; do
-        summary="$(grep -E '^(Address|Gateway|DHCP)=' "$net_file" 2>/dev/null | tr '\n' ' ' || true)"
-        echo "elektrine-uki-mount-data: imported $(basename "$net_file") (${summary% })"
-      done
-      mkdir -p /etc/cloud/cloud.cfg.d
-      printf 'network: {config: disabled}\n' > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
-      chmod 0644 /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
     fi
 
     copy_ssh_host_keys
@@ -307,7 +335,32 @@ main() {
     copy_regular_tree "${MOUNT_DIR}/etc/netbird" "/etc/netbird" "0644" "root:root" "0755"
   else
     echo "elektrine-uki-mount-data: WARNING no elektrine data partition found after 15 attempts" >&2
+    printf 'data_dev=MISSING\n' >> "$status_file"
     lsblk -o NAME,FSTYPE,LABEL 2>/dev/null >&2 || true
+  fi
+
+  shopt -s nullglob
+  local -a imported_nets=(/etc/systemd/network/10-elektrine-disk-*.network)
+  shopt -u nullglob
+  if [[ "${#imported_nets[@]}" -eq 0 ]]; then
+    import_cidata_network
+    shopt -s nullglob
+    imported_nets=(/etc/systemd/network/10-elektrine-disk-*.network)
+    shopt -u nullglob
+  fi
+
+  if [[ "${#imported_nets[@]}" -gt 0 ]]; then
+    local net_file="" summary=""
+    for net_file in "${imported_nets[@]}"; do
+      summary="$(grep -E '^(Address|Gateway|DHCP)=' "$net_file" 2>/dev/null | tr '\n' ' ' || true)"
+      echo "elektrine-uki-mount-data: imported $(basename "$net_file") (${summary% })"
+      printf 'network=%s (%s)\n' "$(basename "$net_file")" "${summary% }" >> "$status_file"
+    done
+    mkdir -p /etc/cloud/cloud.cfg.d
+    printf 'network: {config: disabled}\n' > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+    chmod 0644 /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+  else
+    printf 'network=99-elektrine-dhcp.network (fallback)\n' >> "$status_file"
   fi
 
   install -d -m 0755 /run/sshd

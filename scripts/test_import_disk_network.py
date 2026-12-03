@@ -196,6 +196,32 @@ class ImportDiskNetworkTests(unittest.TestCase):
         self.assertIn("DNS=9.9.9.9", body)
         self.assertIn("DNS=208.67.222.222", body)
 
+    def test_cidata_top_level_network_config_yaml(self):
+        self._write(
+            "network-config",
+            """
+            version: 2
+            ethernets:
+              eth0:
+                addresses:
+                - "94.156.77.162/32"
+                routes:
+                - on-link: true
+                  to: "default"
+                  via: "172.16.0.1"
+                nameservers:
+                  addresses:
+                  - 9.9.9.9
+            """,
+        )
+
+        written = imp.write_network_units(self.mount_dir, self.out_dir)
+        self.assertEqual(len(written), 1)
+        body = self._read(written[0])
+        self.assertIn("Address=94.156.77.162/32", body)
+        self.assertIn("Gateway=172.16.0.1\nGatewayOnLink=yes", body)
+        self.assertIn("DNS=9.9.9.9", body)
+
 
 if __name__ == "__main__":
     unittest.main()

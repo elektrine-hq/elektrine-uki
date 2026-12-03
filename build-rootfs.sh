@@ -565,6 +565,58 @@ EOF
   ln -sf /etc/systemd/system/elektrine-cert-sync.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-cert-sync.timer"
 fi
 
+# Preserve boot diagnostics on tty1 and print non-secret UKI network/service status above login.
+mkdir -p "${ROOTFS}/etc/systemd/system/getty@tty1.service.d"
+cat > "${ROOTFS}/etc/systemd/system/getty@tty1.service.d/noclear.conf" <<'EOF'
+[Service]
+TTYVTDisallocate=no
+ExecStart=
+ExecStart=-/sbin/agetty --noclear -o '-p -- \\u' -- %I $TERM
+EOF
+chmod 0644 "${ROOTFS}/etc/systemd/system/getty@tty1.service.d/noclear.conf"
+
+cat > "${ROOTFS}/usr/local/sbin/elektrine-uki-boot-status" <<'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+{
+  echo "=== Elektrine UKI Status ==="
+  cat /etc/elektrine-uki-native 2>/dev/null || true
+  cat /run/elektrine-uki-mount.status 2>/dev/null || echo "mount_status=missing"
+  echo "--- block devices ---"
+  lsblk -nr -o NAME,FSTYPE,SIZE,LABEL 2>/dev/null || true
+  echo "--- interfaces ---"
+  ip -br addr 2>/dev/null || true
+  echo "--- routes ---"
+  ip route 2>/dev/null | head -n 4 || true
+  echo "--- units ---"
+  for u in systemd-networkd ssh netbird elektrine-mta-inbound; do
+    printf '%s=%s ' "$u" "$(systemctl is-active "$u" 2>/dev/null || echo unknown)"
+  done
+  echo ""
+  echo "============================"
+} > /etc/issue
+cat /etc/issue
+EOF
+chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-uki-boot-status"
+
+cat > "${ROOTFS}/etc/systemd/system/elektrine-uki-boot-status.service" <<'EOF'
+[Unit]
+Description=Write non-secret Elektrine UKI boot summary before login prompt
+After=elektrine-uki-mount-data.service systemd-networkd.service ssh.service
+Before=getty@tty1.service serial-getty@ttyS0.service
+
+[Service]
+Type=oneshot
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStart=/usr/local/sbin/elektrine-uki-boot-status
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-boot-status.service"
+ln -sf /etc/systemd/system/elektrine-uki-boot-status.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-uki-boot-status.service"
+
 # Create linuxuser with passwordless sudo for SSH admin access.
 chroot "$ROOTFS" /usr/sbin/useradd -m -s /bin/bash -G sudo linuxuser || true
 printf 'linuxuser ALL=(ALL) NOPASSWD:ALL\n' > "${ROOTFS}/etc/sudoers.d/linuxuser"
