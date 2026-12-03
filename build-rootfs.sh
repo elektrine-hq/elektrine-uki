@@ -113,6 +113,7 @@ install -d -m 0755 \
   "${ROOTFS}/etc/tmpfiles.d" \
   "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d" \
   "${ROOTFS}/etc/systemd/system/elektrine-pull-agent.service.d" \
+  "${ROOTFS}/etc/systemd/system/sysinit.target.wants" \
   "${ROOTFS}/etc/systemd/system/multi-user.target.wants" \
   "${ROOTFS}/etc/systemd/system/timers.target.wants" \
   "${ROOTFS}/opt/elektrine/certs" \
@@ -228,7 +229,7 @@ ConditionPathExists=/etc/elektrine-maid-agent.env
 After=elektrine-uki-mount-data.service
 EOF
 
-ln -sf /etc/systemd/system/elektrine-uki-mount-data.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-uki-mount-data.service"
+ln -sf /etc/systemd/system/elektrine-uki-mount-data.service "${ROOTFS}/etc/systemd/system/sysinit.target.wants/elektrine-uki-mount-data.service"
 ln -sf /etc/systemd/system/elektrine-firewall.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-firewall.service"
 ln -sf /etc/systemd/system/elektrine-maid-agent.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-maid-agent.service"
 chroot "$ROOTFS" systemctl enable \

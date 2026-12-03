@@ -5,6 +5,7 @@ set -euo pipefail
 
 MOUNT_DIR="${ELEKTRINE_DATA_MOUNT:-/mnt/data}"
 MOUNTED_BY_US=0
+MOUNTED_DEV=""
 
 cleanup() {
   if [[ "$MOUNTED_BY_US" -eq 1 ]] && mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
@@ -25,6 +26,7 @@ has_elektrine_markers() {
 
 mount_data_device() {
   if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
+    MOUNTED_DEV="${MOUNTED_DEV:-$MOUNT_DIR}"
     return 0
   fi
 
@@ -33,12 +35,16 @@ mount_data_device() {
   if [[ -n "${ELEKTRINE_DATA_DEV:-}" && -b "${ELEKTRINE_DATA_DEV}" ]]; then
     mount -o ro,noexec,nosuid,nodev "$ELEKTRINE_DATA_DEV" "$MOUNT_DIR"
     MOUNTED_BY_US=1
+    MOUNTED_DEV="$ELEKTRINE_DATA_DEV"
     return 0
   fi
 
   if [[ -b /dev/disk/by-label/elektrine-data ]]; then
-    mount -o ro,noexec,nosuid,nodev "$(readlink -f /dev/disk/by-label/elektrine-data)" "$MOUNT_DIR"
+    local label_dev=""
+    label_dev="$(readlink -f /dev/disk/by-label/elektrine-data)"
+    mount -o ro,noexec,nosuid,nodev "$label_dev" "$MOUNT_DIR"
     MOUNTED_BY_US=1
+    MOUNTED_DEV="$label_dev"
     return 0
   fi
 
@@ -77,6 +83,7 @@ mount_data_device() {
     if mount -o ro,noexec,nosuid,nodev "$dev" "$MOUNT_DIR" 2>/dev/null; then
       if has_elektrine_markers "$MOUNT_DIR"; then
         MOUNTED_BY_US=1
+        MOUNTED_DEV="$dev"
         return 0
       fi
       umount "$MOUNT_DIR" || true
@@ -185,9 +192,62 @@ copy_ssh_host_keys() {
 }
 
 main() {
-  udevadm settle --timeout=10 2>/dev/null || true
+  local mod="" attempt=0 mounted=0
+  for mod in virtio_pci virtio_blk virtio_scsi sd_mod ahci nvme scsi_mod ext4 virtio_net e1000 e1000e; do
+    modprobe -q "$mod" 2>/dev/null || true
+  done
+  udevadm trigger --type=subsystems --action=add 2>/dev/null || true
+  udevadm trigger --type=devices --action=add 2>/dev/null || true
+  udevadm settle --timeout=15 2>/dev/null || true
 
-  if mount_data_device; then
+  for attempt in $(seq 1 15); do
+    if mount_data_device; then
+      mounted=1
+      break
+    fi
+    sleep 1
+    udevadm settle --timeout=2 2>/dev/null || true
+  done
+
+  if [[ "$mounted" -eq 1 ]]; then
+    echo "elektrine-uki-mount-data: mounted ${MOUNTED_DEV} (ro)"
+
+    if [[ -x /usr/local/libexec/elektrine-uki-import-network ]]; then
+      /usr/local/libexec/elektrine-uki-import-network "${MOUNT_DIR}" /etc/systemd/network || true
+    fi
+
+    shopt -s nullglob
+    local -a imported_nets=(/etc/systemd/network/10-elektrine-disk-*.network)
+    shopt -u nullglob
+    if [[ "${#imported_nets[@]}" -gt 0 ]]; then
+      local net_file="" summary=""
+      for net_file in "${imported_nets[@]}"; do
+        summary="$(grep -E '^(Address|Gateway|DHCP)=' "$net_file" 2>/dev/null | tr '\n' ' ' || true)"
+        echo "elektrine-uki-mount-data: imported $(basename "$net_file") (${summary% })"
+      done
+      mkdir -p /etc/cloud/cloud.cfg.d
+      printf 'network: {config: disabled}\n' > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+      chmod 0644 /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+    fi
+
+    copy_ssh_host_keys
+
+    local keys_src="${MOUNT_DIR}/home/linuxuser/.ssh/authorized_keys"
+    local keys_dest="/home/linuxuser/.ssh/authorized_keys"
+    if [[ -f "$keys_src" && ! -L "$keys_src" && -d /home/linuxuser ]]; then
+      mkdir -p /home/linuxuser/.ssh
+      chown linuxuser:linuxuser /home/linuxuser/.ssh
+      chmod 0700 /home/linuxuser/.ssh
+      if [[ -f "$keys_dest" ]]; then
+        cat "$keys_src" >>"$keys_dest"
+        sort -u "$keys_dest" -o "$keys_dest"
+      else
+        cp "$keys_src" "$keys_dest"
+      fi
+      chown linuxuser:linuxuser "$keys_dest"
+      chmod 0600 "$keys_dest"
+    fi
+
     sanitize_env_file \
       "${MOUNT_DIR}/etc/elektrine-pull-agent/env" \
       "/etc/elektrine-pull-agent/env" \
@@ -245,28 +305,9 @@ main() {
     copy_regular_tree "${MOUNT_DIR}/var/lib/kt-witness" "/var/lib/kt-witness" "0600" "10001:10001" "0750"
     copy_regular_tree "${MOUNT_DIR}/var/lib/netbird" "/var/lib/netbird" "0600" "root:root" "0700"
     copy_regular_tree "${MOUNT_DIR}/etc/netbird" "/etc/netbird" "0644" "root:root" "0755"
-
-    copy_ssh_host_keys
-
-    if [[ -x /usr/local/libexec/elektrine-uki-import-network ]]; then
-      /usr/local/libexec/elektrine-uki-import-network "${MOUNT_DIR}" /etc/systemd/network || true
-    fi
-
-    local keys_src="${MOUNT_DIR}/home/linuxuser/.ssh/authorized_keys"
-    local keys_dest="/home/linuxuser/.ssh/authorized_keys"
-    if [[ -f "$keys_src" && ! -L "$keys_src" && -d /home/linuxuser ]]; then
-      mkdir -p /home/linuxuser/.ssh
-      chown linuxuser:linuxuser /home/linuxuser/.ssh
-      chmod 0700 /home/linuxuser/.ssh
-      if [[ -f "$keys_dest" ]]; then
-        cat "$keys_src" >>"$keys_dest"
-        sort -u "$keys_dest" -o "$keys_dest"
-      else
-        cp "$keys_src" "$keys_dest"
-      fi
-      chown linuxuser:linuxuser "$keys_dest"
-      chmod 0600 "$keys_dest"
-    fi
+  else
+    echo "elektrine-uki-mount-data: WARNING no elektrine data partition found after 15 attempts" >&2
+    lsblk -o NAME,FSTYPE,LABEL 2>/dev/null >&2 || true
   fi
 
   install -d -m 0755 /run/sshd
