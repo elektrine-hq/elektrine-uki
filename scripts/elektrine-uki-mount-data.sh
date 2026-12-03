@@ -17,10 +17,9 @@ trap cleanup EXIT
 has_elektrine_markers() {
   local root="$1"
   [[ -f "${root}/etc/elektrine-maid-agent.env" ]] && return 0
-  [[ -f "${root}/etc/elektrine-pull-agent/env" ]] && return 0
   [[ -f "${root}/opt/elektrine-mta/mta.env" ]] && return 0
   [[ -f "${root}/opt/elektrine-monarch/monarch.env" ]] && return 0
-  [[ -f "${root}/home/linuxuser/.ssh/authorized_keys" ]] && return 0
+  [[ -f "${root}/etc/elektrine-kt-witness.env" ]] && return 0
   return 1
 }
 
@@ -134,8 +133,27 @@ import_cidata_network() {
   rmdir "$cidata_mnt" 2>/dev/null || true
 }
 
+# Pin control-plane / webhook URLs strictly to elektrine.com (HTTPS) or NetBird CGNAT (100.64.0.0/10).
+is_allowed_elektrine_url() {
+  local raw="$1"
+  local dq_re='^"(.*)"$'
+  local sq_re="^'(.*)'$"
+  local elektrine_re='^https://(api\.)?elektrine\.com(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!+,;=%-]*)?$'
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+  local netbird_re="^https?://100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.${octet}\\.${octet}(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!+,;=%-]*)?$"
+  # Strip optional matching surrounding single or double quotes before validating.
+  if [[ "$raw" =~ $dq_re ]]; then
+    raw="${BASH_REMATCH[1]}"
+  elif [[ "$raw" =~ $sq_re ]]; then
+    raw="${BASH_REMATCH[1]}"
+  fi
+  [[ "$raw" =~ $elektrine_re ]] && return 0
+  [[ "$raw" =~ $netbird_re ]] && return 0
+  return 1
+}
+
 # Copies strictly non-executable KEY=VALUE lines into `dest`, rejecting
-# symlinks, non-allowlisted keys, and shell metacharacters.
+# symlinks, non-allowlisted keys, shell metacharacters, and untrusted URLs.
 sanitize_env_file() {
   local src="$1"
   local dest="$2"
@@ -170,13 +188,27 @@ sanitize_env_file() {
       continue
     fi
 
+    # Pin network endpoint URLs so an unmeasured disk cannot redirect traffic to an attacker host.
+    case "$key" in
+      CONTROL_PLANE_URL|PHOENIX_BASE_URL|MTA_WEBHOOK_URL)
+        is_allowed_elektrine_url "$val" || continue
+        ;;
+    esac
+
     printf '%s=%s\n' "$key" "$val" >>"$tmp"
   done <"$src"
 
-  chown "$owner" "$tmp"
+  if [[ -n "$owner" && "$owner" != "-" ]]; then
+    chown "$owner" "$tmp"
+  fi
   chmod "$mode" "$tmp"
   mv -f "$tmp" "$dest"
 }
+
+MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_KT_VERIFY_PUBKEY_HEX|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_IDENTITY_ED25519_SEED_HEX|MTA_SEAL_ED25519_SEED_HEX|MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_ADMIN_ALLOW_NETBIRD_MESH|MONARCH_LISTEN|MONARCH_NODE_ID)$'
+MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_ADMIN_ALLOW_NETBIRD_MESH|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_ORACLE_ONLY|ELEKTRINE_HTTP_API_LISTEN)$'
+MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MANAGE_INTERFACE|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY)$'
+KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_AUTH_TOKEN|KT_WITNESS_LISTEN|KT_WITNESS_MAX_CLOCK_SKEW_SECS)$'
 
 copy_regular_tree() {
   local src_root="$1"
@@ -215,23 +247,6 @@ copy_regular_tree() {
   done < <(find -P "$src_root" -xdev -type f ! -type l -print0)
 }
 
-copy_ssh_host_keys() {
-  local src base dest mode
-  mkdir -p /etc/ssh
-  shopt -s nullglob
-  for src in "${MOUNT_DIR}"/etc/ssh/ssh_host_*_key "${MOUNT_DIR}"/etc/ssh/ssh_host_*_key.pub; do
-    [[ -f "$src" && ! -L "$src" ]] || continue
-    base="$(basename "$src")"
-    dest="/etc/ssh/${base}"
-    mode="0600"
-    [[ "$base" == *.pub ]] && mode="0644"
-    cp "$src" "$dest"
-    chown root:root "$dest"
-    chmod "$mode" "$dest"
-  done
-  shopt -u nullglob
-}
-
 main() {
   local mod="" attempt=0 mounted=0 status_file="/run/elektrine-uki-mount.status"
   for mod in virtio_pci virtio_blk virtio_scsi sd_mod ahci nvme scsi_mod ext4 sr_mod cdrom isofs virtio_net e1000 e1000e; do
@@ -261,35 +276,11 @@ main() {
       /usr/local/libexec/elektrine-uki-import-network "${MOUNT_DIR}" /etc/systemd/network || true
     fi
 
-    copy_ssh_host_keys
-
-    local keys_src="${MOUNT_DIR}/home/linuxuser/.ssh/authorized_keys"
-    local keys_dest="/home/linuxuser/.ssh/authorized_keys"
-    if [[ -f "$keys_src" && ! -L "$keys_src" && -d /home/linuxuser ]]; then
-      mkdir -p /home/linuxuser/.ssh
-      chown linuxuser:linuxuser /home/linuxuser/.ssh
-      chmod 0700 /home/linuxuser/.ssh
-      if [[ -f "$keys_dest" ]]; then
-        cat "$keys_src" >>"$keys_dest"
-        sort -u "$keys_dest" -o "$keys_dest"
-      else
-        cp "$keys_src" "$keys_dest"
-      fi
-      chown linuxuser:linuxuser "$keys_dest"
-      chmod 0600 "$keys_dest"
-    fi
-
-    sanitize_env_file \
-      "${MOUNT_DIR}/etc/elektrine-pull-agent/env" \
-      "/etc/elektrine-pull-agent/env" \
-      "0600" "root:root" \
-      '^(ARTIFACT_PULL_TOKEN|PULL_COMPONENTS|ARTIFACT_BASE_URL)$'
-
     sanitize_env_file \
       "${MOUNT_DIR}/etc/elektrine-maid-agent.env" \
       "/etc/elektrine-maid-agent.env" \
       "0600" "root:root" \
-      '^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|CREDENTIALS_FILE|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MANAGE_INTERFACE|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|RAM_ONLY|ATTEST_INTERVAL|STATE_DIR|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY|MAID_ENV_FILE)$'
+      "$MAID_AGENT_ENV_ALLOW_RE"
 
     sanitize_env_file \
       "${MOUNT_DIR}/etc/elektrine-maid-credentials.env" \
@@ -301,21 +292,19 @@ main() {
       "${MOUNT_DIR}/opt/elektrine-mta/mta.env" \
       "/opt/elektrine-mta/mta.env" \
       "0600" "root:root" \
-      '^[A-Z][A-Z0-9_]*$' \
-      '^(PATH|LD_PRELOAD|LD_LIBRARY_PATH|IFS|BASH_ENV|ENV)$'
+      "$MTA_ENV_ALLOW_RE"
 
     sanitize_env_file \
       "${MOUNT_DIR}/opt/elektrine-monarch/monarch.env" \
       "/opt/elektrine-monarch/monarch.env" \
       "0600" "root:root" \
-      '^[A-Z][A-Z0-9_]*$' \
-      '^(PATH|LD_PRELOAD|LD_LIBRARY_PATH|IFS|BASH_ENV|ENV)$'
+      "$MONARCH_ENV_ALLOW_RE"
 
     sanitize_env_file \
       "${MOUNT_DIR}/etc/elektrine-kt-witness.env" \
       "/etc/elektrine-kt-witness.env" \
       "0600" "10001:10001" \
-      '^KT_WITNESS_[A-Z0-9_]*$'
+      "$KT_WITNESS_ENV_ALLOW_RE"
 
     copy_regular_tree "${MOUNT_DIR}/opt/elektrine/certs" "/opt/elektrine/certs" "0644" "root:root" "0755"
     shopt -s nullglob
@@ -359,17 +348,10 @@ main() {
       echo "elektrine-uki-mount-data: imported $(basename "$net_file") (${summary% })"
       printf 'network=%s (%s)\n' "$(basename "$net_file")" "${summary% }" >> "$status_file"
     done
-    mkdir -p /etc/cloud/cloud.cfg.d
-    printf 'network: {config: disabled}\n' > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
-    chmod 0644 /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
   else
     printf 'network=99-elektrine-dhcp.network (fallback)\n' >> "$status_file"
   fi
 
-  install -d -m 0755 /run/sshd
-  if ! compgen -G "/etc/ssh/ssh_host_*_key" >/dev/null; then
-    ssh-keygen -A
-  fi
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-networkd.service 2>/dev/null; then
     networkctl reload || true
   fi

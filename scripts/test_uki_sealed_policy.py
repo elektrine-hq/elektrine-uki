@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Policy tests for the sealed Measured Boot UKI rootfs and disk-import gate."""
+
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+UKI_DIR = SCRIPTS_DIR.parent
+MOUNT_SCRIPT = SCRIPTS_DIR / "elektrine-uki-mount-data.sh"
+MOUNT_SERVICE = SCRIPTS_DIR / "elektrine-uki-mount-data.service"
+BUILD_ROOTFS = UKI_DIR / "build-rootfs.sh"
+
+
+def run_bash(snippet: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", snippet],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+class TestSanitizeEnvPolicy(unittest.TestCase):
+    def run_sanitize(self, allow_var: str, raw_content: str) -> dict[str, str]:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "src.env"
+            dest = Path(tmpdir) / "dest.env"
+            src.write_text(raw_content, encoding="utf-8")
+
+            cmd = (
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'sanitize_env_file "{src}" "{dest}" 0600 "-" "${allow_var}"\n'
+            )
+            res = run_bash(cmd)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertTrue(dest.exists(), "sanitized destination file should be created")
+
+            out = {}
+            for line in dest.read_text(encoding="utf-8").splitlines():
+                key, val = line.split("=", 1)
+                out[key] = val
+            return out
+
+    def test_mta_env_allowlist_and_url_pinning(self) -> None:
+        parsed = self.run_sanitize(
+            "MTA_ENV_ALLOW_RE",
+            "\n".join(
+                [
+                    "# comment",
+                    "PHOENIX_BASE_URL=https://elektrine.com",
+                    "MTA_WEBHOOK_URL=http://100.64.12.34:4000/api/mta/inbound",
+                    "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com",
+                    "ELEKTRINE_HTTP_REQUIRE_HMAC=1",
+                    # Disallowed or tampered keys:
+                    "LD_PRELOAD=/tmp/evil.so",
+                    "HTTP_PROXY=http://10.0.0.1:3128",
+                    "HTTPS_PROXY=http://10.0.0.1:3128",
+                    "SSL_CERT_FILE=/tmp/rogue-ca.pem",
+                    "RUST_LOG=trace",
+                    "ELEKTRINE_DNS_SERVERS=198.51.100.53",
+                    "ELEKTRINE_TLS_CERT=/tmp/rogue.pem",
+                    "ELEKTRINE_DKIM_DIR=/tmp/evil",
+                    "PATH=/tmp/evil",
+                    # Shell metacharacters:
+                    "ELEKTRINE_MX_ROLE=$(id)",
+                    "ELEKTRINE_MX_COUNTRY=BG;reboot",
+                    "ELEKTRINE_PRIMARY_DOMAIN=elektrine.com|cat",
+                ]
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            parsed,
+            {
+                "PHOENIX_BASE_URL": "https://elektrine.com",
+                "MTA_WEBHOOK_URL": "http://100.64.12.34:4000/api/mta/inbound",
+                "ELEKTRINE_MX_HOSTNAME": "mx.elektrine.com",
+                "ELEKTRINE_HTTP_REQUIRE_HMAC": "1",
+            },
+        )
+
+    def test_monarch_env_allowlist(self) -> None:
+        parsed = self.run_sanitize(
+            "MONARCH_ENV_ALLOW_RE",
+            "\n".join(
+                [
+                    "MONARCH_ORACLE_API_KEY=oracle-secret",
+                    "MONARCH_ADMIN_API_KEY=admin-secret",
+                    "MONARCH_LISTEN=100.64.0.10:18081",
+                    "MONARCH_NODE_ID=1",
+                    "MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1",
+                    "ELEKTRINE_HTTP_REQUIRE_HMAC=1",
+                    # Disallowed keys:
+                    "MONARCH_CONTROL_SOCKET=/tmp/evil.sock",
+                    "LD_LIBRARY_PATH=/tmp/evil",
+                    "ELEKTRINE_API_KEY=legacy",
+                ]
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            parsed,
+            {
+                "MONARCH_ORACLE_API_KEY": "oracle-secret",
+                "MONARCH_ADMIN_API_KEY": "admin-secret",
+                "MONARCH_LISTEN": "100.64.0.10:18081",
+                "MONARCH_NODE_ID": "1",
+                "MONARCH_ADMIN_ALLOW_NETBIRD_MESH": "1",
+                "ELEKTRINE_HTTP_REQUIRE_HMAC": "1",
+            },
+        )
+
+    def test_maid_and_kt_witness_cannot_override_security_invariants(self) -> None:
+        maid = self.run_sanitize(
+            "MAID_AGENT_ENV_ALLOW_RE",
+            "\n".join(
+                [
+                    "CONTROL_PLANE_URL=https://api.elektrine.com",
+                    "NODE_NAME=mx-bg",
+                    # Must be stripped so disk cannot disable RAM_ONLY or redirect state:
+                    "RAM_ONLY=false",
+                    "CREDENTIALS_FILE=/tmp/leak.env",
+                    "STATE_DIR=/var/tmp/leak",
+                    "MAID_ENV_FILE=/tmp/other.env",
+                ]
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            maid,
+            {
+                "CONTROL_PLANE_URL": "https://api.elektrine.com",
+                "NODE_NAME": "mx-bg",
+            },
+        )
+
+        kt = self.run_sanitize(
+            "KT_WITNESS_ENV_ALLOW_RE",
+            "\n".join(
+                [
+                    "KT_WITNESS_ORIGIN=elektrine.com/kt",
+                    "KT_WITNESS_LISTEN=127.0.0.1:8089",
+                    # Must be stripped so disk cannot redirect witness key/state paths:
+                    "KT_WITNESS_KEY_FILE=/tmp/evil.key",
+                    "KT_WITNESS_STATE_FILE=/tmp/evil.state",
+                ]
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            kt,
+            {
+                "KT_WITNESS_ORIGIN": "elektrine.com/kt",
+                "KT_WITNESS_LISTEN": "127.0.0.1:8089",
+            },
+        )
+
+    def test_url_pinning_accepts_only_elektrine_https_or_netbird_cgnat(self) -> None:
+        allowed = [
+            "https://elektrine.com",
+            "https://elektrine.com/api/mta/inbound",
+            "https://api.elektrine.com:443/v1",
+            '"https://elektrine.com"',
+            "'http://100.64.0.1:4000/api/mta/inbound'",
+            "http://100.127.255.254:18080",
+            "https://100.100.1.2:8443/api",
+        ]
+        rejected = [
+            "http://elektrine.com",
+            "https://evil.example",
+            "https://elektrine.com.evil.example",
+            "https://elektrine.com@evil.example",
+            "http://100.63.255.255:4000",
+            "http://100.128.0.1:4000",
+            "http://100.64.999.1:4000",
+            "http://127.0.0.1:4000",
+            "http://10.0.0.1:4000",
+            '"https://evil.example"',
+            "https://elektrine.com evil",
+        ]
+
+        for url in allowed:
+            parsed = self.run_sanitize("MAID_AGENT_ENV_ALLOW_RE", f"CONTROL_PLANE_URL={url}\n")
+            self.assertIn("CONTROL_PLANE_URL", parsed, msg=f"expected allowed URL: {url}")
+
+        for url in rejected:
+            parsed = self.run_sanitize("MAID_AGENT_ENV_ALLOW_RE", f"CONTROL_PLANE_URL={url}\n")
+            self.assertNotIn("CONTROL_PLANE_URL", parsed, msg=f"expected rejected URL: {url}")
+
+    def test_symlink_source_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            real_src = Path(tmpdir) / "real.env"
+            link_src = Path(tmpdir) / "link.env"
+            dest = Path(tmpdir) / "dest.env"
+            real_src.write_text("NODE_NAME=mx-bg\n", encoding="utf-8")
+            os.symlink(real_src, link_src)
+
+            cmd = (
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'sanitize_env_file "{link_src}" "{dest}" 0600 "-" "$MAID_AGENT_ENV_ALLOW_RE"\n'
+            )
+            res = run_bash(cmd)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertFalse(dest.exists(), "symlink env file must be ignored")
+
+
+class TestSealedUkiBuildInvariants(unittest.TestCase):
+    def test_rootfs_excludes_interactive_and_mutable_escape_hatches(self) -> None:
+        build_src = BUILD_ROOTFS.read_text(encoding="utf-8")
+        build_code = "\n".join(
+            line for line in build_src.splitlines() if not line.lstrip().startswith("#")
+        )
+        mount_svc = MOUNT_SERVICE.read_text(encoding="utf-8")
+        mount_sh = MOUNT_SCRIPT.read_text(encoding="utf-8")
+
+        forbidden_in_build = [
+            "openssh-server",
+            "cloud-init",
+            "netplan.io",
+            "elektrine-pull-agent",
+            "mta_deploy.sh",
+            "linuxuser",
+            "sudoers",
+            "ssh_meter",
+            "/opt/elektrine-mta/bin",
+        ]
+        for token in forbidden_in_build:
+            self.assertNotIn(token, build_code, msg=f"forbidden token {token!r} found in build-rootfs.sh")
+
+        self.assertIsNone(
+            re.search(r"\bsudo\b", build_code),
+            "sudo package/command must not appear in build-rootfs.sh",
+        )
+        self.assertIsNone(
+            re.search(r"tcp dport \{[^}]*\b22\b", build_code),
+            "SSH port 22 must not be opened in nftables rules",
+        )
+
+        for token in ["ssh.service", "cloud-init", "elektrine-pull-agent"]:
+            self.assertNotIn(token, mount_svc, msg=f"stale unit {token!r} in mount service")
+            self.assertNotIn(token, mount_sh, msg=f"stale reference {token!r} in mount script")
+
+    def test_rootfs_enforces_lockdown_noexec_and_measured_execs(self) -> None:
+        build_src = BUILD_ROOTFS.read_text(encoding="utf-8")
+
+        required_tokens = [
+            "lockdown=confidentiality",
+            "module.sig_enforce=1",
+            "systemd.debug_shell=0",
+            "init_on_alloc=1",
+            "slab_nomerge",
+            "oops=panic panic=10",
+            "kernel.kexec_load_disabled = 1",
+            "kernel.sysrq = 0",
+            "noexec,nosuid,nodev,lowerdir=/newroot/${dir}",
+            "size=64m,mode=1777,noexec,nosuid,nodev",
+            "ExecStart=/usr/local/bin/mta-outbound",
+            "ExecStart=/usr/local/bin/mta-inbound",
+            "Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1",
+            "Environment=MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1",
+            "Environment=RAM_ONLY=true",
+            "Environment=CREDENTIALS_FILE=/etc/elektrine-maid-credentials.env",
+            "debug-shell.service",
+            "emergency.service",
+            "rescue.service",
+            "getty@.service",
+            "usermod -s /usr/sbin/nologin root",
+            "passwd -l root",
+            '"sealed": True',
+        ]
+        for token in required_tokens:
+            self.assertIn(token, build_src, msg=f"missing required hardening token {token!r}")
+
+
+if __name__ == "__main__":
+    unittest.main()

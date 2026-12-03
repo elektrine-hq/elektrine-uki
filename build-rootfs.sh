@@ -14,6 +14,7 @@ MONARCH_BIN="${UKI_MONARCH_BIN:-/usr/local/bin/monarch}"
 KT_WITNESS_BIN="${UKI_KT_WITNESS_BIN:-/usr/local/bin/kt-witness}"
 NETBIRD_BIN="${UKI_NETBIRD_BIN:-/usr/bin/netbird}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
+DEBIAN_MIRROR="${UKI_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
 UKI_MTA_TREE_SHA="${UKI_MTA_TREE_SHA:-baked}"
 UKI_RSPAMD_SHA="${UKI_RSPAMD_SHA:-static}"
 
@@ -46,11 +47,18 @@ export SOURCE_DATE_EPOCH
 export TZ=UTC
 export LC_ALL=C
 
+# Run sealed UKI policy and disk-network import tests inside the builder container.
+bash -n "${REPO_SRC}/deploy/uki/build-rootfs.sh" "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.sh"
+python3 -m unittest discover -s "${REPO_SRC}/deploy/uki/scripts" -p 'test_*.py' -v
+
 ROOTFS="${WORK_DIR}/rootfs"
 STAGE1="${WORK_DIR}/stage1"
 rm -rf "$WORK_DIR"
 mkdir -p "$ROOTFS" "$STAGE1" "$OUT_DIR"
 
+# Sealed operator-zero-trust package set:
+# - NO openssh-server, NO sudo, NO cloud-init, NO netplan.io (prevents interactive
+#   post-boot root login and untrusted provider/metadata runcmd execution).
 PACKAGES=(
   linux-image-amd64
   systemd
@@ -62,11 +70,7 @@ PACKAGES=(
   ca-certificates
   curl
   jq
-  cloud-init
-  netplan.io
   systemd-resolved
-  openssh-server
-  sudo
   nftables
   iptables
   wireguard-tools
@@ -92,7 +96,7 @@ mmdebstrap \
   --include="$PKG_CSV" \
   trixie \
   "$ROOTFS" \
-  http://deb.debian.org/debian
+  "$DEBIAN_MIRROR"
 
 # Base directories for measured config, overlays, and agents.
 install -d -m 0700 "${ROOTFS}/.uki"
@@ -101,7 +105,6 @@ install -d -m 0755 \
   "${ROOTFS}/usr/local/sbin" \
   "${ROOTFS}/usr/local/libexec" \
   "${ROOTFS}/etc/systemd/network" \
-  "${ROOTFS}/etc/elektrine-pull-agent" \
   "${ROOTFS}/etc/nftables.d" \
   "${ROOTFS}/etc/sysctl.d" \
   "${ROOTFS}/etc/modprobe.d" \
@@ -110,37 +113,37 @@ install -d -m 0755 \
   "${ROOTFS}/etc/security/limits.d" \
   "${ROOTFS}/etc/systemd/journald.conf.d" \
   "${ROOTFS}/etc/systemd/resolved.conf.d" \
-  "${ROOTFS}/etc/ssh/sshd_config.d" \
   "${ROOTFS}/etc/tmpfiles.d" \
   "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d" \
-  "${ROOTFS}/etc/systemd/system/elektrine-pull-agent.service.d" \
   "${ROOTFS}/etc/systemd/system/sysinit.target.wants" \
   "${ROOTFS}/etc/systemd/system/multi-user.target.wants" \
   "${ROOTFS}/etc/systemd/system/timers.target.wants" \
   "${ROOTFS}/opt/elektrine/certs" \
-  "${ROOTFS}/mnt/data" \
-  "${ROOTFS}/var/lib/elektrine-pull-agent"
+  "${ROOTFS}/mnt/data"
 
 install -m 0755 "$MAID_BIN" "${ROOTFS}/usr/local/bin/maid-node"
-install -m 0644 "${REPO_SRC}/deploy/host/elektrine-artifact-signing.pub" "${ROOTFS}/etc/elektrine-pull-agent/signing.pub"
 install -m 0755 "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.sh" "${ROOTFS}/usr/local/sbin/elektrine-uki-mount-data"
 install -m 0755 "${REPO_SRC}/deploy/uki/scripts/import_disk_network.py" "${ROOTFS}/usr/local/libexec/elektrine-uki-import-network"
-install -m 0755 "${REPO_SRC}/scripts/deploy/pull_agent.sh" "${ROOTFS}/usr/local/sbin/elektrine-pull-agent"
-install -m 0755 "${REPO_SRC}/scripts/deploy/mta_deploy.sh" "${ROOTFS}/usr/local/sbin/elektrine-mta-deploy"
 install -m 0755 "${REPO_SRC}/scripts/deploy/sync_mx_cert.sh" "${ROOTFS}/usr/local/sbin/elektrine-cert-sync"
 install -m 0755 "${REPO_SRC}/deploy/infra/templates/mx-firewall.sh" "${ROOTFS}/usr/local/sbin/elektrine-firewall"
 
-printf 'profile=%s\n' "$PROFILE" > "${ROOTFS}/etc/elektrine-uki-native"
+cat > "${ROOTFS}/etc/elektrine-uki-native" <<EOF
+profile=${PROFILE}
+sealed=true
+no_ssh=true
+no_pull_agent=true
+no_cloud_init=true
+lockdown=confidentiality
+EOF
 chmod 0644 "${ROOTFS}/etc/elektrine-uki-native"
 
 # Render MX nftables guard matching inventory defaults (eth0, 95.173.206.45, UDP 51820+51822).
+# Port 22 is intentionally closed: sealed UKIs have no SSH daemon.
 python3 - <<'PY' "${REPO_SRC}/deploy/infra/templates/mx-guard.nft.j2" "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
 import sys
 _src_path, dst_path = sys.argv[1], sys.argv[2]
-rendered = """# Elektrine Bulgaria primary MX public interface guard (measured UKI).
+rendered = """# Elektrine Bulgaria primary MX public interface guard (sealed measured UKI).
 table inet elektrine_guard {
-  set ssh_meter_v4 { type ipv4_addr; flags dynamic; timeout 30s; }
-  set ssh_meter_v6 { type ipv6_addr; flags dynamic; timeout 30s; }
   set mail_meter_v4 { type ipv4_addr; flags dynamic; timeout 30s; }
   set mail_meter_v6 { type ipv6_addr; flags dynamic; timeout 30s; }
 
@@ -156,8 +159,6 @@ table inet elektrine_guard {
     ip saddr 95.173.206.45 return
     ip saddr { 45.76.29.191 } return
     ip6 saddr { 2001:19f0:5c00:4221::/64 } return
-    ip protocol tcp tcp dport 22 update @ssh_meter_v4 { ip saddr & 255.255.255.0 limit rate over 15/minute burst 20 packets } counter drop
-    ip6 nexthdr tcp tcp dport 22 update @ssh_meter_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 15/minute burst 20 packets } counter drop
     ip protocol tcp tcp dport 25 update @mail_meter_v4 { ip saddr & 255.255.255.0 limit rate over 60/minute burst 90 packets } counter drop
     ip6 nexthdr tcp tcp dport 25 update @mail_meter_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 60/minute burst 90 packets } counter drop
   }
@@ -172,7 +173,7 @@ table inet elektrine_guard {
     ip6 nexthdr ipv6-icmp icmpv6 type echo-request limit rate over 20/second burst 40 packets counter drop
     meta l4proto { icmp, ipv6-icmp } accept
     jump subnet_rate_guard
-    tcp dport { 22, 25 } accept
+    tcp dport { 25 } accept
     udp dport { 51820, 51822 } accept
     ip saddr 95.173.206.45 tcp dport 8090 accept
     counter drop
@@ -198,6 +199,8 @@ install -m 0644 "${REPO_SRC}/deploy/infra/templates/sysctl-hardening-extra.conf"
 cat > "${ROOTFS}/etc/sysctl.d/92-elektrine-uki.conf" <<'EOF'
 net.ipv4.ip_nonlocal_bind = 1
 net.ipv6.ip_nonlocal_bind = 1
+kernel.kexec_load_disabled = 1
+kernel.sysrq = 0
 EOF
 chmod 0644 "${ROOTFS}/etc/sysctl.d/92-elektrine-uki.conf"
 
@@ -213,8 +216,6 @@ EOF
 chmod 0644 "${ROOTFS}/etc/modules-load.d/elektrine-vpn.conf"
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/no-coredump-systemd.conf" "${ROOTFS}/etc/systemd/coredump.conf.d/90-elektrine-no-coredump.conf"
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/no-coredump-limits.conf" "${ROOTFS}/etc/security/limits.d/90-elektrine-no-coredump.conf"
-install -m 0644 "${REPO_SRC}/deploy/host/etc/ssh/sshd_config.d/00-elektrine-hardening.conf" "${ROOTFS}/etc/ssh/sshd_config.d/00-elektrine-hardening.conf"
-install -m 0644 "${REPO_SRC}/deploy/host/etc/ssh/sshd_config.d/30-elektrine-no-ip-logging.conf" "${ROOTFS}/etc/ssh/sshd_config.d/30-elektrine-no-ip-logging.conf"
 printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=32M\n' > "${ROOTFS}/etc/systemd/journald.conf.d/elektrine-maid-ram-only.conf"
 printf '[Resolve]\nLLMNR=no\nMulticastDNS=no\nFallbackDNS=1.1.1.1 9.9.9.9\n' > "${ROOTFS}/etc/systemd/resolved.conf.d/elektrine.conf"
 ln -sf /run/systemd/resolve/stub-resolv.conf "${ROOTFS}/etc/resolv.conf"
@@ -227,7 +228,7 @@ DHCP=yes
 IPv6AcceptRA=yes
 EOF
 chmod 0644 "${ROOTFS}/etc/systemd/network/99-elektrine-dhcp.network"
-printf 'elektrine-mx\n' > "${ROOTFS}/etc/hostname"
+printf 'elektrine-%s\n' "$PROFILE" > "${ROOTFS}/etc/hostname"
 
 # Common systemd units.
 install -m 0644 "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.service" "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service"
@@ -238,6 +239,10 @@ cat > "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/condition.con
 [Unit]
 ConditionPathExists=/etc/elektrine-maid-agent.env
 After=elektrine-uki-mount-data.service
+
+[Service]
+Environment=RAM_ONLY=true
+Environment=CREDENTIALS_FILE=/etc/elektrine-maid-credentials.env
 EOF
 
 ln -sf /etc/systemd/system/elektrine-uki-mount-data.service "${ROOTFS}/etc/systemd/system/sysinit.target.wants/elektrine-uki-mount-data.service"
@@ -254,9 +259,7 @@ if [[ "$PROFILE" == "mx" ]]; then
   chroot "$ROOTFS" /usr/sbin/useradd -u 10001 -r -g elektrine -s /usr/sbin/nologin -d /nonexistent -M elektrine || true
 
   install -d -m 0755 \
-    "${ROOTFS}/opt/elektrine-mta/bin" \
-    "${ROOTFS}/opt/elektrine-mta/config/rspamd/local.d" \
-    "${ROOTFS}/opt/elektrine-mta/config/rspamd/override.d" \
+    "${ROOTFS}/opt/elektrine-mta" \
     "${ROOTFS}/opt/elektrine-monarch" \
     "${ROOTFS}/etc/rspamd/local.d" \
     "${ROOTFS}/etc/rspamd/override.d" \
@@ -270,16 +273,12 @@ if [[ "$PROFILE" == "mx" ]]; then
   mkdir -p "${ROOTFS}/var/lib/rspamd" "${ROOTFS}/var/log/rspamd"
   chmod 0750 "${ROOTFS}/var/lib/rspamd" "${ROOTFS}/var/log/rspamd"
 
+  # All executable binaries live strictly inside the read-only measured squashfs (/usr).
   install -m 0755 "$MTA_INBOUND_BIN" "${ROOTFS}/usr/local/bin/mta-inbound"
   install -m 0755 "$MTA_OUTBOUND_BIN" "${ROOTFS}/usr/local/bin/mta-outbound"
   install -m 0755 "$MONARCH_BIN" "${ROOTFS}/usr/local/bin/monarch"
   install -m 0755 "$KT_WITNESS_BIN" "${ROOTFS}/usr/local/bin/kt-witness"
   install -m 0755 "$NETBIRD_BIN" "${ROOTFS}/usr/bin/netbird"
-
-  # Seed updatable MTA binaries + deployer into /opt overlay so /usr remains strictly ro.
-  install -m 0755 "$MTA_INBOUND_BIN" "${ROOTFS}/opt/elektrine-mta/bin/mta-inbound"
-  install -m 0755 "$MTA_OUTBOUND_BIN" "${ROOTFS}/opt/elektrine-mta/bin/mta-outbound"
-  install -m 0755 "${REPO_SRC}/scripts/deploy/mta_deploy.sh" "${ROOTFS}/opt/elektrine-mta/mta_deploy.sh"
 
   if [[ "$UKI_MTA_TREE_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
     cat > "${ROOTFS}/opt/elektrine-mta/.release.env" <<EOF
@@ -297,7 +296,6 @@ EOF
       [[ -f "$cfg" ]] || continue
       base="$(basename "$cfg")"
       install -m 0644 "$cfg" "${ROOTFS}/etc/rspamd/${cfg_sub}/${base}"
-      install -m 0644 "$cfg" "${ROOTFS}/opt/elektrine-mta/config/rspamd/${cfg_sub}/${base}"
     done
     shopt -u nullglob
   done
@@ -381,8 +379,9 @@ Environment=ELEKTRINE_DKIM_SELECTOR=default
 Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
 Environment=ELEKTRINE_DNS_SERVERS=1.1.1.1:53,9.9.9.9:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
+Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 EnvironmentFile=/opt/elektrine-mta/mta.env
-ExecStart=/opt/elektrine-mta/bin/mta-outbound
+ExecStart=/usr/local/bin/mta-outbound
 Restart=always
 RestartSec=2
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
@@ -424,7 +423,7 @@ Environment=ELEKTRINE_TLS_CERT=/opt/elektrine/certs/elektrine.com.fullchain.pem
 Environment=ELEKTRINE_TLS_KEY=/opt/elektrine/certs/elektrine.com.key.pem
 Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
 EnvironmentFile=/opt/elektrine-mta/mta.env
-ExecStart=/opt/elektrine-mta/bin/mta-inbound
+ExecStart=/usr/local/bin/mta-inbound
 Restart=always
 RestartSec=2
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
@@ -457,6 +456,8 @@ Wants=network-online.target
 Type=simple
 Environment=ELEKTRINE_ORACLE_ONLY=1
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
+Environment=MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1
+Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
 ExecStart=/usr/local/bin/monarch daemon
 Restart=always
@@ -515,31 +516,6 @@ RestrictSUIDSGID=true
 WantedBy=multi-user.target
 EOF
 
-  cat > "${ROOTFS}/etc/systemd/system/elektrine-pull-agent.service" <<'EOF'
-[Unit]
-Description=Elektrine Edge Pull Deploy Agent
-After=network-online.target elektrine-uki-mount-data.service elektrine-mta-inbound.service
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-Environment=MTA_DEPLOY_BIN=/opt/elektrine-mta/mta_deploy.sh
-EnvironmentFile=/etc/elektrine-pull-agent/env
-ExecStart=/usr/local/sbin/elektrine-pull-agent
-PrivateTmp=true
-ProtectHome=true
-NoNewPrivileges=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-LockPersonality=true
-RestrictSUIDSGID=true
-EOF
-  cat > "${ROOTFS}/etc/systemd/system/elektrine-pull-agent.service.d/condition.conf" <<'EOF'
-[Unit]
-ConditionPathExists=/etc/elektrine-pull-agent/env
-EOF
-
   cat > "${ROOTFS}/etc/systemd/system/elektrine-cert-sync.service" <<'EOF'
 [Unit]
 Description=Sync public TLS certificate chain for Elektrine MX
@@ -549,6 +525,13 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/elektrine-cert-sync
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
 EOF
 
   chmod 0644 \
@@ -558,10 +541,8 @@ EOF
     "${ROOTFS}/etc/systemd/system/elektrine-mta-inbound.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-monarch.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-kt-witness.service" \
-    "${ROOTFS}/etc/systemd/system/elektrine-pull-agent.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-cert-sync.service"
 
-  install -m 0644 "${REPO_SRC}/deploy/infra/templates/pull-agent.timer" "${ROOTFS}/etc/systemd/system/elektrine-pull-agent.timer"
   install -m 0644 "${REPO_SRC}/deploy/infra/templates/mx-cert-sync.timer" "${ROOTFS}/etc/systemd/system/elektrine-cert-sync.timer"
 
   for unit in \
@@ -574,50 +555,39 @@ EOF
     ln -sf "/etc/systemd/system/${unit}" "${ROOTFS}/etc/systemd/system/multi-user.target.wants/${unit}"
   done
 
-  ln -sf /etc/systemd/system/elektrine-pull-agent.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-pull-agent.timer"
   ln -sf /etc/systemd/system/elektrine-cert-sync.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-cert-sync.timer"
 fi
 
-# Preserve boot diagnostics on tty1 and print non-secret UKI network/service status above login.
-mkdir -p "${ROOTFS}/etc/systemd/system/getty@tty1.service.d"
-cat > "${ROOTFS}/etc/systemd/system/getty@tty1.service.d/noclear.conf" <<'EOF'
-[Service]
-TTYVTDisallocate=no
-ExecStart=
-ExecStart=-/sbin/agetty --noclear -o '-p -- \\u' -- %I $TERM
-EOF
-chmod 0644 "${ROOTFS}/etc/systemd/system/getty@tty1.service.d/noclear.conf"
-
+# Print read-only non-secret boot diagnostics to console, with ALL interactive
+# login shells, gettys, debug shells, emergency/rescue shells, and sudo disabled.
 cat > "${ROOTFS}/usr/local/sbin/elektrine-uki-boot-status" <<'EOF'
 #!/usr/bin/env bash
 set -uo pipefail
 {
-  echo "=== Elektrine UKI Status ==="
+  echo "=== Elektrine Sealed UKI Status ==="
   cat /etc/elektrine-uki-native 2>/dev/null || true
   cat /run/elektrine-uki-mount.status 2>/dev/null || echo "mount_status=missing"
-  echo "--- block devices ---"
-  lsblk -nr -o NAME,FSTYPE,SIZE,LABEL 2>/dev/null || true
+  echo "--- lockdown ---"
+  cat /sys/kernel/security/lockdown 2>/dev/null || echo "unknown"
   echo "--- interfaces ---"
   ip -br addr 2>/dev/null || true
   echo "--- routes ---"
   ip route 2>/dev/null | head -n 4 || true
   echo "--- units ---"
-  for u in systemd-networkd ssh netbird elektrine-mta-inbound; do
+  for u in systemd-networkd netbird elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-maid-agent; do
     state="$(systemctl is-active "$u" 2>/dev/null || true)"
     printf '%s=%s ' "$u" "${state:-unknown}"
   done
   echo ""
-  echo "============================"
-} > /etc/issue
-cat /etc/issue
+  echo "==================================="
+}
 EOF
 chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-uki-boot-status"
 
 cat > "${ROOTFS}/etc/systemd/system/elektrine-uki-boot-status.service" <<'EOF'
 [Unit]
-Description=Write non-secret Elektrine UKI boot summary before login prompt
-After=elektrine-uki-mount-data.service systemd-networkd.service ssh.service
-Before=getty@tty1.service serial-getty@ttyS0.service
+Description=Print non-secret Elektrine sealed UKI boot summary to console
+After=elektrine-uki-mount-data.service systemd-networkd.service
 
 [Service]
 Type=oneshot
@@ -631,18 +601,27 @@ EOF
 chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-boot-status.service"
 ln -sf /etc/systemd/system/elektrine-uki-boot-status.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-uki-boot-status.service"
 
-# Create linuxuser with passwordless sudo for SSH admin access.
-chroot "$ROOTFS" /usr/sbin/useradd -m -s /bin/bash -G sudo linuxuser || true
-printf 'linuxuser ALL=(ALL) NOPASSWD:ALL\n' > "${ROOTFS}/etc/sudoers.d/linuxuser"
-chmod 0440 "${ROOTFS}/etc/sudoers.d/linuxuser"
+# Lock root and mask all interactive login, getty, debug, and rescue shells.
+chroot "$ROOTFS" /usr/sbin/usermod -s /usr/sbin/nologin root
+chroot "$ROOTFS" /usr/bin/passwd -l root
+for masked_unit in \
+  getty@.service \
+  serial-getty@.service \
+  console-getty.service \
+  container-getty@.service \
+  autovt@.service \
+  debug-shell.service \
+  emergency.service \
+  rescue.service \
+  ctrl-alt-del.target; do
+  ln -sf /dev/null "${ROOTFS}/etc/systemd/system/${masked_unit}"
+done
 
-# Preserve SSH host keys copied from /dev/sda1 across cloud-init boots.
-mkdir -p "${ROOTFS}/etc/cloud/cloud.cfg.d"
-printf 'ssh_deletekeys: false\n' > "${ROOTFS}/etc/cloud/cloud.cfg.d/99-preserve-ssh-keys.cfg"
-chmod 0644 "${ROOTFS}/etc/cloud/cloud.cfg.d/99-preserve-ssh-keys.cfg"
+# Snapshot full sorted dpkg package list for independent third-party reproduction.
+chroot "$ROOTFS" dpkg-query -W -f='${Package}=${Version}\n' | LC_ALL=C sort > "${WORK_DIR}/packages.txt"
 
 # Ensure squashfs rootfs has clean identity and empty machine-id; systemd runs via switch_root.
-rm -f "${ROOTFS}/etc/initrd-release" "${ROOTFS}/etc/ssh/ssh_host_"*
+rm -f "${ROOTFS}/etc/initrd-release"
 : > "${ROOTFS}/etc/machine-id"
 
 VMLINUZ="$(find "${ROOTFS}/boot" -maxdepth 1 -name 'vmlinuz-*' | sort | tail -n 1)"
@@ -826,12 +805,15 @@ mount -t squashfs -o ro "$LOOP_DEV" /newroot
 
 mount --move /mnt/uki /newroot/.uki
 
-for dir in etc home opt var; do
+# All writable RAM overlays are mounted noexec,nosuid,nodev so executable code
+# can ONLY run from the read-only measured squashfs (/usr).
+for dir in etc opt var; do
   mkdir -p "/newroot/.uki/rw/${dir}/upper" "/newroot/.uki/rw/${dir}/work"
   mount -t overlay overlay \
-    -o "lowerdir=/newroot/${dir},upperdir=/newroot/.uki/rw/${dir}/upper,workdir=/newroot/.uki/rw/${dir}/work" \
+    -o "noexec,nosuid,nodev,lowerdir=/newroot/${dir},upperdir=/newroot/.uki/rw/${dir}/upper,workdir=/newroot/.uki/rw/${dir}/work" \
     "/newroot/${dir}"
 done
+mount -t tmpfs -o size=64m,mode=1777,noexec,nosuid,nodev tmpfs /newroot/tmp
 
 mount --move /dev /newroot/dev
 mount --move /proc /newroot/proc
@@ -841,8 +823,8 @@ exec switch_root /newroot /sbin/init
 EOF
 chmod 0755 "${STAGE1}/init"
 
-printf 'console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0 net.ifnames=0 biosdevname=0 rdinit=/init' \
-  > "${WORK_DIR}/cmdline.txt"
+UKI_CMDLINE='console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0 net.ifnames=0 biosdevname=0 rdinit=/init lockdown=confidentiality module.sig_enforce=1 systemd.debug_shell=0 init_on_alloc=1 slab_nomerge oops=panic panic=10'
+printf '%s' "$UKI_CMDLINE" > "${WORK_DIR}/cmdline.txt"
 printf '%s' "$KVER" > "${WORK_DIR}/uname.txt"
 
 # Normalize stage-1 timestamps and pack uncompressed cpio (rootfs.squashfs is already zstd-15).
@@ -863,19 +845,68 @@ python3 "${REPO_SRC}/deploy/uki/scripts/assemble_uki.py" \
 
 sha256sum "$EFI_OUT" | awk '{print $1}' > "${EFI_OUT}.sha256"
 
-python3 - <<'PY' "$EFI_OUT" "${OUT_DIR}/elektrine-${PROFILE}.manifest.json" "$PROFILE" "$KVER" "$SQUASHFS_BYTES"
-import json, os, sys
-efi_path, manifest_path, profile, kver, squashfs_bytes = sys.argv[1:6]
+python3 - <<'PY' \
+  "$EFI_OUT" \
+  "${OUT_DIR}/elektrine-${PROFILE}.manifest.json" \
+  "$PROFILE" \
+  "$KVER" \
+  "$SQUASHFS_BYTES" \
+  "${WORK_DIR}/cmdline.txt" \
+  "${WORK_DIR}/packages.txt" \
+  "$ROOTFS"
+import hashlib, json, os, sys
+
+(
+    efi_path,
+    manifest_path,
+    profile,
+    kver,
+    squashfs_bytes,
+    cmdline_path,
+    packages_path,
+    rootfs,
+) = sys.argv[1:9]
+
 with open(efi_path + ".sha256", "r", encoding="utf-8") as fh:
     digest = fh.read().strip()
+with open(cmdline_path, "r", encoding="utf-8") as fh:
+    cmdline = fh.read().strip()
+with open(packages_path, "r", encoding="utf-8") as fh:
+    packages = [line.strip() for line in fh if line.strip()]
+
+binaries = {}
+for rel in [
+    "usr/local/bin/maid-node",
+    "usr/local/bin/mta-inbound",
+    "usr/local/bin/mta-outbound",
+    "usr/local/bin/monarch",
+    "usr/local/bin/kt-witness",
+    "usr/bin/netbird",
+]:
+    full = os.path.join(rootfs, rel)
+    if os.path.isfile(full):
+        h = hashlib.sha256()
+        with open(full, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        binaries["/" + rel] = h.hexdigest()
+
 with open(manifest_path, "w", encoding="utf-8") as fh:
     json.dump(
         {
             "profile": profile,
+            "sealed": True,
+            "no_ssh": True,
+            "no_pull_agent": True,
+            "no_cloud_init": True,
+            "lockdown": "confidentiality",
+            "cmdline": cmdline,
             "kernel": kver,
             "size_bytes": os.path.getsize(efi_path),
             "squashfs_bytes": int(squashfs_bytes),
             "sha256": digest,
+            "binaries": binaries,
+            "packages": packages,
         },
         fh,
         indent=2,
@@ -883,3 +914,6 @@ with open(manifest_path, "w", encoding="utf-8") as fh:
     )
     fh.write("\n")
 PY
+
+python3 "${REPO_SRC}/deploy/uki/scripts/verify_uki_manifest.py" \
+  "${OUT_DIR}/elektrine-${PROFILE}.manifest.json"

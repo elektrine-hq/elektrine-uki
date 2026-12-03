@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Verifies that a generated UKI manifest satisfies the sealed UKI policy."""
+
+import json
+import sys
+
+FORBIDDEN_PACKAGES = ("openssh-server", "sudo", "cloud-init", "netplan.io")
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} <manifest.json>", file=sys.stderr)
+        return 2
+
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+
+    assert manifest.get("sealed") is True, manifest
+    assert manifest.get("no_ssh") is True, manifest
+    assert manifest.get("no_pull_agent") is True, manifest
+    assert manifest.get("no_cloud_init") is True, manifest
+    assert manifest.get("lockdown") == "confidentiality", manifest
+    assert "lockdown=confidentiality" in manifest.get("cmdline", ""), manifest
+
+    pkgs = set(manifest.get("packages", []))
+    assert pkgs, "manifest packages list must not be empty"
+    for forbidden in FORBIDDEN_PACKAGES:
+        matches = [p for p in pkgs if p == forbidden or p.startswith(forbidden + "=")]
+        assert not matches, f"forbidden package present in UKI rootfs: {matches}"
+
+    binaries = manifest.get("binaries", {})
+    assert "/usr/local/bin/maid-node" in binaries, "missing measured maid-node binary hash"
+    if manifest.get("profile") == "mx":
+        for required in (
+            "/usr/local/bin/mta-inbound",
+            "/usr/local/bin/mta-outbound",
+            "/usr/local/bin/monarch",
+            "/usr/local/bin/kt-witness",
+            "/usr/bin/netbird",
+        ):
+            assert required in binaries, f"missing measured binary hash: {required}"
+
+    print(
+        f"Verified sealed UKI manifest ({manifest.get('profile')}: "
+        f"{len(pkgs)} packages, {len(binaries)} measured binaries)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
