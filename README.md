@@ -149,7 +149,7 @@ and a shared `wg genpsk`:
    PublicKey = <main-server-wg-public-key>
    PresharedKey = <shared-psk>
    AllowedIPs = 100.127.250.1/32
-   Endpoint = 95.173.206.45:51820
+   Endpoint = 95.173.206.45:51823
    PersistentKeepalive = 25
 
    # Optional pinned staff peer for direct Monarch unseal without SSH
@@ -161,9 +161,9 @@ and a shared `wg genpsk`:
 
 2. **Main server & `ns2.elektrine.com` (`wg-quick@wg-mesh` via `/etc/wireguard/wg-mesh.conf`, managed by PyInfra `common.py`):**
    Stage `/etc/wireguard/wg-mesh.conf` (`0600`, `root:root`) on `elektrine.com`
-   (`100.127.250.1/24` with `[Peer]` blocks for Bulgaria MX `100.127.250.2/32`
-   and `ns2` `100.127.250.3/32` on UDP `51820`) and `ns2.elektrine.com`
-   (`100.127.250.3/24` with `[Peer]` for main server `100.127.250.1/32`, plus
+   (`100.127.250.1/24` listening on UDP `51823` with `[Peer]` blocks for Bulgaria MX
+   `100.127.250.2/32` and `ns2` `100.127.250.3/32` on UDP `51820`) and `ns2.elektrine.com`
+   (`100.127.250.3/24` on UDP `51820` with `[Peer]` for main server `100.127.250.1/32`, plus
    optional staff unseal peer). PyInfra enables `wg-quick@wg-mesh` on all hosts
    and `elektrine-monarch.service` on `ns2`, then update Phoenix `.env.production`
    and MX `mta.env` (`MTA_BASE_URL=http://100.127.250.2:18080`,
