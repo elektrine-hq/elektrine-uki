@@ -12,7 +12,7 @@ MTA_INBOUND_BIN="${UKI_MTA_INBOUND_BIN:-/usr/local/bin/mta-inbound}"
 MTA_OUTBOUND_BIN="${UKI_MTA_OUTBOUND_BIN:-/usr/local/bin/mta-outbound}"
 MONARCH_BIN="${UKI_MONARCH_BIN:-/usr/local/bin/monarch}"
 KT_WITNESS_BIN="${UKI_KT_WITNESS_BIN:-/usr/local/bin/kt-witness}"
-NETBIRD_BIN="${UKI_NETBIRD_BIN:-/usr/bin/netbird}"
+UKI_SEAL_BIN="${UKI_SEAL_BIN:-/usr/local/bin/uki-seal}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
 DEBIAN_MIRROR="${UKI_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
 UKI_MTA_TREE_SHA="${UKI_MTA_TREE_SHA:-baked}"
@@ -122,8 +122,10 @@ install -d -m 0755 \
   "${ROOTFS}/mnt/data"
 
 install -m 0755 "$MAID_BIN" "${ROOTFS}/usr/local/bin/maid-node"
+install -m 0755 "$UKI_SEAL_BIN" "${ROOTFS}/usr/local/bin/uki-seal"
 install -m 0755 "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.sh" "${ROOTFS}/usr/local/sbin/elektrine-uki-mount-data"
 install -m 0755 "${REPO_SRC}/deploy/uki/scripts/import_disk_network.py" "${ROOTFS}/usr/local/libexec/elektrine-uki-import-network"
+install -m 0755 "${REPO_SRC}/deploy/uki/scripts/import_wireguard.py" "${ROOTFS}/usr/local/libexec/elektrine-uki-import-wireguard"
 install -m 0755 "${REPO_SRC}/scripts/deploy/sync_mx_cert.sh" "${ROOTFS}/usr/local/sbin/elektrine-cert-sync"
 install -m 0755 "${REPO_SRC}/deploy/infra/templates/mx-firewall.sh" "${ROOTFS}/usr/local/sbin/elektrine-firewall"
 
@@ -133,6 +135,8 @@ sealed=true
 no_ssh=true
 no_pull_agent=true
 no_cloud_init=true
+no_netbird=true
+sev_snp_sealed_secrets=true
 lockdown=confidentiality
 EOF
 chmod 0644 "${ROOTFS}/etc/elektrine-uki-native"
@@ -262,14 +266,11 @@ if [[ "$PROFILE" == "mx" ]]; then
     "${ROOTFS}/opt/elektrine-mta" \
     "${ROOTFS}/opt/elektrine-monarch" \
     "${ROOTFS}/etc/rspamd/local.d" \
-    "${ROOTFS}/etc/rspamd/override.d" \
-    "${ROOTFS}/etc/netbird" \
-    "${ROOTFS}/var/log/netbird"
+    "${ROOTFS}/etc/rspamd/override.d"
   install -d -m 0750 -o 10001 -g 10001 \
     "${ROOTFS}/etc/elektrine/legacy-dkim" \
     "${ROOTFS}/var/lib/elektrine/dkim" \
     "${ROOTFS}/var/lib/kt-witness"
-  install -d -m 0700 "${ROOTFS}/var/lib/netbird"
   mkdir -p "${ROOTFS}/var/lib/rspamd" "${ROOTFS}/var/log/rspamd"
   chmod 0750 "${ROOTFS}/var/lib/rspamd" "${ROOTFS}/var/log/rspamd"
 
@@ -278,7 +279,6 @@ if [[ "$PROFILE" == "mx" ]]; then
   install -m 0755 "$MTA_OUTBOUND_BIN" "${ROOTFS}/usr/local/bin/mta-outbound"
   install -m 0755 "$MONARCH_BIN" "${ROOTFS}/usr/local/bin/monarch"
   install -m 0755 "$KT_WITNESS_BIN" "${ROOTFS}/usr/local/bin/kt-witness"
-  install -m 0755 "$NETBIRD_BIN" "${ROOTFS}/usr/bin/netbird"
 
   if [[ "$UKI_MTA_TREE_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
     cat > "${ROOTFS}/opt/elektrine-mta/.release.env" <<EOF
@@ -312,27 +312,6 @@ EOF
 
   # Mask upstream rspamd package unit; we manage hardened elektrine-rspamd.service.
   ln -sf /dev/null "${ROOTFS}/etc/systemd/system/rspamd.service"
-
-  cat > "${ROOTFS}/etc/systemd/system/netbird.service" <<'EOF'
-[Unit]
-Description=NetBird mesh network client
-ConditionPathExists=/var/lib/netbird/default.json
-After=network-online.target elektrine-uki-mount-data.service
-Wants=network-online.target
-Before=elektrine-mta-outbound.service elektrine-monarch.service
-StartLimitIntervalSec=0
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/netbird service run --log-level info --daemon-addr unix:///run/netbird.sock --log-file console
-Restart=always
-RestartSec=10
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-EOF
 
   cat > "${ROOTFS}/etc/systemd/system/elektrine-rspamd.service" <<'EOF'
 [Unit]
@@ -371,7 +350,7 @@ EOF
 [Unit]
 Description=Elektrine MTA Outbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
-After=network-online.target systemd-sysctl.service systemd-tmpfiles-setup.service netbird.service elektrine-uki-mount-data.service elektrine-rspamd.service
+After=network-online.target systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service
 Wants=network-online.target systemd-sysctl.service elektrine-rspamd.service
 StartLimitIntervalSec=0
 
@@ -413,7 +392,7 @@ EOF
 Description=Elektrine MTA Inbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
 ConditionPathExists=/opt/elektrine/certs/elektrine.com.fullchain.pem
-After=network-online.target systemd-tmpfiles-setup.service netbird.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service
 Wants=network-online.target elektrine-rspamd.service elektrine-mta-outbound.service
 StartLimitIntervalSec=0
 
@@ -455,7 +434,7 @@ EOF
 [Unit]
 Description=Elektrine Monarch RAM Oracle
 ConditionPathExists=/opt/elektrine-monarch/monarch.env
-After=network-online.target systemd-sysctl.service netbird.service elektrine-uki-mount-data.service
+After=network-online.target systemd-sysctl.service elektrine-uki-mount-data.service
 Wants=network-online.target systemd-sysctl.service
 StartLimitIntervalSec=0
 
@@ -463,7 +442,7 @@ StartLimitIntervalSec=0
 Type=simple
 Environment=ELEKTRINE_ORACLE_ONLY=1
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
-Environment=MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1
+Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
@@ -544,7 +523,6 @@ RestrictSUIDSGID=true
 EOF
 
   chmod 0644 \
-    "${ROOTFS}/etc/systemd/system/netbird.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-rspamd.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-mta-outbound.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-mta-inbound.service" \
@@ -555,7 +533,6 @@ EOF
   install -m 0644 "${REPO_SRC}/deploy/infra/templates/mx-cert-sync.timer" "${ROOTFS}/etc/systemd/system/elektrine-cert-sync.timer"
 
   for unit in \
-    netbird.service \
     elektrine-rspamd.service \
     elektrine-mta-outbound.service \
     elektrine-mta-inbound.service \
@@ -582,8 +559,12 @@ set -uo pipefail
   ip -br addr 2>/dev/null || true
   echo "--- routes ---"
   ip route 2>/dev/null | head -n 4 || true
+  if ip link show wg-mesh >/dev/null 2>&1; then
+    echo "--- wireguard (wg-mesh) ---"
+    wg show wg-mesh latest-handshakes 2>/dev/null || true
+  fi
   echo "--- units ---"
-  for u in systemd-networkd netbird elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-maid-agent; do
+  for u in systemd-networkd elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-maid-agent; do
     state="$(systemctl is-active "$u" 2>/dev/null || true)"
     printf '%s=%s ' "$u" "${state:-unknown}"
   done
@@ -886,11 +867,11 @@ with open(packages_path, "r", encoding="utf-8") as fh:
 binaries = {}
 for rel in [
     "usr/local/bin/maid-node",
+    "usr/local/bin/uki-seal",
     "usr/local/bin/mta-inbound",
     "usr/local/bin/mta-outbound",
     "usr/local/bin/monarch",
     "usr/local/bin/kt-witness",
-    "usr/bin/netbird",
 ]:
     full = os.path.join(rootfs, rel)
     if os.path.isfile(full):
@@ -908,6 +889,8 @@ with open(manifest_path, "w", encoding="utf-8") as fh:
             "no_ssh": True,
             "no_pull_agent": True,
             "no_cloud_init": True,
+            "no_netbird": True,
+            "sev_snp_sealed_secrets": True,
             "lockdown": "confidentiality",
             "cmdline": cmdline,
             "kernel": kver,

@@ -1,21 +1,41 @@
 #!/usr/bin/env bash
-# Copies operator-managed non-executable config and TLS/DKIM/NetBird/witness state
-# from a read-only, noexec disk partition into the measured RAM rootfs at boot.
+# Unseals SEV-SNP hardware-bound secrets (or performs an explicit one-time
+# bootstrap seal-and-shred) from a read-only, noexec disk partition into the
+# measured RAM rootfs at boot.
 set -euo pipefail
 
 MOUNT_DIR="${ELEKTRINE_DATA_MOUNT:-/run/elektrine-data}"
+UKI_SEAL_BIN="${UKI_SEAL_BIN:-/usr/local/bin/uki-seal}"
+SEV_GUEST_DEV="${SEV_GUEST_DEV:-/dev/sev-guest}"
+WG_IMPORT_BIN="${WG_IMPORT_BIN:-/usr/local/libexec/elektrine-uki-import-wireguard}"
+WG_KEY_OUT_DIR="${WG_KEY_OUT_DIR:-/run/elektrine-wg}"
+SYSTEMD_NET_OUT_DIR="${SYSTEMD_NET_OUT_DIR:-/etc/systemd/network}"
 MOUNTED_BY_US=0
 MOUNTED_DEV=""
+STAGE_DIR=""
+UNSEAL_DIR=""
 
 cleanup() {
+  if [[ -n "${UNSEAL_DIR:-}" && -d "$UNSEAL_DIR" ]]; then
+    rm -rf "$UNSEAL_DIR" || true
+  fi
+  if [[ -n "${STAGE_DIR:-}" && -d "$STAGE_DIR" ]]; then
+    rm -rf "$STAGE_DIR" || true
+  fi
   if [[ "$MOUNTED_BY_US" -eq 1 ]] && mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
     umount "$MOUNT_DIR" || true
   fi
 }
 trap cleanup EXIT
 
+is_sev_guest_present() {
+  [[ -c "$SEV_GUEST_DEV" ]]
+}
+
 has_elektrine_markers() {
   local root="$1"
+  [[ -f "${root}/elektrine-sealed-secrets.bin" ]] && return 0
+  [[ -f "${root}/etc/wireguard/wg-mesh.conf" ]] && return 0
   [[ -f "${root}/etc/elektrine-maid-agent.env" ]] && return 0
   [[ -f "${root}/opt/elektrine-mta/mta.env" ]] && return 0
   [[ -f "${root}/opt/elektrine-monarch/monarch.env" ]] && return 0
@@ -27,6 +47,11 @@ mount_ro() {
   local dev="$1" target="$2"
   mount -o ro,noload,noexec,nosuid,nodev "$dev" "$target" 2>/dev/null \
     || mount -o ro,noexec,nosuid,nodev "$dev" "$target" 2>/dev/null
+}
+
+mount_rw() {
+  local dev="$1" target="$2"
+  mount -o rw,noexec,nosuid,nodev "$dev" "$target"
 }
 
 mount_data_device() {
@@ -119,10 +144,10 @@ import_cidata_network() {
   for dev in ${iso_devs[@]+"${iso_devs[@]}"}; do
     [[ -b "$dev" ]] || continue
     if mount -o ro,noexec,nosuid,nodev "$dev" "$cidata_mnt" 2>/dev/null; then
-      /usr/local/libexec/elektrine-uki-import-network "$cidata_mnt" /etc/systemd/network || true
+      /usr/local/libexec/elektrine-uki-import-network "$cidata_mnt" "$SYSTEMD_NET_OUT_DIR" || true
       umount "$cidata_mnt" 2>/dev/null || true
       shopt -s nullglob
-      local -a found=(/etc/systemd/network/10-elektrine-disk-*.network)
+      local -a found=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
       shopt -u nullglob
       if [[ "${#found[@]}" -gt 0 ]]; then
         echo "elektrine-uki-mount-data: imported network from ${dev} (cidata)"
@@ -133,14 +158,14 @@ import_cidata_network() {
   rmdir "$cidata_mnt" 2>/dev/null || true
 }
 
-# Pin control-plane / webhook URLs strictly to elektrine.com (HTTPS) or NetBird CGNAT (100.64.0.0/10).
+# Pin control-plane / webhook URLs strictly to elektrine.com (HTTPS) or WireGuard CGNAT (100.64.0.0/10).
 is_allowed_elektrine_url() {
   local raw="$1"
   local dq_re='^"(.*)"$'
   local sq_re="^'(.*)'$"
   local elektrine_re='^https://(api\.)?elektrine\.com(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!+,;=%-]*)?$'
   local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
-  local netbird_re="^https?://100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.${octet}\\.${octet}(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!+,;=%-]*)?$"
+  local wg_cgnat_re="^https?://100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.${octet}\\.${octet}(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!+,;=%-]*)?$"
   # Strip optional matching surrounding single or double quotes before validating.
   if [[ "$raw" =~ $dq_re ]]; then
     raw="${BASH_REMATCH[1]}"
@@ -148,7 +173,7 @@ is_allowed_elektrine_url() {
     raw="${BASH_REMATCH[1]}"
   fi
   [[ "$raw" =~ $elektrine_re ]] && return 0
-  [[ "$raw" =~ $netbird_re ]] && return 0
+  [[ "$raw" =~ $wg_cgnat_re ]] && return 0
   return 1
 }
 
@@ -223,8 +248,8 @@ sanitize_env_file() {
   mv -f "$tmp" "$dest"
 }
 
-MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_KT_VERIFY_PUBKEY_HEX|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_IDENTITY_ED25519_SEED_HEX|MTA_SEAL_ED25519_SEED_HEX|MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_ADMIN_ALLOW_NETBIRD_MESH|MONARCH_LISTEN|MONARCH_NODE_ID)$'
-MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_ADMIN_ALLOW_NETBIRD_MESH|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_ORACLE_ONLY|ELEKTRINE_HTTP_API_LISTEN)$'
+MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_KT_VERIFY_PUBKEY_HEX|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_IDENTITY_ED25519_SEED_HEX|MTA_SEAL_ED25519_SEED_HEX|MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_ADMIN_ALLOW_WG_MESH|MONARCH_LISTEN|MONARCH_NODE_ID)$'
+MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_ADMIN_ALLOW_WG_MESH|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_ORACLE_ONLY|ELEKTRINE_HTTP_API_LISTEN)$'
 MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MANAGE_INTERFACE|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY)$'
 KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_LISTEN)$'
 
@@ -240,7 +265,9 @@ copy_regular_tree() {
   fi
 
   mkdir -p "$dest_root"
-  chown "$owner" "$dest_root"
+  if [[ -n "$owner" && "$owner" != "-" ]]; then
+    chown "$owner" "$dest_root"
+  fi
   chmod "$dir_mode" "$dest_root"
 
   local src rel target rel_dir cur part
@@ -255,19 +282,241 @@ copy_regular_tree() {
       for part in "${parts[@]}"; do
         cur="${cur}/${part}"
         mkdir -p "$cur"
-        chown "$owner" "$cur"
+        if [[ -n "$owner" && "$owner" != "-" ]]; then
+          chown "$owner" "$cur"
+        fi
         chmod "$dir_mode" "$cur"
       done
     fi
     cp "$src" "$target"
-    chown "$owner" "$target"
+    if [[ -n "$owner" && "$owner" != "-" ]]; then
+      chown "$owner" "$target"
+    fi
     chmod "$file_mode" "$target"
   done < <(find -P "$src_root" -xdev -type f ! -type l -print0)
 }
 
+install_secrets_from_root() {
+  local secret_root="$1"
+  local status_file="$2"
+  local ram_root="${ELEKTRINE_RAM_ROOT:-}"
+  local owner_root="root:root"
+  local owner_mta="10001:10001"
+
+  if [[ -n "$ram_root" ]]; then
+    owner_root="-"
+    owner_mta="-"
+  fi
+
+  sanitize_env_file \
+    "${secret_root}/etc/elektrine-maid-agent.env" \
+    "${ram_root}/etc/elektrine-maid-agent.env" \
+    "0600" "$owner_root" \
+    "$MAID_AGENT_ENV_ALLOW_RE"
+
+  sanitize_env_file \
+    "${secret_root}/etc/elektrine-maid-credentials.env" \
+    "${ram_root}/etc/elektrine-maid-credentials.env" \
+    "0600" "$owner_root" \
+    '^(SERVER_ID|API_KEY)$'
+
+  sanitize_env_file \
+    "${secret_root}/opt/elektrine-mta/mta.env" \
+    "${ram_root}/opt/elektrine-mta/mta.env" \
+    "0600" "$owner_root" \
+    "$MTA_ENV_ALLOW_RE"
+
+  sanitize_env_file \
+    "${secret_root}/opt/elektrine-monarch/monarch.env" \
+    "${ram_root}/opt/elektrine-monarch/monarch.env" \
+    "0600" "$owner_root" \
+    "$MONARCH_ENV_ALLOW_RE"
+
+  sanitize_env_file \
+    "${secret_root}/etc/elektrine-kt-witness.env" \
+    "${ram_root}/etc/elektrine-kt-witness.env" \
+    "0600" "$owner_mta" \
+    "$KT_WITNESS_ENV_ALLOW_RE"
+
+  copy_regular_tree "${secret_root}/opt/elektrine/certs" "${ram_root}/opt/elektrine/certs" "0644" "$owner_root" "0755"
+  shopt -s nullglob
+  local key_file
+  for key_file in "${ram_root}/opt/elektrine/certs"/*.key.pem; do
+    chmod 0600 "$key_file"
+  done
+  shopt -u nullglob
+
+  # Legacy static DKIM keys + live DKIM store (with fallback migration from the old Docker volume).
+  copy_regular_tree "${secret_root}/opt/elektrine-mta/dkim" "${ram_root}/etc/elektrine/legacy-dkim" "0640" "$owner_mta" "0750"
+  if [[ -d "${secret_root}/var/lib/elektrine/dkim" && ! -L "${secret_root}/var/lib/elektrine/dkim" ]]; then
+    copy_regular_tree "${secret_root}/var/lib/elektrine/dkim" "${ram_root}/var/lib/elektrine/dkim" "0600" "$owner_mta" "0750"
+  elif [[ -d "${secret_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" && ! -L "${secret_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" ]]; then
+    copy_regular_tree "${secret_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" "${ram_root}/var/lib/elektrine/dkim" "0600" "$owner_mta" "0750"
+  fi
+
+  copy_regular_tree "${secret_root}/var/lib/kt-witness" "${ram_root}/var/lib/kt-witness" "0600" "$owner_mta" "0750"
+
+  if [[ -f "${secret_root}/etc/wireguard/wg-mesh.conf" && ! -L "${secret_root}/etc/wireguard/wg-mesh.conf" ]]; then
+    if [[ -x "$WG_IMPORT_BIN" ]] && "$WG_IMPORT_BIN" "${secret_root}/etc/wireguard/wg-mesh.conf" "$SYSTEMD_NET_OUT_DIR" "$WG_KEY_OUT_DIR"; then
+      printf 'wg_mesh=configured\n' >> "$status_file"
+    else
+      echo "elektrine-uki-mount-data: ERROR failed to import WireGuard config ${secret_root}/etc/wireguard/wg-mesh.conf" >&2
+      printf 'wg_mesh=ERROR\n' >> "$status_file"
+      return 1
+    fi
+  fi
+}
+
+stage_plaintext_secrets_for_seal() {
+  local src_root="$1"
+  local stage_root="$2"
+  local rel src dst
+
+  for rel in \
+    etc/elektrine-maid-agent.env \
+    etc/elektrine-maid-credentials.env \
+    etc/elektrine-kt-witness.env \
+    etc/wireguard/wg-mesh.conf \
+    opt/elektrine-mta/mta.env \
+    opt/elektrine-monarch/monarch.env; do
+    src="${src_root}/${rel}"
+    dst="${stage_root}/${rel}"
+    if [[ -f "$src" && ! -L "$src" ]]; then
+      mkdir -p "$(dirname "$dst")"
+      chmod 0700 "$(dirname "$dst")"
+      cp "$src" "$dst"
+      chmod 0600 "$dst"
+    fi
+  done
+
+  copy_regular_tree "${src_root}/opt/elektrine/certs" "${stage_root}/opt/elektrine/certs" "0600" "-" "0700"
+  copy_regular_tree "${src_root}/opt/elektrine-mta/dkim" "${stage_root}/opt/elektrine-mta/dkim" "0600" "-" "0700"
+  if [[ -d "${src_root}/var/lib/elektrine/dkim" && ! -L "${src_root}/var/lib/elektrine/dkim" ]]; then
+    copy_regular_tree "${src_root}/var/lib/elektrine/dkim" "${stage_root}/var/lib/elektrine/dkim" "0600" "-" "0700"
+  elif [[ -d "${src_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" && ! -L "${src_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" ]]; then
+    copy_regular_tree "${src_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" "${stage_root}/var/lib/elektrine/dkim" "0600" "-" "0700"
+  fi
+  copy_regular_tree "${src_root}/var/lib/kt-witness" "${stage_root}/var/lib/kt-witness" "0600" "-" "0700"
+}
+
+remount_rw_for_bootstrap() {
+  if [[ "$MOUNTED_BY_US" -eq 1 ]]; then
+    umount "$MOUNT_DIR"
+    mount_rw "$MOUNTED_DEV" "$MOUNT_DIR"
+  fi
+}
+
+remount_ro_after_bootstrap() {
+  if [[ "$MOUNTED_BY_US" -eq 1 ]]; then
+    umount "$MOUNT_DIR" 2>/dev/null || true
+    mount_ro "$MOUNTED_DEV" "$MOUNT_DIR" || true
+  fi
+}
+
+load_secrets_from_mounted_data() {
+  local status_file="$1"
+  local vault_file="${MOUNT_DIR}/elektrine-sealed-secrets.bin"
+  local bootstrap_marker="${MOUNT_DIR}/elektrine-uki-seal-bootstrap"
+
+  if [[ -L "$vault_file" ]]; then
+    echo "elektrine-uki-mount-data: ERROR refusing symlink sealed vault at ${vault_file}" >&2
+    printf 'secrets_vault=FAILED\n' >> "$status_file"
+    return 1
+  fi
+
+  # Case 1: Sealed vault present -> verify SEV-SNP hardware and unseal into private RAM.
+  if [[ -f "$vault_file" ]]; then
+    if ! is_sev_guest_present; then
+      echo "elektrine-uki-mount-data: ERROR sealed vault present at ${vault_file} but ${SEV_GUEST_DEV} is unavailable" >&2
+      printf 'secrets_vault=FAILED\n' >> "$status_file"
+      return 1
+    fi
+
+    UNSEAL_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-unseal.XXXXXX")"
+    chmod 0700 "$UNSEAL_DIR"
+
+    if ! "$UKI_SEAL_BIN" unseal --vault "$vault_file" --dest-dir "$UNSEAL_DIR"; then
+      echo "elektrine-uki-mount-data: ERROR failed to unseal ${vault_file}; refusing plaintext fallback" >&2
+      printf 'secrets_vault=FAILED\n' >> "$status_file"
+      rm -rf "$UNSEAL_DIR" || true
+      UNSEAL_DIR=""
+      return 1
+    fi
+
+    install_secrets_from_root "$UNSEAL_DIR" "$status_file"
+    rm -rf "$UNSEAL_DIR" || true
+    UNSEAL_DIR=""
+    printf 'secrets_vault=sealed (sev-snp-vcek-policy-measurement)\n' >> "$status_file"
+    return 0
+  fi
+
+  # Case 2: One-time explicit bootstrap seal on SEV-SNP when no vault exists yet.
+  if is_sev_guest_present && [[ -f "$bootstrap_marker" && ! -L "$bootstrap_marker" ]]; then
+    STAGE_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-seal-stage.XXXXXX")"
+    UNSEAL_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-unseal.XXXXXX")"
+    chmod 0700 "$STAGE_DIR" "$UNSEAL_DIR"
+
+    stage_plaintext_secrets_for_seal "$MOUNT_DIR" "$STAGE_DIR"
+
+    if ! remount_rw_for_bootstrap; then
+      echo "elektrine-uki-mount-data: ERROR failed to mount ${MOUNTED_DEV} rw for one-time bootstrap seal" >&2
+      printf 'secrets_vault=BOOTSTRAP_FAILED\n' >> "$status_file"
+      remount_ro_after_bootstrap
+      rm -rf "$STAGE_DIR" "$UNSEAL_DIR" || true
+      STAGE_DIR=""
+      UNSEAL_DIR=""
+      return 1
+    fi
+
+    if ! "$UKI_SEAL_BIN" seal --src-dir "$STAGE_DIR" --out "$vault_file" \
+      || ! "$UKI_SEAL_BIN" unseal --vault "$vault_file" --dest-dir "$UNSEAL_DIR"; then
+      echo "elektrine-uki-mount-data: ERROR bootstrap seal or read-back verify failed; preserving plaintext on disk" >&2
+      printf 'secrets_vault=BOOTSTRAP_FAILED\n' >> "$status_file"
+      remount_ro_after_bootstrap
+      rm -rf "$STAGE_DIR" "$UNSEAL_DIR" || true
+      STAGE_DIR=""
+      UNSEAL_DIR=""
+      return 1
+    fi
+
+    if ! "$UKI_SEAL_BIN" shred --root "$MOUNT_DIR"; then
+      echo "elektrine-uki-mount-data: ERROR sealed vault verified but shredding plaintext secrets failed" >&2
+      printf 'secrets_vault=BOOTSTRAP_SHRED_FAILED\n' >> "$status_file"
+      sync || true
+      remount_ro_after_bootstrap
+      rm -rf "$STAGE_DIR" "$UNSEAL_DIR" || true
+      STAGE_DIR=""
+      UNSEAL_DIR=""
+      return 1
+    fi
+
+    sync || true
+    remount_ro_after_bootstrap
+
+    install_secrets_from_root "$UNSEAL_DIR" "$status_file"
+    rm -rf "$STAGE_DIR" "$UNSEAL_DIR" || true
+    STAGE_DIR=""
+    UNSEAL_DIR=""
+    printf 'secrets_vault=bootstrapped-and-sealed (sev-snp-vcek-policy-measurement)\n' >> "$status_file"
+    return 0
+  fi
+
+  # Case 3: SEV-SNP active without sealed vault or explicit bootstrap marker -> fail closed.
+  if is_sev_guest_present; then
+    echo "elektrine-uki-mount-data: ERROR refusing unsealed plaintext secrets on SEV-SNP host without ${vault_file}" >&2
+    printf 'secrets_vault=REFUSED_UNSEALED_ON_SEV_SNP\n' >> "$status_file"
+    return 1
+  fi
+
+  # Case 4: Non-SEV-SNP host without vault -> local testing fallback.
+  install_secrets_from_root "$MOUNT_DIR" "$status_file"
+  printf 'secrets_vault=unsealed-no-sev-guest\n' >> "$status_file"
+  return 0
+}
+
 main() {
-  local mod="" attempt=0 mounted=0 status_file="/run/elektrine-uki-mount.status"
-  for mod in virtio_pci virtio_blk virtio_scsi sd_mod ahci nvme scsi_mod ext4 sr_mod cdrom isofs virtio_net e1000 e1000e; do
+  local mod="" attempt=0 mounted=0 status_file="/run/elektrine-uki-mount.status" secret_rc=0
+  for mod in virtio_pci virtio_blk virtio_scsi sd_mod ahci nvme scsi_mod ext4 sr_mod cdrom isofs virtio_net e1000 e1000e wireguard; do
     modprobe -q "$mod" 2>/dev/null || true
   done
   udevadm trigger --type=subsystems --action=add 2>/dev/null || true
@@ -291,58 +540,12 @@ main() {
     printf 'data_dev=%s\n' "$MOUNTED_DEV" >> "$status_file"
 
     if [[ -x /usr/local/libexec/elektrine-uki-import-network ]]; then
-      /usr/local/libexec/elektrine-uki-import-network "${MOUNT_DIR}" /etc/systemd/network || true
+      /usr/local/libexec/elektrine-uki-import-network "${MOUNT_DIR}" "$SYSTEMD_NET_OUT_DIR" || true
     fi
 
-    sanitize_env_file \
-      "${MOUNT_DIR}/etc/elektrine-maid-agent.env" \
-      "/etc/elektrine-maid-agent.env" \
-      "0600" "root:root" \
-      "$MAID_AGENT_ENV_ALLOW_RE"
-
-    sanitize_env_file \
-      "${MOUNT_DIR}/etc/elektrine-maid-credentials.env" \
-      "/etc/elektrine-maid-credentials.env" \
-      "0600" "root:root" \
-      '^(SERVER_ID|API_KEY)$'
-
-    sanitize_env_file \
-      "${MOUNT_DIR}/opt/elektrine-mta/mta.env" \
-      "/opt/elektrine-mta/mta.env" \
-      "0600" "root:root" \
-      "$MTA_ENV_ALLOW_RE"
-
-    sanitize_env_file \
-      "${MOUNT_DIR}/opt/elektrine-monarch/monarch.env" \
-      "/opt/elektrine-monarch/monarch.env" \
-      "0600" "root:root" \
-      "$MONARCH_ENV_ALLOW_RE"
-
-    sanitize_env_file \
-      "${MOUNT_DIR}/etc/elektrine-kt-witness.env" \
-      "/etc/elektrine-kt-witness.env" \
-      "0600" "10001:10001" \
-      "$KT_WITNESS_ENV_ALLOW_RE"
-
-    copy_regular_tree "${MOUNT_DIR}/opt/elektrine/certs" "/opt/elektrine/certs" "0644" "root:root" "0755"
-    shopt -s nullglob
-    local key_file
-    for key_file in /opt/elektrine/certs/*.key.pem; do
-      chmod 0600 "$key_file"
-    done
-    shopt -u nullglob
-
-    # Legacy static DKIM keys + live DKIM store (with fallback migration from the old Docker volume).
-    copy_regular_tree "${MOUNT_DIR}/opt/elektrine-mta/dkim" "/etc/elektrine/legacy-dkim" "0640" "10001:10001" "0750"
-    if [[ -d "${MOUNT_DIR}/var/lib/elektrine/dkim" && ! -L "${MOUNT_DIR}/var/lib/elektrine/dkim" ]]; then
-      copy_regular_tree "${MOUNT_DIR}/var/lib/elektrine/dkim" "/var/lib/elektrine/dkim" "0600" "10001:10001" "0750"
-    elif [[ -d "${MOUNT_DIR}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" && ! -L "${MOUNT_DIR}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" ]]; then
-      copy_regular_tree "${MOUNT_DIR}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" "/var/lib/elektrine/dkim" "0600" "10001:10001" "0750"
+    if ! load_secrets_from_mounted_data "$status_file"; then
+      secret_rc=1
     fi
-
-    copy_regular_tree "${MOUNT_DIR}/var/lib/kt-witness" "/var/lib/kt-witness" "0600" "10001:10001" "0750"
-    copy_regular_tree "${MOUNT_DIR}/var/lib/netbird" "/var/lib/netbird" "0600" "root:root" "0700"
-    copy_regular_tree "${MOUNT_DIR}/etc/netbird" "/etc/netbird" "0644" "root:root" "0755"
   else
     echo "elektrine-uki-mount-data: WARNING no elektrine data partition found after 15 attempts" >&2
     printf 'data_dev=MISSING\n' >> "$status_file"
@@ -350,12 +553,12 @@ main() {
   fi
 
   shopt -s nullglob
-  local -a imported_nets=(/etc/systemd/network/10-elektrine-disk-*.network)
+  local -a imported_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
   shopt -u nullglob
   if [[ "${#imported_nets[@]}" -eq 0 ]]; then
     import_cidata_network
     shopt -s nullglob
-    imported_nets=(/etc/systemd/network/10-elektrine-disk-*.network)
+    imported_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
     shopt -u nullglob
   fi
 
@@ -373,6 +576,8 @@ main() {
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-networkd.service 2>/dev/null; then
     networkctl reload || true
   fi
+
+  return "$secret_rc"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

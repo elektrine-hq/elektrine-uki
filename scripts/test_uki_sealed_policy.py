@@ -90,11 +90,12 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                 [
                     "MONARCH_ORACLE_API_KEY=oracle-secret",
                     "MONARCH_ADMIN_API_KEY=admin-secret",
-                    "MONARCH_LISTEN=100.64.0.10:18081",
+                    "MONARCH_LISTEN=100.127.250.2:18081",
                     "MONARCH_NODE_ID=1",
-                    "MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1",
+                    "MONARCH_ADMIN_ALLOW_WG_MESH=1",
                     "ELEKTRINE_HTTP_REQUIRE_HMAC=1",
-                    # Disallowed keys:
+                    # Legacy/disallowed keys:
+                    "MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1",
                     "MONARCH_CONTROL_SOCKET=/tmp/evil.sock",
                     "LD_LIBRARY_PATH=/tmp/evil",
                     "ELEKTRINE_API_KEY=legacy",
@@ -107,9 +108,9 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             {
                 "MONARCH_ORACLE_API_KEY": "oracle-secret",
                 "MONARCH_ADMIN_API_KEY": "admin-secret",
-                "MONARCH_LISTEN": "100.64.0.10:18081",
+                "MONARCH_LISTEN": "100.127.250.2:18081",
                 "MONARCH_NODE_ID": "1",
-                "MONARCH_ADMIN_ALLOW_NETBIRD_MESH": "1",
+                "MONARCH_ADMIN_ALLOW_WG_MESH": "1",
                 "ELEKTRINE_HTTP_REQUIRE_HMAC": "1",
             },
         )
@@ -166,7 +167,7 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             },
         )
 
-    def test_url_pinning_accepts_only_elektrine_https_or_netbird_cgnat(self) -> None:
+    def test_url_pinning_accepts_only_elektrine_https_or_cgnat(self) -> None:
         allowed = [
             "https://elektrine.com",
             "https://elektrine.com/api/mta/inbound",
@@ -215,6 +216,136 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             self.assertFalse(dest.exists(), "symlink env file must be ignored")
 
 
+class TestVaultAndMarkersPolicy(unittest.TestCase):
+    def test_has_elektrine_markers_recognizes_vault_and_wireguard_conf(self) -> None:
+        for rel in ("elektrine-sealed-secrets.bin", "etc/wireguard/wg-mesh.conf"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("marker", encoding="utf-8")
+                res = run_bash(
+                    f'source "{MOUNT_SCRIPT}"\n'
+                    f'has_elektrine_markers "{root}"\n'
+                )
+                self.assertEqual(res.returncode, 0, msg=f"expected marker match for {rel}")
+
+    def test_sev_snp_refuses_unsealed_plaintext_without_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            mnt = root / "mnt"
+            ram = root / "ram"
+            mnt.mkdir()
+            ram.mkdir()
+            (mnt / "opt/elektrine-mta").mkdir(parents=True)
+            (mnt / "opt/elektrine-mta/mta.env").write_text(
+                "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com\n", encoding="utf-8"
+            )
+            status = root / "mount.status"
+            status.write_text("", encoding="utf-8")
+
+            res = run_bash(
+                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}"\n'
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'is_sev_guest_present() {{ return 0; }}\n'
+                f'load_secrets_from_mounted_data "{status}"\n'
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("REFUSED_UNSEALED_ON_SEV_SNP", status.read_text(encoding="utf-8"))
+            self.assertFalse((ram / "opt/elektrine-mta/mta.env").exists())
+
+    def test_vault_failure_does_not_fall_back_to_plaintext(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            mnt = root / "mnt"
+            ram = root / "ram"
+            mnt.mkdir()
+            ram.mkdir()
+            (mnt / "elektrine-sealed-secrets.bin").write_bytes(b"corrupt")
+            (mnt / "opt/elektrine-mta").mkdir(parents=True)
+            (mnt / "opt/elektrine-mta/mta.env").write_text(
+                "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com\n", encoding="utf-8"
+            )
+            fake_sealer = root / "fake-uki-seal"
+            fake_sealer.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            fake_sealer.chmod(0o755)
+            status = root / "mount.status"
+            status.write_text("", encoding="utf-8")
+
+            res = run_bash(
+                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" UKI_SEAL_BIN="{fake_sealer}"\n'
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'is_sev_guest_present() {{ return 0; }}\n'
+                f'load_secrets_from_mounted_data "{status}"\n'
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("secrets_vault=FAILED", status.read_text(encoding="utf-8"))
+            self.assertFalse((ram / "opt/elektrine-mta/mta.env").exists())
+
+    def test_one_time_bootstrap_seals_verifies_shreds_and_loads_wg(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            mnt = root / "mnt"
+            ram = root / "ram"
+            net_out = root / "systemd-network"
+            wg_keys = root / "wg-keys"
+            mnt.mkdir()
+            ram.mkdir()
+            net_out.mkdir()
+            wg_keys.mkdir()
+            (mnt / "opt/elektrine-mta").mkdir(parents=True)
+            (mnt / "etc/wireguard").mkdir(parents=True)
+            (mnt / "opt/elektrine-mta/mta.env").write_text(
+                "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com\n", encoding="utf-8"
+            )
+            (mnt / "etc/wireguard/wg-mesh.conf").write_text(
+                "[Interface]\n"
+                "PrivateKey=ERERERERERERERERERERERERERERERERERERERERERE=\n"
+                "Address=100.127.250.2/24\n"
+                "[Peer]\n"
+                "PublicKey=IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\n"
+                "AllowedIPs=100.127.250.1/32\n",
+                encoding="utf-8",
+            )
+            (mnt / "elektrine-uki-seal-bootstrap").write_text("", encoding="utf-8")
+
+            fake_sealer = root / "fake-uki-seal"
+            fake_sealer.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'cmd="$1"; shift\n'
+                'case "$cmd" in\n'
+                '  seal) src=""; out=""; while [[ $# -gt 0 ]]; do case "$1" in --src-dir) src="$2"; shift 2;; --out) out="$2"; shift 2;; *) shift;; esac; done; tar -cf "$out" -C "$src" . ;;\n'
+                '  unseal) vault=""; dst=""; while [[ $# -gt 0 ]]; do case "$1" in --vault) vault="$2"; shift 2;; --dest-dir) dst="$2"; shift 2;; *) shift;; esac; done; mkdir -p "$dst"; tar -xf "$vault" -C "$dst" ;;\n'
+                '  shred) rt=""; while [[ $# -gt 0 ]]; do case "$1" in --root) rt="$2"; shift 2;; *) shift;; esac; done; rm -f "$rt/opt/elektrine-mta/mta.env" "$rt/etc/wireguard/wg-mesh.conf" "$rt/elektrine-uki-seal-bootstrap" ;;\n'
+                '  *) exit 2 ;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            fake_sealer.chmod(0o755)
+            status = root / "mount.status"
+            status.write_text("", encoding="utf-8")
+
+            res = run_bash(
+                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" '
+                f'UKI_SEAL_BIN="{fake_sealer}" WG_IMPORT_BIN="{SCRIPTS_DIR / "import_wireguard.py"}" '
+                f'SYSTEMD_NET_OUT_DIR="{net_out}" WG_KEY_OUT_DIR="{wg_keys}"\n'
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'is_sev_guest_present() {{ return 0; }}\n'
+                f'load_secrets_from_mounted_data "{status}"\n'
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            st = status.read_text(encoding="utf-8")
+            self.assertIn("secrets_vault=bootstrapped-and-sealed (sev-snp-vcek-policy-measurement)", st)
+            self.assertIn("wg_mesh=configured", st)
+            self.assertTrue((mnt / "elektrine-sealed-secrets.bin").exists())
+            self.assertFalse((mnt / "opt/elektrine-mta/mta.env").exists())
+            self.assertFalse((mnt / "elektrine-uki-seal-bootstrap").exists())
+            self.assertTrue((ram / "opt/elektrine-mta/mta.env").exists())
+            self.assertTrue((net_out / "20-elektrine-wg-mesh.netdev").exists())
+            self.assertTrue((net_out / "20-elektrine-wg-mesh.network").exists())
+
+
 class TestSealedUkiBuildInvariants(unittest.TestCase):
     def test_rootfs_excludes_interactive_and_mutable_escape_hatches(self) -> None:
         build_src = BUILD_ROOTFS.read_text(encoding="utf-8")
@@ -234,10 +365,19 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "sudoers",
             "ssh_meter",
             "/opt/elektrine-mta/bin",
+            "/usr/bin/netbird",
+            "netbird.service",
+            "/var/lib/netbird",
+            "/etc/netbird",
+            "MONARCH_ADMIN_ALLOW_NETBIRD_MESH",
         ]
         for token in forbidden_in_build:
             self.assertNotIn(token, build_code, msg=f"forbidden token {token!r} found in build-rootfs.sh")
 
+        self.assertIsNone(
+            re.search(r"(?i)(?<!no_)netbird", build_code),
+            "netbird must not appear in build-rootfs.sh except as no_netbird marker",
+        )
         self.assertIsNone(
             re.search(r"\bsudo\b", build_code),
             "sudo package/command must not appear in build-rootfs.sh",
@@ -247,12 +387,13 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "SSH port 22 must not be opened in nftables rules",
         )
 
-        for token in ["ssh.service", "cloud-init", "elektrine-pull-agent"]:
-            self.assertNotIn(token, mount_svc, msg=f"stale unit {token!r} in mount service")
-            self.assertNotIn(token, mount_sh, msg=f"stale reference {token!r} in mount script")
+        for token in ["ssh.service", "cloud-init", "elektrine-pull-agent", "netbird", "/usr/bin/netbird", "netbird.service", "/var/lib/netbird"]:
+            self.assertNotIn(token, mount_svc.lower(), msg=f"stale unit {token!r} in mount service")
+            self.assertNotIn(token, mount_sh.lower(), msg=f"stale reference {token!r} in mount script")
 
     def test_rootfs_enforces_lockdown_noexec_and_measured_execs(self) -> None:
         build_src = BUILD_ROOTFS.read_text(encoding="utf-8")
+        mount_sh = MOUNT_SCRIPT.read_text(encoding="utf-8")
 
         required_tokens = [
             "lockdown=confidentiality",
@@ -265,11 +406,15 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "kernel.sysrq = 0",
             "noexec,nosuid,nodev,lowerdir=/newroot/${dir}",
             "size=64m,mode=1777,noexec,nosuid,nodev",
+            "no_netbird=true",
+            "sev_snp_sealed_secrets=true",
+            "/usr/local/bin/uki-seal",
+            "elektrine-uki-import-wireguard",
             "ExecStart=/usr/local/bin/mta-outbound",
             "ExecStart=/usr/local/bin/mta-inbound",
             "Group=elektrine",
             "Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1",
-            "Environment=MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1",
+            "Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1",
             "Environment=RAM_ONLY=true",
             "Environment=CREDENTIALS_FILE=/etc/elektrine-maid-credentials.env",
             "debug-shell.service",
@@ -279,9 +424,13 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "usermod -s /usr/sbin/nologin root",
             "passwd -l root",
             '"sealed": True',
+            '"no_netbird": True',
+            '"sev_snp_sealed_secrets": True',
         ]
         for token in required_tokens:
             self.assertIn(token, build_src, msg=f"missing required hardening token {token!r}")
+
+        self.assertIn("elektrine-sealed-secrets.bin", mount_sh)
 
 
 if __name__ == "__main__":

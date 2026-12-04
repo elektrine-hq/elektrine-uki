@@ -3,8 +3,6 @@
 ARG RUST_IMAGE="rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c"
 ARG DEBIAN_IMAGE="debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc"
 ARG SOURCE_DATE_EPOCH=0
-ARG NETBIRD_VERSION="0.84.1"
-ARG NETBIRD_SHA256="f15fa32026307d58e41f8a7905d5f5448f902b3cb9af912f807fcc90aba18ded"
 
 FROM ${RUST_IMAGE} AS maid-builder
 ARG SOURCE_DATE_EPOCH=0
@@ -58,20 +56,19 @@ COPY elektrine-mta/crates/elektrine-core/ /build/elektrine-mta/crates/elektrine-
 RUN find crates ../elektrine-mta/crates/elektrine-core -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
  && cargo build --locked --release --bin kt-witness
 
-FROM ${DEBIAN_IMAGE} AS netbird-fetch
-ARG NETBIRD_VERSION
-ARG NETBIRD_SHA256
+FROM ${RUST_IMAGE} AS uki-seal-builder
+ARG SOURCE_DATE_EPOCH=0
+WORKDIR /build
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      curl \
-      ca-certificates \
- && rm -rf /var/lib/apt/lists/* \
- && curl -fsSL -o /tmp/netbird.tar.gz \
-      "https://github.com/netbirdio/netbird/releases/download/v${NETBIRD_VERSION}/netbird_${NETBIRD_VERSION}_linux_amd64.tar.gz" \
- && echo "${NETBIRD_SHA256}  /tmp/netbird.tar.gz" | sha256sum -c - \
- && tar -xzf /tmp/netbird.tar.gz -C /usr/bin netbird \
- && chmod 0755 /usr/bin/netbird \
- && rm -f /tmp/netbird.tar.gz
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
+    CARGO_INCREMENTAL=0 \
+    RUSTFLAGS="--remap-path-prefix=/build=/src --remap-path-prefix=/usr/local/cargo=/cargo"
+
+COPY elektrine-mta/Cargo.toml elektrine-mta/Cargo.lock ./
+COPY elektrine-mta/crates/ ./crates/
+
+RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
+ && cargo build --locked --release --bin uki-seal
 
 FROM ${DEBIAN_IMAGE} AS uki-builder-base
 ARG SOURCE_DATE_EPOCH=0
@@ -95,6 +92,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /src
 COPY --from=maid-builder /build/target/release/maid-node /usr/local/bin/maid-node
+COPY --from=uki-seal-builder /build/target/release/uki-seal /usr/local/bin/uki-seal
 COPY deploy/ /src/deploy/
 COPY scripts/ /src/scripts/
 COPY elektrine-mta/config/rspamd/ /src/elektrine-mta/config/rspamd/
@@ -108,4 +106,3 @@ COPY --from=mta-builder /build/target/release/mta-inbound /usr/local/bin/mta-inb
 COPY --from=mta-builder /build/target/release/mta-outbound /usr/local/bin/mta-outbound
 COPY --from=mta-builder /build/target/release/monarch /usr/local/bin/monarch
 COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness /usr/local/bin/kt-witness
-COPY --from=netbird-fetch /usr/bin/netbird /usr/bin/netbird

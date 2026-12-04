@@ -4,7 +4,7 @@
 import json
 import sys
 
-FORBIDDEN_PACKAGES = ("openssh-server", "sudo", "cloud-init", "netplan.io")
+FORBIDDEN_PACKAGES = ("openssh-server", "sudo", "cloud-init", "netplan.io", "netbird")
 
 
 def main() -> int:
@@ -19,6 +19,8 @@ def main() -> int:
     assert manifest.get("no_ssh") is True, manifest
     assert manifest.get("no_pull_agent") is True, manifest
     assert manifest.get("no_cloud_init") is True, manifest
+    assert manifest.get("no_netbird") is True, manifest
+    assert manifest.get("sev_snp_sealed_secrets") is True, manifest
     assert manifest.get("lockdown") == "confidentiality", manifest
     assert "lockdown=confidentiality" in manifest.get("cmdline", ""), manifest
 
@@ -30,13 +32,14 @@ def main() -> int:
 
     binaries = manifest.get("binaries", {})
     assert "/usr/local/bin/maid-node" in binaries, "missing measured maid-node binary hash"
+    assert "/usr/local/bin/uki-seal" in binaries, "missing measured uki-seal binary hash"
+    assert "/usr/bin/netbird" not in binaries, "unexpected /usr/bin/netbird in sealed UKI manifest"
     if manifest.get("profile") == "mx":
         for required in (
             "/usr/local/bin/mta-inbound",
             "/usr/local/bin/mta-outbound",
             "/usr/local/bin/monarch",
             "/usr/local/bin/kt-witness",
-            "/usr/bin/netbird",
         ):
             assert required in binaries, f"missing measured binary hash: {required}"
 

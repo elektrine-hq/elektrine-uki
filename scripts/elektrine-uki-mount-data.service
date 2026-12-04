@@ -1,9 +1,9 @@
 [Unit]
-Description=Load sanitized Elektrine config and TLS data from read-only disk
+Description=Unseal hardware-bound Elektrine secrets and load sanitized config into RAM
 DefaultDependencies=no
 After=local-fs.target systemd-udevd.service systemd-udev-trigger.service
 Wants=systemd-udev-trigger.service
-Before=sysinit.target systemd-networkd.service netbird.service elektrine-rspamd.service elektrine-mta-outbound.service elektrine-mta-inbound.service elektrine-monarch.service elektrine-kt-witness.service elektrine-maid-agent.service elektrine-cert-sync.service
+Before=sysinit.target systemd-networkd.service elektrine-rspamd.service elektrine-mta-outbound.service elektrine-mta-inbound.service elektrine-monarch.service elektrine-kt-witness.service elektrine-maid-agent.service elektrine-cert-sync.service
 
 [Service]
 Type=oneshot
