@@ -356,6 +356,8 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+Environment=ELEKTRINE_MX_HOSTNAME=mx.elektrine.com
+Environment=ELEKTRINE_MX_ROLE=primary
 Environment=ELEKTRINE_PRIMARY_DOMAIN=elektrine.com
 Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
 Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
