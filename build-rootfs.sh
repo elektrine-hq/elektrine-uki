@@ -14,7 +14,16 @@ MONARCH_BIN="${UKI_MONARCH_BIN:-/usr/local/bin/monarch}"
 KT_WITNESS_BIN="${UKI_KT_WITNESS_BIN:-/usr/local/bin/kt-witness}"
 UKI_SEAL_BIN="${UKI_SEAL_BIN:-/usr/local/bin/uki-seal}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
-DEBIAN_MIRROR="${UKI_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
+UKI_DEBIAN_SNAPSHOT="${UKI_DEBIAN_SNAPSHOT:-}"
+if [[ -n "$UKI_DEBIAN_SNAPSHOT" ]]; then
+  DEBIAN_MIRROR="${UKI_DEBIAN_MIRROR:-http://snapshot.debian.org/archive/debian/${UKI_DEBIAN_SNAPSHOT}}"
+else
+  DEBIAN_MIRROR="${UKI_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
+fi
+UKI_BOOTSTRAP_PUBKEY="${UKI_BOOTSTRAP_PUBKEY:-}"
+UKI_VCPU_COUNT="${UKI_VCPU_COUNT:-2}"
+UKI_VCPU_TYPE="${UKI_VCPU_TYPE:-EPYC-v4}"
+UKI_OVMF_SHA256="${UKI_OVMF_SHA256:-}"
 UKI_MTA_TREE_SHA="${UKI_MTA_TREE_SHA:-baked}"
 UKI_RSPAMD_SHA="${UKI_RSPAMD_SHA:-static}"
 
@@ -89,11 +98,17 @@ fi
 
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
+MMDEBSTRAP_EXTRA_ARGS=()
+if [[ -n "$UKI_DEBIAN_SNAPSHOT" ]]; then
+  MMDEBSTRAP_EXTRA_ARGS+=(--aptopt='Acquire::Check-Valid-Until "false"')
+fi
+
 mmdebstrap \
   --mode=root \
   --variant=minbase \
   --arch=amd64 \
   --include="$PKG_CSV" \
+  "${MMDEBSTRAP_EXTRA_ARGS[@]}" \
   trixie \
   "$ROOTFS" \
   "$DEBIAN_MIRROR"
@@ -129,6 +144,14 @@ install -m 0755 "${REPO_SRC}/deploy/uki/scripts/import_wireguard.py" "${ROOTFS}/
 install -m 0755 "${REPO_SRC}/scripts/deploy/sync_mx_cert.sh" "${ROOTFS}/usr/local/sbin/elektrine-cert-sync"
 install -m 0755 "${REPO_SRC}/deploy/infra/templates/mx-firewall.sh" "${ROOTFS}/usr/local/sbin/elektrine-firewall"
 
+SIGNED_BOOTSTRAP_ENFORCED="false"
+if [[ -n "$UKI_BOOTSTRAP_PUBKEY" ]]; then
+  install -d -m 0755 "${ROOTFS}/etc/elektrine"
+  printf '%s\n' "$UKI_BOOTSTRAP_PUBKEY" > "${ROOTFS}/etc/elektrine/uki-bootstrap-pubkey.ed25519"
+  chmod 0444 "${ROOTFS}/etc/elektrine/uki-bootstrap-pubkey.ed25519"
+  SIGNED_BOOTSTRAP_ENFORCED="true"
+fi
+
 cat > "${ROOTFS}/etc/elektrine-uki-native" <<EOF
 profile=${PROFILE}
 sealed=true
@@ -137,6 +160,7 @@ no_pull_agent=true
 no_cloud_init=true
 no_netbird=true
 sev_snp_sealed_secrets=true
+signed_bootstrap_enforced=${SIGNED_BOOTSTRAP_ENFORCED}
 lockdown=confidentiality
 EOF
 chmod 0644 "${ROOTFS}/etc/elektrine-uki-native"
@@ -845,7 +869,12 @@ python3 - <<'PY' \
   "$SQUASHFS_BYTES" \
   "${WORK_DIR}/cmdline.txt" \
   "${WORK_DIR}/packages.txt" \
-  "$ROOTFS"
+  "$ROOTFS" \
+  "$UKI_DEBIAN_SNAPSHOT" \
+  "$SIGNED_BOOTSTRAP_ENFORCED" \
+  "$UKI_VCPU_COUNT" \
+  "$UKI_VCPU_TYPE" \
+  "$UKI_OVMF_SHA256"
 import hashlib, json, os, sys
 
 (
@@ -857,7 +886,12 @@ import hashlib, json, os, sys
     cmdline_path,
     packages_path,
     rootfs,
-) = sys.argv[1:9]
+    debian_snapshot,
+    signed_bootstrap_enforced,
+    vcpu_count,
+    vcpu_type,
+    ovmf_sha256,
+) = sys.argv[1:14]
 
 with open(efi_path + ".sha256", "r", encoding="utf-8") as fh:
     digest = fh.read().strip()
@@ -883,29 +917,40 @@ for rel in [
                 h.update(chunk)
         binaries["/" + rel] = h.hexdigest()
 
+efi_name = os.path.basename(efi_path)
+sev_snp_measure_cmd = (
+    f"sev-snp-measure --mode snp --vcpus={vcpu_count} "
+    f"--vcpu-type={vcpu_type} --ovmf=/path/to/OVMF.fd --kernel={efi_name}"
+)
+
+manifest = {
+    "profile": profile,
+    "sealed": True,
+    "no_ssh": True,
+    "no_pull_agent": True,
+    "no_cloud_init": True,
+    "no_netbird": True,
+    "sev_snp_sealed_secrets": True,
+    "signed_bootstrap_enforced": signed_bootstrap_enforced == "true",
+    "lockdown": "confidentiality",
+    "cmdline": cmdline,
+    "kernel": kver,
+    "size_bytes": os.path.getsize(efi_path),
+    "squashfs_bytes": int(squashfs_bytes),
+    "sha256": digest,
+    "vcpu_count": int(vcpu_count),
+    "vcpu_type": vcpu_type,
+    "sev_snp_measure_cmd": sev_snp_measure_cmd,
+    "binaries": binaries,
+    "packages": packages,
+}
+if debian_snapshot:
+    manifest["debian_snapshot"] = debian_snapshot
+if ovmf_sha256:
+    manifest["ovmf_sha256"] = ovmf_sha256
+
 with open(manifest_path, "w", encoding="utf-8") as fh:
-    json.dump(
-        {
-            "profile": profile,
-            "sealed": True,
-            "no_ssh": True,
-            "no_pull_agent": True,
-            "no_cloud_init": True,
-            "no_netbird": True,
-            "sev_snp_sealed_secrets": True,
-            "lockdown": "confidentiality",
-            "cmdline": cmdline,
-            "kernel": kver,
-            "size_bytes": os.path.getsize(efi_path),
-            "squashfs_bytes": int(squashfs_bytes),
-            "sha256": digest,
-            "binaries": binaries,
-            "packages": packages,
-        },
-        fh,
-        indent=2,
-        sort_keys=True,
-    )
+    json.dump(manifest, fh, indent=2, sort_keys=True)
     fh.write("\n")
 PY
 

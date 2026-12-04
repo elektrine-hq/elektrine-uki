@@ -468,7 +468,23 @@ load_secrets_from_mounted_data() {
       return 1
     fi
 
-    if ! "$UKI_SEAL_BIN" seal --src-dir "$STAGE_DIR" --out "$vault_file" \
+    local bootstrap_pubkey="${UKI_BOOTSTRAP_PUBKEY_FILE:-/etc/elektrine/uki-bootstrap-pubkey.ed25519}"
+    local bootstrap_manifest="${MOUNT_DIR}/elektrine-uki-bootstrap.sig.json"
+    local -a seal_args=(seal --src-dir "$STAGE_DIR" --out "$vault_file")
+    if [[ -f "$bootstrap_pubkey" && ! -L "$bootstrap_pubkey" ]]; then
+      if [[ ! -f "$bootstrap_manifest" || -L "$bootstrap_manifest" ]]; then
+        echo "elektrine-uki-mount-data: ERROR UKI requires offline-signed bootstrap manifest at ${bootstrap_manifest}" >&2
+        printf 'secrets_vault=BOOTSTRAP_UNSIGNED_REJECTED\n' >> "$status_file"
+        remount_ro_after_bootstrap
+        rm -rf "$STAGE_DIR" "$UNSEAL_DIR" || true
+        STAGE_DIR=""
+        UNSEAL_DIR=""
+        return 1
+      fi
+      seal_args+=(--bootstrap-pubkey "$bootstrap_pubkey" --bootstrap-manifest "$bootstrap_manifest")
+    fi
+
+    if ! "$UKI_SEAL_BIN" "${seal_args[@]}" \
       || ! "$UKI_SEAL_BIN" unseal --vault "$vault_file" --dest-dir "$UNSEAL_DIR"; then
       echo "elektrine-uki-mount-data: ERROR bootstrap seal or read-back verify failed; preserving plaintext on disk" >&2
       printf 'secrets_vault=BOOTSTRAP_FAILED\n' >> "$status_file"

@@ -345,6 +345,70 @@ class TestVaultAndMarkersPolicy(unittest.TestCase):
             self.assertTrue((net_out / "20-elektrine-wg-mesh.netdev").exists())
             self.assertTrue((net_out / "20-elektrine-wg-mesh.network").exists())
 
+    def test_signed_bootstrap_rejects_unsigned_disk_and_passes_manifest_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            mnt = root / "mnt"
+            ram = root / "ram"
+            mnt.mkdir()
+            ram.mkdir()
+            (mnt / "opt/elektrine-mta").mkdir(parents=True)
+            (mnt / "opt/elektrine-mta/mta.env").write_text(
+                "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com\n", encoding="utf-8"
+            )
+            (mnt / "elektrine-uki-seal-bootstrap").write_text("", encoding="utf-8")
+            pubkey = root / "uki-bootstrap-pubkey.ed25519"
+            pubkey.write_text("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", encoding="utf-8")
+
+            recorded_args = root / "seal.args"
+            fake_sealer = root / "fake-uki-seal"
+            fake_sealer.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'cmd="$1"; shift\n'
+                'case "$cmd" in\n'
+                f'  seal) printf "%s\\n" "$@" > "{recorded_args}"; src=""; out=""; while [[ $# -gt 0 ]]; do case "$1" in --src-dir) src="$2"; shift 2;; --out) out="$2"; shift 2;; --bootstrap-pubkey|--bootstrap-manifest) shift 2;; *) shift;; esac; done; tar -cf "$out" -C "$src" . ;;\n'
+                '  unseal) vault=""; dst=""; while [[ $# -gt 0 ]]; do case "$1" in --vault) vault="$2"; shift 2;; --dest-dir) dst="$2"; shift 2;; *) shift;; esac; done; mkdir -p "$dst"; tar -xf "$vault" -C "$dst" ;;\n'
+                '  shred) rt=""; while [[ $# -gt 0 ]]; do case "$1" in --root) rt="$2"; shift 2;; *) shift;; esac; done; rm -f "$rt/opt/elektrine-mta/mta.env" "$rt/elektrine-uki-seal-bootstrap" "$rt/elektrine-uki-bootstrap.sig.json" ;;\n'
+                '  *) exit 2 ;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            fake_sealer.chmod(0o755)
+            status = root / "mount.status"
+            status.write_text("", encoding="utf-8")
+
+            # Missing elektrine-uki-bootstrap.sig.json must fail closed when pubkey is baked in.
+            res_unsigned = run_bash(
+                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" '
+                f'UKI_SEAL_BIN="{fake_sealer}" UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'is_sev_guest_present() {{ return 0; }}\n'
+                f'load_secrets_from_mounted_data "{status}"\n'
+            )
+            self.assertNotEqual(res_unsigned.returncode, 0)
+            self.assertIn("BOOTSTRAP_UNSIGNED_REJECTED", status.read_text(encoding="utf-8"))
+            self.assertFalse((mnt / "elektrine-sealed-secrets.bin").exists())
+
+            # With elektrine-uki-bootstrap.sig.json present, uki-seal receives both flags.
+            manifest = mnt / "elektrine-uki-bootstrap.sig.json"
+            manifest.write_text('{"version":"elektrine-uki-bootstrap-v1"}\n', encoding="utf-8")
+            status.write_text("", encoding="utf-8")
+            res_signed = run_bash(
+                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" '
+                f'UKI_SEAL_BIN="{fake_sealer}" UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'is_sev_guest_present() {{ return 0; }}\n'
+                f'load_secrets_from_mounted_data "{status}"\n'
+            )
+            self.assertEqual(res_signed.returncode, 0, msg=res_signed.stderr)
+            args_text = recorded_args.read_text(encoding="utf-8")
+            self.assertIn("--bootstrap-pubkey", args_text)
+            self.assertIn(str(pubkey), args_text)
+            self.assertIn("--bootstrap-manifest", args_text)
+            self.assertIn(str(manifest), args_text)
+            self.assertFalse(manifest.exists())
+
 
 class TestSealedUkiBuildInvariants(unittest.TestCase):
     def test_rootfs_excludes_interactive_and_mutable_escape_hatches(self) -> None:

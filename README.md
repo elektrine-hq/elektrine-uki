@@ -38,14 +38,25 @@ with a new hardware launch measurement (`sev_snp_measurement`).
   with XChaCha20-Poly1305 and BLAKE3-keyed KDF to the AMD SEV-SNP hardware root key
   derived via `/dev/sev-guest` `SNP_GET_DERIVED_KEY` (`VCEK` root key,
   `guest_field_select = GUEST_POLICY | MEASUREMENT` (`0x09`), `vmpl = 0`),
-  after pre-verifying via `SNP_GET_REPORT` that `POLICY.DEBUG == 0` and the
-  launch measurement is non-zero. On SEV-SNP guests, unsealed plaintext disk
-  secrets are refused fail-closed unless an explicit one-time bootstrap marker
-  (`/elektrine-uki-seal-bootstrap`) is present.
-- **Verifiable manifest:** `elektrine-<profile>.manifest.json` records
-  `sealed: true`, `no_netbird: true`, `sev_snp_sealed_secrets: true`,
-  `lockdown`, `cmdline`, every installed Debian package (`packages`), and
-  SHA-256 digests of all measured service binaries (`binaries`).
+  after pre-verifying via `SNP_GET_REPORT` that `POLICY.DEBUG == 0`,
+  `POLICY.MIGRATE_MA == 0`, `VMPL == 0`, the launch measurement is non-zero, and
+  `REPORTED_TCB` meets the CVE-2024-56161 safe minimum TCB floor for the detected
+  AMD EPYC generation (blocking host microcode downgrade attacks before deriving
+  any sealing key). On SEV-SNP guests, unsealed plaintext disk secrets are refused
+  fail-closed unless an explicit one-time bootstrap marker
+  (`/elektrine-uki-seal-bootstrap`) is present. When built with
+  `UKI_BOOTSTRAP_PUBKEY` baked into `/etc/elektrine/uki-bootstrap-pubkey.ed25519`
+  (`signed_bootstrap_enforced=true`), bootstrap additionally requires an
+  offline-signed `/elektrine-uki-bootstrap.sig.json` (`elektrine-uki-bootstrap-v1`)
+  covering the exact BLAKE3 digests of every staged secret file, preventing a
+  malicious host from deleting `/elektrine-sealed-secrets.bin` and injecting a
+  rogue config.
+- **Verifiable manifest & reproducible builds:** `elektrine-<profile>.manifest.json`
+  records `sealed: true`, `no_netbird: true`, `sev_snp_sealed_secrets: true`,
+  `signed_bootstrap_enforced`, `lockdown`, `cmdline`, `vcpu_count`, `vcpu_type`,
+  `sev_snp_measure_cmd`, optional `debian_snapshot` (`UKI_DEBIAN_SNAPSHOT` via
+  `snapshot.debian.org`) and `ovmf_sha256`, every installed Debian package
+  (`packages`), and SHA-256 digests of all measured service binaries (`binaries`).
 
 ## Profiles
 
@@ -72,10 +83,13 @@ Locally (Linux with Docker — `build.sh` builds the profile target and runs
 extracting artifacts with `docker cp`):
 
 ```sh
-deploy/uki/build.sh --profile mx
+UKI_DEBIAN_SNAPSHOT=20261201T000000Z \
+UKI_BOOTSTRAP_PUBKEY="<base64-or-hex-32byte-ed25519-pubkey>" \
+  deploy/uki/build.sh --profile mx
 ```
 
-Outputs `deploy/uki/out/elektrine-mx.efi`, `.efi.sha256`, and `.manifest.json`.
+Outputs `deploy/uki/out/elektrine-mx.efi`, `.efi.sha256`, and `.manifest.json`
+(including the exact `sev-snp-measure` command to reproduce `sev_snp_measurement`).
 
 Or in Forgejo CI: [`.forgejo/workflows/uki.yml`](../../.forgejo/workflows/uki.yml) automatically tests the sealed UKI policy, builds `elektrine-mx.efi`, verifies the generated manifest (`sealed`, `no_netbird`, `sev_snp_sealed_secrets`, `lockdown`, forbidden packages), and publishes whenever pushes to `main` modify `elektrine-mta/`, `deploy/uki/`, `scripts/deploy/sync_mx_cert.sh`, or `scripts/maid/elektrine-maid-agent.service`. It can also be triggered manually via `workflow_dispatch` on `main` with `uki_profile=mx` (or `maid-node`). Artifacts are uploaded to Forgejo Generic Packages under `elektrine-uki` and, when `MTA_OSS_GITHUB_APP_PRIVATE_KEY` is configured, `deploy/uki/` is mirrored to [`elektrine-hq/elektrine-uki`](https://github.com/elektrine-hq/elektrine-uki) and UKI artifacts are published to [`elektrine-hq/elektrine-uki/releases`](https://github.com/elektrine-hq/elektrine-uki/releases).
 
