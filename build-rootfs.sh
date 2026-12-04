@@ -320,6 +320,7 @@ ConditionPathExists=/var/lib/netbird/default.json
 After=network-online.target elektrine-uki-mount-data.service
 Wants=network-online.target
 Before=elektrine-mta-outbound.service elektrine-monarch.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -338,6 +339,7 @@ EOF
 Description=Elektrine Rspamd scanner
 After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -369,8 +371,9 @@ EOF
 [Unit]
 Description=Elektrine MTA Outbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
-After=network-online.target systemd-tmpfiles-setup.service netbird.service elektrine-uki-mount-data.service elektrine-rspamd.service
-Wants=network-online.target elektrine-rspamd.service
+After=network-online.target systemd-sysctl.service systemd-tmpfiles-setup.service netbird.service elektrine-uki-mount-data.service elektrine-rspamd.service
+Wants=network-online.target systemd-sysctl.service elektrine-rspamd.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -412,6 +415,7 @@ ConditionPathExists=/opt/elektrine-mta/mta.env
 ConditionPathExists=/opt/elektrine/certs/elektrine.com.fullchain.pem
 After=network-online.target systemd-tmpfiles-setup.service netbird.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service
 Wants=network-online.target elektrine-rspamd.service elektrine-mta-outbound.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -451,8 +455,9 @@ EOF
 [Unit]
 Description=Elektrine Monarch RAM Oracle
 ConditionPathExists=/opt/elektrine-monarch/monarch.env
-After=network-online.target netbird.service elektrine-uki-mount-data.service
-Wants=network-online.target
+After=network-online.target systemd-sysctl.service netbird.service elektrine-uki-mount-data.service
+Wants=network-online.target systemd-sysctl.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -460,14 +465,15 @@ Environment=ELEKTRINE_ORACLE_ONLY=1
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
 Environment=MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
+Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
 ExecStart=/usr/local/bin/monarch daemon
 Restart=always
-RestartSec=2
+RestartSec=3
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_SETUID CAP_SETGID
 LimitMEMLOCK=infinity
 LimitCORE=0
-MemoryMax=128M
+MemoryMax=256M
 NoNewPrivileges=true
 ProtectSystem=strict
 PrivateTmp=true
@@ -488,6 +494,7 @@ Description=Elektrine Key Transparency Witness
 ConditionPathExists=/etc/elektrine-kt-witness.env
 After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
