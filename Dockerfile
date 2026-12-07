@@ -87,7 +87,7 @@ COPY elektrine-mta/Cargo.toml elektrine-mta/Cargo.lock ./
 COPY elektrine-mta/crates/ ./crates/
 
 RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
- && cargo build --locked --release --bin elektrine-edge
+ && cargo build --locked --release --bin elektrine-edge --bin monarch
 
 FROM ${DEBIAN_IMAGE} AS uki-builder-base
 ARG SOURCE_DATE_EPOCH=0
@@ -128,3 +128,4 @@ COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness 
 
 FROM uki-builder-base AS uki-builder-edge
 COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
+COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch

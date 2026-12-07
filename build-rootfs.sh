@@ -576,8 +576,10 @@ elif [[ "$PROFILE" == "edge" ]]; then
   chroot "$ROOTFS" /usr/sbin/useradd -u 10001 -r -g elektrine -s /usr/sbin/nologin -d /nonexistent -M elektrine || true
 
   install -d -m 0750 -o 0 -g 10001 "${ROOTFS}/etc/elektrine-edge"
+  install -d -m 0750 "${ROOTFS}/opt/elektrine-monarch"
   install -d -m 0755 "${ROOTFS}/etc/caddy"
   install -m 0755 "$EDGE_BIN" "${ROOTFS}/usr/local/bin/elektrine-edge"
+  install -m 0755 "$MONARCH_BIN" "${ROOTFS}/usr/local/bin/monarch"
 
   # Replace MX guard with confidential edge nftables policy (HTTP/HTTPS + optional L4 TCP forwards + WireGuard + GRE; no port 22).
   cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
@@ -910,9 +912,47 @@ AccuracySec=1m
 WantedBy=timers.target
 EOF
 
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-monarch.service" <<'EOF'
+[Unit]
+Description=Elektrine Monarch RAM Oracle
+ConditionPathExists=/opt/elektrine-monarch/monarch.env
+After=network-online.target systemd-sysctl.service elektrine-uki-mount-data.service
+Wants=network-online.target systemd-sysctl.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=ELEKTRINE_ORACLE_ONLY=1
+Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
+Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1
+Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
+Environment=MALLOC_ARENA_MAX=2
+EnvironmentFile=/opt/elektrine-monarch/monarch.env
+ExecStart=/usr/local/bin/monarch daemon
+Restart=always
+RestartSec=3
+CapabilityBoundingSet=CAP_IPC_LOCK CAP_SETUID CAP_SETGID
+LimitMEMLOCK=infinity
+LimitCORE=0
+MemoryMax=256M
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LockPersonality=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
   chmod 0644 \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-ingress.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-monarch.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.path" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-seal-caddy-cache.service" \
@@ -920,6 +960,7 @@ EOF
 
   ln -sf /etc/systemd/system/elektrine-edge-ingress.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-ingress.service"
   ln -sf /etc/systemd/system/elektrine-edge.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge.service"
+  ln -sf /etc/systemd/system/elektrine-monarch.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-monarch.service"
   ln -sf /etc/systemd/system/elektrine-edge-caddy-reload.path "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-caddy-reload.path"
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
   ln -sf /etc/systemd/system/elektrine-edge-seal-caddy-cache.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-edge-seal-caddy-cache.timer"

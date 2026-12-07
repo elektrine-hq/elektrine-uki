@@ -48,7 +48,10 @@ with no persistent writable root filesystem.
   passthrough (`EDGE_TCP_FORWARDS` for IRC `:6697`, XMPP `:5222`/`:5269`,
   IMAP/POP3/SMTP `:993`/`:995`/`:465`/`:587` with `+edge_source` signed `EES1`
   preamble or `+proxy` v2, DoT `:853`, and Git SSH `:2222`, guarded by per-source
-  concurrency/rate limits in SEV-SNP RAM), `uki-seal` with `EDGE_ENV_ALLOW_RE`
+  concurrency/rate limits in SEV-SNP RAM), optional `monarch` RAM-only VOPRF
+  oracle (`elektrine-monarch.service`, enabled when `/opt/elektrine-monarch/monarch.env`
+  is sealed into the vault, bound strictly to the private `wg-mesh` WireGuard
+  interface and never exposed on `eth0`), `uki-seal` with `EDGE_ENV_ALLOW_RE`
   URL pinning, `nftables`, and optional `gre-edge0` Layer 1 ingress tunnel).
 
 ## Fronting `elektrine.com` behind Confidential Edge (Cutover Checklist)
