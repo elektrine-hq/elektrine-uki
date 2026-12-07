@@ -616,13 +616,16 @@ table inet elektrine_guard {
 EOF
   chmod 0644 "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
 
-  printf 'd /run/caddy 0700 caddy caddy -\n' > "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf"
+  cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf" <<'EOF'
+d /run/caddy 0700 caddy caddy -
+d /run/elektrine-edge 0750 elektrine elektrine -
+d /run/elektrine-edge/certs 0750 elektrine elektrine -
+EOF
   chmod 0644 "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf"
 
   cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
 {
   admin off
-  persist_config off
   http_port 80
   https_port 18443
   storage file_system /run/caddy
@@ -635,8 +638,7 @@ EOF
     timeouts {
       read_header 5s
       read_body 2m
-      read_body_idle 30s
-      write_idle 60s
+      write 60s
       idle 60s
     }
   }
@@ -681,6 +683,11 @@ https://:18443 {
 import /run/elektrine-edge/certs/platform-tls*.caddy
 EOF
   chmod 0644 "${ROOTFS}/etc/caddy/Caddyfile"
+
+  # Validate Caddyfile against the installed Caddy binary at build time.
+  mkdir -p "${ROOTFS}/run/elektrine-edge/certs"
+  chroot "$ROOTFS" /usr/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+  rm -rf "${ROOTFS}/run/elektrine-edge"
 
   cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-acme-dns" <<'EOF'
 #!/usr/bin/env bash
@@ -783,7 +790,7 @@ Restart=always
 RestartSec=3
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_IPC_LOCK CAP_NET_BIND_SERVICE
-MemoryLock=infinity
+LimitMEMLOCK=infinity
 LimitCORE=0
 NoNewPrivileges=true
 ProtectSystem=strict
@@ -803,10 +810,11 @@ EOF
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/caddy.service.d"
   cat > "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf" <<'EOF'
 [Unit]
-After=elektrine-uki-mount-data.service
+After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service
 
 [Service]
 SupplementaryGroups=elektrine
+ReadWritePaths=/run/caddy
 EOF
   chmod 0644 "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf"
 
