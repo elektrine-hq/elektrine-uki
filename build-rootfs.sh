@@ -513,6 +513,7 @@ Environment=KT_WITNESS_LISTEN=0.0.0.0:8090
 Environment=KT_WITNESS_KEY_FILE=/var/lib/kt-witness/witness.key
 Environment=KT_WITNESS_STATE_FILE=/var/lib/kt-witness/state.json
 EnvironmentFile=/etc/elektrine-kt-witness.env
+ExecStartPre=+/bin/sh -c 'if [ -c /dev/sev-guest ]; then chgrp elektrine /dev/sev-guest && chmod 0660 /dev/sev-guest; fi'
 ExecStart=/usr/local/bin/kt-witness serve
 Restart=always
 RestartSec=3
@@ -578,9 +579,11 @@ elif [[ "$PROFILE" == "edge" ]]; then
 
   install -d -m 0750 -o 0 -g 10001 "${ROOTFS}/etc/elektrine-edge"
   install -d -m 0750 "${ROOTFS}/opt/elektrine-monarch"
+  install -d -m 0750 -o 10001 -g 10001 "${ROOTFS}/var/lib/kt-witness"
   install -d -m 0755 "${ROOTFS}/etc/caddy"
   install -m 0755 "$EDGE_BIN" "${ROOTFS}/usr/local/bin/elektrine-edge"
   install -m 0755 "$MONARCH_BIN" "${ROOTFS}/usr/local/bin/monarch"
+  install -m 0755 "$KT_WITNESS_BIN" "${ROOTFS}/usr/local/bin/kt-witness"
   install -m 0755 "$CADDY_BIN" "${ROOTFS}/usr/bin/caddy"
 
   # Replace MX guard with confidential edge nftables policy (HTTP/HTTPS + optional L4 TCP forwards + WireGuard + GRE; no port 22).
@@ -624,6 +627,7 @@ EOF
 d /run/caddy 0700 caddy caddy -
 d /run/elektrine-edge 0750 elektrine elektrine -
 d /run/elektrine-edge/certs 0750 elektrine elektrine -
+d /var/lib/kt-witness 0750 elektrine elektrine -
 EOF
   chmod 0644 "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf"
 
@@ -1074,10 +1078,49 @@ RestrictSUIDSGID=true
 WantedBy=multi-user.target
 EOF
 
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-kt-witness.service" <<'EOF'
+[Unit]
+Description=Elektrine Key Transparency Witness (AMD SEV-SNP Measured Boot UKI)
+ConditionPathExists=/etc/elektrine-kt-witness.env
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=elektrine
+Group=elektrine
+Environment=KT_WITNESS_LISTEN=127.0.0.1:8090
+Environment=KT_WITNESS_KEY_FILE=/var/lib/kt-witness/witness.key
+Environment=KT_WITNESS_STATE_FILE=/var/lib/kt-witness/state.json
+EnvironmentFile=/etc/elektrine-kt-witness.env
+ExecStartPre=+/bin/sh -c 'if [ -c /dev/sev-guest ]; then chgrp elektrine /dev/sev-guest && chmod 0660 /dev/sev-guest; fi'
+ExecStart=/usr/local/bin/kt-witness serve
+Restart=always
+RestartSec=3
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=128M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kt-witness
+PrivateTmp=true
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LockPersonality=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
   chmod 0644 \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-ingress.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-monarch.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-kt-witness.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.path" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-export-ech.service" \
@@ -1088,6 +1131,7 @@ EOF
   ln -sf /etc/systemd/system/elektrine-edge-ingress.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-ingress.service"
   ln -sf /etc/systemd/system/elektrine-edge.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge.service"
   ln -sf /etc/systemd/system/elektrine-monarch.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-monarch.service"
+  ln -sf /etc/systemd/system/elektrine-kt-witness.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-kt-witness.service"
   ln -sf /etc/systemd/system/elektrine-edge-caddy-reload.path "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-caddy-reload.path"
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
   ln -sf /etc/systemd/system/elektrine-edge-export-ech.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-edge-export-ech.timer"
