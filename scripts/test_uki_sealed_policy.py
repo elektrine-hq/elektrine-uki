@@ -83,6 +83,56 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             },
         )
 
+    def test_edge_env_allowlist_and_url_pinning(self) -> None:
+        parsed = self.run_sanitize(
+            "EDGE_ENV_ALLOW_RE",
+            "\n".join(
+                [
+                    "EDGE_SITE_NAME=edge-eu-1",
+                    "EDGE_CONTROL_PLANE_URL=https://origin.elektrine.com",
+                    "EDGE_ORIGIN_URL=https://100.64.0.10:8443",
+                    "EDGE_SITE_TOKEN=ess_secret",
+                    "EDGE_ATOMINE_GATE_ENABLED=true",
+                    "EDGE_ATOMINE_DIFFICULTY=19",
+                    "EDGE_EXTRA_TLS_DOMAINS=site1.example,site2.example",
+                    "EDGE_MAX_CONNECTIONS=4096",
+                    "EDGE_STREAM_IDLE_TIMEOUT_SECS=90",
+                    "EDGE_CACHE_MAX_BYTES=33554432",
+                    "EDGE_CACHE_ENABLED=true",
+                    # Must be stripped:
+                    "EDGE_LISTEN_ADDR=0.0.0.0:1",
+                    "EDGE_SNI_LISTEN_ADDR=0.0.0.0:80",
+                    "EDGE_L7_TLS_BACKEND=198.51.100.1:443",
+                    "EDGE_ECH_CONFIG_FILE=/tmp/evil.b64",
+                    "LD_PRELOAD=/tmp/evil.so",
+                    "EDGE_SITE_NAME=$(id)",
+                ]
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            parsed,
+            {
+                "EDGE_SITE_NAME": "edge-eu-1",
+                "EDGE_CONTROL_PLANE_URL": "https://origin.elektrine.com",
+                "EDGE_ORIGIN_URL": "https://100.64.0.10:8443",
+                "EDGE_SITE_TOKEN": "ess_secret",
+                "EDGE_ATOMINE_GATE_ENABLED": "true",
+                "EDGE_ATOMINE_DIFFICULTY": "19",
+                "EDGE_EXTRA_TLS_DOMAINS": "site1.example,site2.example",
+                "EDGE_MAX_CONNECTIONS": "4096",
+                "EDGE_STREAM_IDLE_TIMEOUT_SECS": "90",
+                "EDGE_CACHE_MAX_BYTES": "33554432",
+                "EDGE_CACHE_ENABLED": "true",
+            },
+        )
+
+        untrusted = self.run_sanitize(
+            "EDGE_ENV_ALLOW_RE",
+            "EDGE_CONTROL_PLANE_URL=https://evil.example\nEDGE_ORIGIN_URL=http://127.0.0.1:80\n",
+        )
+        self.assertEqual(untrusted, {})
+
     def test_monarch_env_allowlist(self) -> None:
         parsed = self.run_sanitize(
             "MONARCH_ENV_ALLOW_RE",
@@ -115,6 +165,56 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             },
         )
 
+    def test_edge_env_allowlist_and_url_pinning(self) -> None:
+        parsed = self.run_sanitize(
+            "EDGE_ENV_ALLOW_RE",
+            "\n".join(
+                [
+                    "EDGE_SITE_NAME=edge-eu-1",
+                    "EDGE_CONTROL_PLANE_URL=https://origin.elektrine.com",
+                    "EDGE_ORIGIN_URL=https://100.64.0.10:8443",
+                    "EDGE_SITE_TOKEN=ess_secret",
+                    "EDGE_ATOMINE_GATE_ENABLED=true",
+                    "EDGE_ATOMINE_DIFFICULTY=19",
+                    "EDGE_EXTRA_TLS_DOMAINS=site1.example,site2.example",
+                    "EDGE_MAX_CONNECTIONS=4096",
+                    "EDGE_STREAM_IDLE_TIMEOUT_SECS=90",
+                    "EDGE_CACHE_MAX_BYTES=33554432",
+                    "EDGE_CACHE_ENABLED=true",
+                    # Must be stripped:
+                    "EDGE_LISTEN_ADDR=0.0.0.0:1",
+                    "EDGE_SNI_LISTEN_ADDR=0.0.0.0:80",
+                    "EDGE_L7_TLS_BACKEND=198.51.100.1:443",
+                    "EDGE_ECH_CONFIG_FILE=/tmp/evil.b64",
+                    "LD_PRELOAD=/tmp/evil.so",
+                    "EDGE_SITE_NAME=$(id)",
+                ]
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            parsed,
+            {
+                "EDGE_SITE_NAME": "edge-eu-1",
+                "EDGE_CONTROL_PLANE_URL": "https://origin.elektrine.com",
+                "EDGE_ORIGIN_URL": "https://100.64.0.10:8443",
+                "EDGE_SITE_TOKEN": "ess_secret",
+                "EDGE_ATOMINE_GATE_ENABLED": "true",
+                "EDGE_ATOMINE_DIFFICULTY": "19",
+                "EDGE_EXTRA_TLS_DOMAINS": "site1.example,site2.example",
+                "EDGE_MAX_CONNECTIONS": "4096",
+                "EDGE_STREAM_IDLE_TIMEOUT_SECS": "90",
+                "EDGE_CACHE_MAX_BYTES": "33554432",
+                "EDGE_CACHE_ENABLED": "true",
+            },
+        )
+
+        untrusted = self.run_sanitize(
+            "EDGE_ENV_ALLOW_RE",
+            "EDGE_CONTROL_PLANE_URL=https://evil.example\nEDGE_ORIGIN_URL=http://127.0.0.1:80\n",
+        )
+        self.assertEqual(untrusted, {})
+
     def test_maid_and_kt_witness_cannot_override_security_invariants(self) -> None:
         maid = self.run_sanitize(
             "MAID_AGENT_ENV_ALLOW_RE",
@@ -138,6 +238,56 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                 "NODE_NAME": "mx-bg",
             },
         )
+
+    def test_edge_env_allowlist_and_url_pinning(self) -> None:
+        parsed = self.run_sanitize(
+            "EDGE_ENV_ALLOW_RE",
+            "\n".join(
+                [
+                    "EDGE_SITE_NAME=edge-eu-1",
+                    "EDGE_CONTROL_PLANE_URL=https://origin.elektrine.com",
+                    "EDGE_ORIGIN_URL=https://100.64.0.10:8443",
+                    "EDGE_SITE_TOKEN=ess_secret",
+                    "EDGE_ATOMINE_GATE_ENABLED=true",
+                    "EDGE_ATOMINE_DIFFICULTY=19",
+                    "EDGE_EXTRA_TLS_DOMAINS=site1.example,site2.example",
+                    "EDGE_MAX_CONNECTIONS=4096",
+                    "EDGE_STREAM_IDLE_TIMEOUT_SECS=90",
+                    "EDGE_CACHE_MAX_BYTES=33554432",
+                    "EDGE_CACHE_ENABLED=true",
+                    # Must be stripped:
+                    "EDGE_LISTEN_ADDR=0.0.0.0:1",
+                    "EDGE_SNI_LISTEN_ADDR=0.0.0.0:80",
+                    "EDGE_L7_TLS_BACKEND=198.51.100.1:443",
+                    "EDGE_ECH_CONFIG_FILE=/tmp/evil.b64",
+                    "LD_PRELOAD=/tmp/evil.so",
+                    "EDGE_SITE_NAME=$(id)",
+                ]
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            parsed,
+            {
+                "EDGE_SITE_NAME": "edge-eu-1",
+                "EDGE_CONTROL_PLANE_URL": "https://origin.elektrine.com",
+                "EDGE_ORIGIN_URL": "https://100.64.0.10:8443",
+                "EDGE_SITE_TOKEN": "ess_secret",
+                "EDGE_ATOMINE_GATE_ENABLED": "true",
+                "EDGE_ATOMINE_DIFFICULTY": "19",
+                "EDGE_EXTRA_TLS_DOMAINS": "site1.example,site2.example",
+                "EDGE_MAX_CONNECTIONS": "4096",
+                "EDGE_STREAM_IDLE_TIMEOUT_SECS": "90",
+                "EDGE_CACHE_MAX_BYTES": "33554432",
+                "EDGE_CACHE_ENABLED": "true",
+            },
+        )
+
+        untrusted = self.run_sanitize(
+            "EDGE_ENV_ALLOW_RE",
+            "EDGE_CONTROL_PLANE_URL=https://evil.example\nEDGE_ORIGIN_URL=http://127.0.0.1:80\n",
+        )
+        self.assertEqual(untrusted, {})
 
         kt = self.run_sanitize(
             "KT_WITNESS_ENV_ALLOW_RE",
@@ -166,6 +316,56 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                 "KT_WITNESS_LISTEN": "0.0.0.0:8090",
             },
         )
+
+    def test_edge_env_allowlist_and_url_pinning(self) -> None:
+        parsed = self.run_sanitize(
+            "EDGE_ENV_ALLOW_RE",
+            "\n".join(
+                [
+                    "EDGE_SITE_NAME=edge-eu-1",
+                    "EDGE_CONTROL_PLANE_URL=https://origin.elektrine.com",
+                    "EDGE_ORIGIN_URL=https://100.64.0.10:8443",
+                    "EDGE_SITE_TOKEN=ess_secret",
+                    "EDGE_ATOMINE_GATE_ENABLED=true",
+                    "EDGE_ATOMINE_DIFFICULTY=19",
+                    "EDGE_EXTRA_TLS_DOMAINS=site1.example,site2.example",
+                    "EDGE_MAX_CONNECTIONS=4096",
+                    "EDGE_STREAM_IDLE_TIMEOUT_SECS=90",
+                    "EDGE_CACHE_MAX_BYTES=33554432",
+                    "EDGE_CACHE_ENABLED=true",
+                    # Must be stripped:
+                    "EDGE_LISTEN_ADDR=0.0.0.0:1",
+                    "EDGE_SNI_LISTEN_ADDR=0.0.0.0:80",
+                    "EDGE_L7_TLS_BACKEND=198.51.100.1:443",
+                    "EDGE_ECH_CONFIG_FILE=/tmp/evil.b64",
+                    "LD_PRELOAD=/tmp/evil.so",
+                    "EDGE_SITE_NAME=$(id)",
+                ]
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            parsed,
+            {
+                "EDGE_SITE_NAME": "edge-eu-1",
+                "EDGE_CONTROL_PLANE_URL": "https://origin.elektrine.com",
+                "EDGE_ORIGIN_URL": "https://100.64.0.10:8443",
+                "EDGE_SITE_TOKEN": "ess_secret",
+                "EDGE_ATOMINE_GATE_ENABLED": "true",
+                "EDGE_ATOMINE_DIFFICULTY": "19",
+                "EDGE_EXTRA_TLS_DOMAINS": "site1.example,site2.example",
+                "EDGE_MAX_CONNECTIONS": "4096",
+                "EDGE_STREAM_IDLE_TIMEOUT_SECS": "90",
+                "EDGE_CACHE_MAX_BYTES": "33554432",
+                "EDGE_CACHE_ENABLED": "true",
+            },
+        )
+
+        untrusted = self.run_sanitize(
+            "EDGE_ENV_ALLOW_RE",
+            "EDGE_CONTROL_PLANE_URL=https://evil.example\nEDGE_ORIGIN_URL=http://127.0.0.1:80\n",
+        )
+        self.assertEqual(untrusted, {})
 
     def test_url_pinning_accepts_only_elektrine_https_or_cgnat(self) -> None:
         allowed = [
@@ -493,6 +693,20 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         ]
         for token in required_tokens:
             self.assertIn(token, build_src, msg=f"missing required hardening token {token!r}")
+
+        for edge_token in [
+            "storage file_system /run/caddy",
+            "http_port 80",
+            "https_port 18443",
+            "on_demand_tls",
+            "ask http://127.0.0.1:18082/_edge/tls/allow",
+            "RuntimeDirectory=elektrine-edge",
+            "Environment=EDGE_SNI_LISTEN_ADDR=0.0.0.0:443",
+            "Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443",
+            "Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64",
+            "/usr/local/sbin/elektrine-edge-acme-dns",
+        ]:
+            self.assertIn(edge_token, build_src, msg=f"missing required edge UKI token {edge_token!r}")
 
         self.assertIn("elektrine-sealed-secrets.bin", mount_sh)
 

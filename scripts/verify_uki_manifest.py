@@ -42,6 +42,10 @@ def main() -> int:
             "/usr/local/bin/kt-witness",
         ):
             assert required in binaries, f"missing measured binary hash: {required}"
+    elif manifest.get("profile") == "edge":
+        assert (
+            "/usr/local/bin/elektrine-edge" in binaries
+        ), "missing measured elektrine-edge binary hash"
 
     print(
         f"Verified sealed UKI manifest ({manifest.get('profile')}: "

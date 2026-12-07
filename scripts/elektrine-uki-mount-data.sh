@@ -40,6 +40,7 @@ has_elektrine_markers() {
   [[ -f "${root}/opt/elektrine-mta/mta.env" ]] && return 0
   [[ -f "${root}/opt/elektrine-monarch/monarch.env" ]] && return 0
   [[ -f "${root}/etc/elektrine-kt-witness.env" ]] && return 0
+  [[ -f "${root}/etc/elektrine-edge/env" ]] && return 0
   return 1
 }
 
@@ -163,7 +164,7 @@ is_allowed_elektrine_url() {
   local raw="$1"
   local dq_re='^"(.*)"$'
   local sq_re="^'(.*)'$"
-  local elektrine_re='^https://(api\.)?elektrine\.com(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!+,;=%-]*)?$'
+  local elektrine_re='^https://(api\.|origin\.)?elektrine\.com(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!+,;=%-]*)?$'
   local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
   local wg_cgnat_re="^https?://100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.${octet}\\.${octet}(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!+,;=%-]*)?$"
   # Strip optional matching surrounding single or double quotes before validating.
@@ -233,7 +234,7 @@ sanitize_env_file() {
 
     # Pin network endpoint URLs so an unmeasured disk cannot redirect traffic to an attacker host.
     case "$key" in
-      CONTROL_PLANE_URL|PHOENIX_BASE_URL|MTA_WEBHOOK_URL)
+      CONTROL_PLANE_URL|PHOENIX_BASE_URL|MTA_WEBHOOK_URL|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL)
         is_allowed_elektrine_url "$val" || continue
         ;;
     esac
@@ -252,6 +253,8 @@ MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND
 MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_ADMIN_ALLOW_WG_MESH|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_ORACLE_ONLY|ELEKTRINE_HTTP_API_LISTEN)$'
 MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MANAGE_INTERFACE|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY)$'
 KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_LISTEN)$'
+EDGE_ENV_ALLOW_RE='^(EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_PLATFORM_CERT_DIR)$'
+EDGE_INGRESS_ENV_ALLOW_RE='^(INGRESS_GRE_IFACE|INGRESS_LOCAL_PUBLIC_IP|INGRESS_REMOTE_PUBLIC_IP|INGRESS_GRE_MTU|INGRESS_TUNNEL_CIDR|INGRESS_PEER_TUNNEL_IP|INGRESS_LOCAL_TUNNEL_IP)$'
 
 copy_regular_tree() {
   local src_root="$1"
@@ -338,6 +341,18 @@ install_secrets_from_root() {
     "0600" "$owner_mta" \
     "$KT_WITNESS_ENV_ALLOW_RE"
 
+  sanitize_env_file \
+    "${secret_root}/etc/elektrine-edge/env" \
+    "${ram_root}/etc/elektrine-edge/env" \
+    "0600" "$owner_mta" \
+    "$EDGE_ENV_ALLOW_RE"
+
+  sanitize_env_file \
+    "${secret_root}/etc/elektrine-edge/ingress.env" \
+    "${ram_root}/etc/elektrine-edge/ingress.env" \
+    "0600" "$owner_root" \
+    "$EDGE_INGRESS_ENV_ALLOW_RE"
+
   copy_regular_tree "${secret_root}/opt/elektrine/certs" "${ram_root}/opt/elektrine/certs" "0644" "$owner_root" "0755"
   shopt -s nullglob
   local key_file
@@ -376,6 +391,8 @@ stage_plaintext_secrets_for_seal() {
     etc/elektrine-maid-agent.env \
     etc/elektrine-maid-credentials.env \
     etc/elektrine-kt-witness.env \
+    etc/elektrine-edge/env \
+    etc/elektrine-edge/ingress.env \
     etc/wireguard/wg-mesh.conf \
     opt/elektrine-mta/mta.env \
     opt/elektrine-monarch/monarch.env; do
@@ -561,6 +578,18 @@ main() {
 
     if ! load_secrets_from_mounted_data "$status_file"; then
       secret_rc=1
+    fi
+
+    # Optional SEV-SNP sealed Caddy ACME cache for edge UKI reboots (skips cleanly on UKI measurement upgrades).
+    local caddy_vault="${MOUNT_DIR}/elektrine-caddy-cache.bin"
+    if [[ -f "$caddy_vault" && ! -L "$caddy_vault" ]] && is_sev_guest_present && [[ -x "$UKI_SEAL_BIN" ]]; then
+      install -d -m 0700 /run/caddy
+      if "$UKI_SEAL_BIN" unseal --vault "$caddy_vault" --dest-dir /run/caddy >/dev/null 2>&1; then
+        chown -R caddy:caddy /run/caddy 2>/dev/null || true
+        printf 'caddy_cache=unsealed\n' >> "$status_file"
+      else
+        printf 'caddy_cache=skipped-measurement-changed\n' >> "$status_file"
+      fi
     fi
   else
     echo "elektrine-uki-mount-data: WARNING no elektrine data partition found after 15 attempts" >&2

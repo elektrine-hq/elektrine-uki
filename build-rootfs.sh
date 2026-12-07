@@ -8,6 +8,7 @@ OUT_DIR="/out"
 WORK_DIR="${UKI_WORK_DIR:-/tmp/uki-build}"
 REPO_SRC="${UKI_REPO_SRC:-/src}"
 MAID_BIN="${UKI_MAID_BIN:-/usr/local/bin/maid-node}"
+EDGE_BIN="${UKI_EDGE_BIN:-/usr/local/bin/elektrine-edge}"
 MTA_INBOUND_BIN="${UKI_MTA_INBOUND_BIN:-/usr/local/bin/mta-inbound}"
 MTA_OUTBOUND_BIN="${UKI_MTA_OUTBOUND_BIN:-/usr/local/bin/mta-outbound}"
 MONARCH_BIN="${UKI_MONARCH_BIN:-/usr/local/bin/monarch}"
@@ -45,9 +46,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
-  mx|maid-node) ;;
+  mx|maid-node|edge) ;;
   *)
-    echo "Unsupported profile: $PROFILE (expected mx or maid-node)" >&2
+    echo "Unsupported profile: $PROFILE (expected mx, maid-node, or edge)" >&2
     exit 1
     ;;
 esac
@@ -94,6 +95,8 @@ PACKAGES=(
 
 if [[ "$PROFILE" == "mx" ]]; then
   PACKAGES+=(rspamd)
+elif [[ "$PROFILE" == "edge" ]]; then
+  PACKAGES+=(caddy iproute2)
 fi
 
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
@@ -568,6 +571,338 @@ EOF
   done
 
   ln -sf /etc/systemd/system/elektrine-cert-sync.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-cert-sync.timer"
+elif [[ "$PROFILE" == "edge" ]]; then
+  chroot "$ROOTFS" /usr/sbin/groupadd -g 10001 -r elektrine || true
+  chroot "$ROOTFS" /usr/sbin/useradd -u 10001 -r -g elektrine -s /usr/sbin/nologin -d /nonexistent -M elektrine || true
+
+  install -d -m 0750 -o 0 -g 10001 "${ROOTFS}/etc/elektrine-edge"
+  install -d -m 0750 "${ROOTFS}/etc/caddy"
+  install -m 0755 "$EDGE_BIN" "${ROOTFS}/usr/local/bin/elektrine-edge"
+
+  # Replace MX guard with confidential edge nftables policy (HTTP/HTTPS + optional L4 TCP forwards + WireGuard + GRE; no port 22).
+  cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
+# Elektrine Confidential Edge UKI public interface guard (sealed measured UKI).
+table inet elektrine_guard {
+  set tcp_fwd_meter_v4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+  set tcp_fwd_meter_v6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+
+  chain tcp_sanity {
+    tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0 counter drop
+    tcp flags & (syn|fin|rst|psh|ack|urg) == (fin|syn|rst|psh|ack|urg) counter drop
+    tcp flags & (syn|fin) == (syn|fin) counter drop
+    tcp flags & (syn|rst) == (syn|rst) counter drop
+    tcp flags != syn / fin,syn,rst,ack ct state new counter drop
+  }
+
+  chain public_input {
+    type filter hook input priority -10; policy accept;
+    iifname != "eth0" return
+    ct state invalid counter drop
+    ct state established,related accept
+    meta l4proto tcp jump tcp_sanity
+    ip protocol icmp icmp type echo-request limit rate over 20/second burst 40 packets counter drop
+    ip6 nexthdr ipv6-icmp icmpv6 type echo-request limit rate over 20/second burst 40 packets counter drop
+    meta l4proto { icmp, ipv6-icmp } accept
+    ip protocol gre accept
+    ip6 nexthdr gre accept
+    # Kernel flood & connlimit meters for optional EDGE_TCP_FORWARDS ports (mail/chat/DoT/Git SSH).
+    ip protocol tcp tcp dport { 465, 587, 853, 993, 995, 2222, 5222, 5269, 6697 } update @tcp_fwd_meter_v4 { ip saddr & 255.255.255.0 limit rate over 60/minute burst 90 packets } counter drop
+    ip6 nexthdr tcp tcp dport { 465, 587, 853, 993, 995, 2222, 5222, 5269, 6697 } update @tcp_fwd_meter_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 60/minute burst 90 packets } counter drop
+    tcp dport { 80, 443, 465, 587, 853, 993, 995, 2222, 5222, 5269, 6697 } accept
+    udp dport { 443, 51820, 51822 } accept
+    counter drop
+  }
+}
+EOF
+  chmod 0644 "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
+
+  printf 'd /run/caddy 0700 caddy caddy -\n' > "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf"
+  chmod 0644 "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf"
+
+  cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
+{
+  admin off
+  persist_config off
+  http_port 80
+  https_port 18443
+  storage file_system /run/caddy
+  on_demand_tls {
+    ask http://127.0.0.1:18082/_edge/tls/allow
+  }
+  auto_https disable_redirects
+  servers {
+    max_header_size 32KiB
+    timeouts {
+      read_header 5s
+      read_body 2m
+      read_body_idle 30s
+      write_idle 60s
+      idle 60s
+    }
+  }
+  log {
+    output discard
+  }
+}
+
+:80 {
+  log {
+    output discard
+  }
+  @valid_host header_regexp Host ^(?i)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::80)?$
+  handle @valid_host {
+    redir https://{host}{uri} 308
+  }
+  handle {
+    respond 400
+  }
+}
+
+https://:18443 {
+  bind 127.0.0.1
+  tls {
+    on_demand
+  }
+  log {
+    output discard
+  }
+  reverse_proxy 127.0.0.1:18082 {
+    header_up Host {host}
+    header_up X-Forwarded-Proto https
+    header_up X-Elektrine-Edge-Local-Port {remote_port}
+    header_up -X-Elektrine-Edge-Proxy
+    header_up -X-Elektrine-Edge-Source
+    header_up -X-Elektrine-Edge-Source-Auth
+  }
+}
+
+# Dynamically populated in RAM by elektrine-edge (/run/elektrine-edge/certs/platform-tls.caddy)
+# to serve elektrine.com & *.elektrine.com from the synced wildcard cert with zero ACME calls.
+import /run/elektrine-edge/certs/platform-tls*.caddy
+EOF
+  chmod 0644 "${ROOTFS}/etc/caddy/Caddyfile"
+
+  cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-acme-dns" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+# DNS-01 ACME hook helper calling Phoenix per-site endpoint with ess_ bearer auth.
+ACTION="${1:?missing action (add|remove)}"
+FQDN="${2:?missing fqdn}"
+VALUE="${3:?missing value}"
+ENV_FILE="${EDGE_ENV_FILE:-/etc/elektrine-edge/env}"
+[[ -f "$ENV_FILE" ]] || { echo "missing ${ENV_FILE}" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$ENV_FILE"
+: "${EDGE_CONTROL_PLANE_URL:?EDGE_CONTROL_PLANE_URL missing}"
+: "${EDGE_SITE_TOKEN:?EDGE_SITE_TOKEN missing}"
+
+ENDPOINT="${EDGE_CONTROL_PLANE_URL%/}/_edge/site/v1/acme/txt"
+PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"domain": sys.argv[1], "value": sys.argv[2]}))' "$FQDN" "$VALUE")"
+
+case "$ACTION" in
+  add)
+    curl -fsS -X POST "$ENDPOINT" \
+      -H "Authorization: Bearer ${EDGE_SITE_TOKEN}" \
+      -H "Content-Type: application/json" \
+      -d "$PAYLOAD" >/dev/null
+    ;;
+  remove)
+    curl -fsS -X DELETE "$ENDPOINT" \
+      -H "Authorization: Bearer ${EDGE_SITE_TOKEN}" \
+      -H "Content-Type: application/json" \
+      -d "$PAYLOAD" >/dev/null
+    ;;
+  *)
+    echo "Unsupported action: $ACTION" >&2
+    exit 1
+    ;;
+esac
+EOF
+  chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-acme-dns"
+
+  cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-ingress-tunnel" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+CONF="/etc/elektrine-edge/ingress.env"
+[[ -f "$CONF" ]] || exit 0
+# shellcheck source=/dev/null
+source "$CONF"
+TUN_NAME="${INGRESS_GRE_IFACE:-gre-edge0}"
+if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]; then
+  ip tunnel del "$TUN_NAME" 2>/dev/null || true
+  ip tunnel add "$TUN_NAME" mode gre local "$INGRESS_LOCAL_PUBLIC_IP" remote "$INGRESS_REMOTE_PUBLIC_IP" ttl 255
+  ip link set "$TUN_NAME" mtu "${INGRESS_GRE_MTU:-1476}" up
+  if [[ -n "${INGRESS_TUNNEL_CIDR:-}" ]]; then
+    ip addr add "$INGRESS_TUNNEL_CIDR" dev "$TUN_NAME"
+  fi
+  if [[ -n "${INGRESS_PEER_TUNNEL_IP:-}" ]]; then
+    ip route replace default via "$INGRESS_PEER_TUNNEL_IP" dev "$TUN_NAME" table 200
+    ip rule add from "${INGRESS_LOCAL_TUNNEL_IP:-}" table 200 priority 100 2>/dev/null || true
+  fi
+fi
+EOF
+  chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-ingress-tunnel"
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-ingress.service" <<'EOF'
+[Unit]
+Description=Elektrine Confidential Edge Ingress Tunnel
+ConditionPathExists=/etc/elektrine-edge/ingress.env
+After=network-online.target elektrine-uki-mount-data.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/elektrine-edge-ingress-tunnel
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-edge.service" <<'EOF'
+[Unit]
+Description=Elektrine Confidential SEV-SNP Edge Daemon
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service caddy.service
+Wants=network-online.target caddy.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=elektrine
+Group=elektrine
+RuntimeDirectory=elektrine-edge
+RuntimeDirectoryMode=0750
+Environment=EDGE_LISTEN_ADDR=127.0.0.1:18082
+Environment=EDGE_SNI_LISTEN_ADDR=0.0.0.0:443
+Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443
+Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64
+Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
+EnvironmentFile=-/etc/elektrine-edge/env
+ExecStart=/usr/local/bin/elektrine-edge
+Restart=always
+RestartSec=3
+CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_IPC_LOCK CAP_NET_BIND_SERVICE
+MemoryLock=infinity
+LimitCORE=0
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadOnlyPaths=/
+PrivateTmp=true
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LockPersonality=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  install -d -m 0755 "${ROOTFS}/etc/systemd/system/caddy.service.d"
+  cat > "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf" <<'EOF'
+[Unit]
+After=elektrine-uki-mount-data.service
+
+[Service]
+SupplementaryGroups=elektrine
+EOF
+  chmod 0644 "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf"
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.path" <<'EOF'
+[Unit]
+Description=Watch synced platform wildcard cert snippet for Caddy reload
+
+[Path]
+PathChanged=/run/elektrine-edge/certs/platform-tls.caddy
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.service" <<'EOF'
+[Unit]
+Description=Reload Caddy after platform wildcard cert update
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl reload-or-restart caddy.service
+EOF
+
+  cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-seal-caddy-cache" <<'EOF'
+#!/usr/bin/env bash
+# Persists /run/caddy (customer custom-domain ACME cache) encrypted via AMD SEV-SNP
+# uki-seal to /mnt/uki/elektrine-caddy-cache.bin so reboots never re-issue certs and
+# zero plaintext private keys ever touch disk.
+set -euo pipefail
+
+[[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal && -d /run/caddy ]] || exit 0
+mountpoint -q /mnt/uki || exit 0
+
+digest="$(find /run/caddy -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')"
+[[ -n "$digest" ]] || exit 0
+# Skip when /run/caddy has no files yet (empty hash).
+empty_hash="$(printf '' | sha256sum | awk '{print $1}')"
+[[ "$digest" != "$empty_hash" ]] || exit 0
+
+stamp="/run/elektrine-edge-caddy-cache.sha256"
+if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
+  exit 0
+fi
+
+tmp_vault="$(mktemp /run/elektrine-caddy-cache.XXXXXX)"
+cleanup() { rm -f "$tmp_vault" || true; }
+trap cleanup EXIT
+
+/usr/local/bin/uki-seal seal --src-dir /run/caddy --out "$tmp_vault"
+mount -o remount,rw /mnt/uki
+if mv -f "$tmp_vault" /mnt/uki/elektrine-caddy-cache.bin; then
+  chmod 0600 /mnt/uki/elektrine-caddy-cache.bin || true
+  sync || true
+  printf '%s\n' "$digest" > "$stamp"
+fi
+mount -o remount,ro /mnt/uki || true
+EOF
+  chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-seal-caddy-cache"
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-seal-caddy-cache.service" <<'EOF'
+[Unit]
+Description=Seal Caddy RAM ACME cache with AMD SEV-SNP uki-seal
+After=caddy.service elektrine-uki-mount-data.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/elektrine-edge-seal-caddy-cache
+EOF
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-seal-caddy-cache.timer" <<'EOF'
+[Unit]
+Description=Periodically seal Caddy RAM ACME cache with SEV-SNP uki-seal
+
+[Timer]
+OnBootSec=5m
+OnUnitActiveSec=15m
+AccuracySec=1m
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  chmod 0644 \
+    "${ROOTFS}/etc/systemd/system/elektrine-edge-ingress.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-edge.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.path" \
+    "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-edge-seal-caddy-cache.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-edge-seal-caddy-cache.timer"
+
+  ln -sf /etc/systemd/system/elektrine-edge-ingress.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-ingress.service"
+  ln -sf /etc/systemd/system/elektrine-edge.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge.service"
+  ln -sf /etc/systemd/system/elektrine-edge-caddy-reload.path "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-caddy-reload.path"
+  install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
+  ln -sf /etc/systemd/system/elektrine-edge-seal-caddy-cache.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-edge-seal-caddy-cache.timer"
+  ln -sf /lib/systemd/system/caddy.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/caddy.service" 2>/dev/null || true
 fi
 
 # Print read-only non-secret boot diagnostics to console, with ALL interactive
@@ -590,7 +925,7 @@ set -uo pipefail
     wg show wg-mesh latest-handshakes 2>/dev/null || true
   fi
   echo "--- units ---"
-  for u in systemd-networkd elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-maid-agent; do
+  for u in systemd-networkd elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-maid-agent elektrine-edge caddy; do
     state="$(systemctl is-active "$u" 2>/dev/null || true)"
     printf '%s=%s ' "$u" "${state:-unknown}"
   done
@@ -904,6 +1239,7 @@ binaries = {}
 for rel in [
     "usr/local/bin/maid-node",
     "usr/local/bin/uki-seal",
+    "usr/local/bin/elektrine-edge",
     "usr/local/bin/mta-inbound",
     "usr/local/bin/mta-outbound",
     "usr/local/bin/monarch",

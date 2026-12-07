@@ -19,7 +19,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: deploy/uki/build.sh [--profile mx|maid-node] [--out <dir>]"
+      echo "Usage: deploy/uki/build.sh [--profile mx|maid-node|edge] [--out <dir>]"
       exit 0
       ;;
     *)
@@ -30,9 +30,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
-  mx|maid-node) ;;
+  mx|maid-node|edge) ;;
   *)
-    echo "Unsupported profile: $PROFILE (expected mx or maid-node)" >&2
+    echo "Unsupported profile: $PROFILE (expected mx, maid-node, or edge)" >&2
     exit 1
     ;;
 esac

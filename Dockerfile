@@ -70,6 +70,25 @@ COPY elektrine-mta/crates/ ./crates/
 RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
  && cargo build --locked --release --bin uki-seal
 
+FROM ${RUST_IMAGE} AS edge-builder
+ARG SOURCE_DATE_EPOCH=0
+WORKDIR /build
+
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
+    CARGO_INCREMENTAL=0 \
+    RUSTFLAGS="--remap-path-prefix=/build=/src --remap-path-prefix=/usr/local/cargo=/cargo"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY elektrine-mta/Cargo.toml elektrine-mta/Cargo.lock ./
+COPY elektrine-mta/crates/ ./crates/
+
+RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
+ && cargo build --locked --release --bin elektrine-edge
+
 FROM ${DEBIAN_IMAGE} AS uki-builder-base
 ARG SOURCE_DATE_EPOCH=0
 
@@ -106,3 +125,6 @@ COPY --from=mta-builder /build/target/release/mta-inbound /usr/local/bin/mta-inb
 COPY --from=mta-builder /build/target/release/mta-outbound /usr/local/bin/mta-outbound
 COPY --from=mta-builder /build/target/release/monarch /usr/local/bin/monarch
 COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness /usr/local/bin/kt-witness
+
+FROM uki-builder-base AS uki-builder-edge
+COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
