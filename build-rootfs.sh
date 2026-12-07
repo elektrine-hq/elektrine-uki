@@ -766,6 +766,11 @@ ExecStart=/usr/local/sbin/elektrine-edge-ingress-tunnel
 WantedBy=multi-user.target
 EOF
 
+  cat > "${ROOTFS}/etc/udev/rules.d/90-elektrine-sev-guest.rules" <<'EOF'
+KERNEL=="sev-guest", GROUP="elektrine", MODE="0660"
+EOF
+  chmod 0644 "${ROOTFS}/etc/udev/rules.d/90-elektrine-sev-guest.rules"
+
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge.service" <<'EOF'
 [Unit]
 Description=Elektrine Confidential SEV-SNP Edge Daemon
@@ -785,6 +790,7 @@ Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443
 Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64
 Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
 EnvironmentFile=-/etc/elektrine-edge/env
+ExecStartPre=+/bin/sh -c 'if [ -c /dev/sev-guest ]; then chgrp elektrine /dev/sev-guest && chmod 0660 /dev/sev-guest; fi'
 ExecStart=/usr/local/bin/elektrine-edge
 Restart=always
 RestartSec=3
@@ -814,7 +820,14 @@ After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service
 
 [Service]
 SupplementaryGroups=elektrine
+Environment=HOME=/run/caddy
+Environment=XDG_DATA_HOME=/run/caddy
+Environment=XDG_CONFIG_HOME=/run/caddy
 ReadWritePaths=/run/caddy
+Restart=on-failure
+RestartSec=2s
+StandardOutput=journal+console
+StandardError=journal+console
 EOF
   chmod 0644 "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf"
 
@@ -831,11 +844,11 @@ EOF
 
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.service" <<'EOF'
 [Unit]
-Description=Reload Caddy after platform wildcard cert update
+Description=Restart Caddy after platform wildcard cert update
 
 [Service]
 Type=oneshot
-ExecStart=/bin/systemctl reload-or-restart caddy.service
+ExecStart=/bin/systemctl restart caddy.service
 EOF
 
   cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-seal-caddy-cache" <<'EOF'
@@ -910,7 +923,7 @@ EOF
   ln -sf /etc/systemd/system/elektrine-edge-caddy-reload.path "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-caddy-reload.path"
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
   ln -sf /etc/systemd/system/elektrine-edge-seal-caddy-cache.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-edge-seal-caddy-cache.timer"
-  ln -sf /lib/systemd/system/caddy.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/caddy.service" 2>/dev/null || true
+  ln -sf /usr/lib/systemd/system/caddy.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/caddy.service" 2>/dev/null || true
 fi
 
 # Print read-only non-secret boot diagnostics to console, with ALL interactive
