@@ -705,6 +705,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443",
             "Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64",
             "ech ech.elektrine.com",
+            "dns elektrine",
             "/usr/local/sbin/elektrine-edge-export-ech",
             "/usr/local/sbin/elektrine-edge-acme-dns",
         ]:

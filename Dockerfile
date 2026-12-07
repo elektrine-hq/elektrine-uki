@@ -2,10 +2,17 @@
 
 ARG RUST_IMAGE="rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c"
 ARG DEBIAN_IMAGE="debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc"
-ARG CADDY_IMAGE="caddy:2.10.2-alpine@sha256:d8c17a862962def15cde69863a3a463f25a2664942eafd7bdbf050e9c3116b83"
+ARG GO_IMAGE="golang:1.25-bookworm@sha256:c268a04d59aea0b180ed9946a658cfab9e7b3391dc90eed6e4969ccff98c851f"
 ARG SOURCE_DATE_EPOCH=0
 
-FROM ${CADDY_IMAGE} AS caddy-binary
+FROM ${GO_IMAGE} AS caddy-builder
+ARG SOURCE_DATE_EPOCH=0
+WORKDIR /build
+COPY deploy/uki/caddy-elektrine-dns/go.mod deploy/uki/caddy-elektrine-dns/go.sum ./
+RUN go mod download
+COPY deploy/uki/caddy-elektrine-dns/main.go ./
+RUN touch -d "@${SOURCE_DATE_EPOCH}" main.go \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -buildid=" -o /out/caddy-v2 .
 
 FROM ${RUST_IMAGE} AS maid-builder
 ARG SOURCE_DATE_EPOCH=0
@@ -132,4 +139,4 @@ COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness 
 FROM uki-builder-base AS uki-builder-edge
 COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
 COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch
-COPY --from=caddy-binary /usr/bin/caddy /usr/local/bin/caddy-v2
+COPY --from=caddy-builder /out/caddy-v2 /usr/local/bin/caddy-v2

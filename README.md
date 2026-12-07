@@ -36,9 +36,11 @@ with no persistent writable root filesystem.
   fronting TCP/443 with SNI `blind_l4` passthrough + streaming HTTP/WebSocket
   proxy + native Edge Rules engine + opt-in RAM GET cache + native Atomine PoW
   for both `public` and `platform` origins + SSRF guard + connection caps & idle
-  timeouts + validated `EDGE_ECH_CONFIG_FILE` hot-reload, pinned static Caddy
-  `v2.10.2` with native TLS 1.3 RFC 9460 ECH (`ech ech.elektrine.com` +
-  `elektrine-edge-export-ech` exporting `/run/elektrine-edge/ech-config-list.b64`)
+  timeouts + validated `EDGE_ECH_CONFIG_FILE` hot-reload, static Caddy `v2.10.2`
+  with native TLS 1.3 RFC 9460 ECH (`ech ech.elektrine.com` +
+  `elektrine-edge-export-ech` exporting `/run/elektrine-edge/ech-config-list.b64`),
+  built-in `dns.providers.elektrine` DNS-01 ACME module (multi-edge custom-domain
+  on-demand TLS via `/_edge/site/v1/acme/txt` with HTTP-01/ALPN fallback),
   and RAM-only `/run/caddy` `http_port 80` / `https_port 18443` on-demand TLS
   with discarded logs + `elektrine-edge-acme-dns`, automatic RAM-only platform
   wildcard cert sync (`/_edge/site/v1/platform-cert` → `/run/elektrine-edge/certs/`

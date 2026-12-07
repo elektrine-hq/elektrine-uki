@@ -669,6 +669,13 @@ https://:18443 {
   bind 127.0.0.1
   tls {
     on_demand
+    issuer acme {
+      dns elektrine
+      propagation_delay 5s
+      propagation_timeout 90s
+    }
+    issuer acme {
+    }
   }
   log {
     output discard
@@ -825,6 +832,7 @@ After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service
 
 [Service]
 SupplementaryGroups=elektrine
+EnvironmentFile=-/etc/elektrine-edge/env
 Environment=HOME=/run/caddy
 Environment=XDG_DATA_HOME=/run/caddy
 Environment=XDG_CONFIG_HOME=/run/caddy
