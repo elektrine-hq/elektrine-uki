@@ -576,7 +576,7 @@ elif [[ "$PROFILE" == "edge" ]]; then
   chroot "$ROOTFS" /usr/sbin/useradd -u 10001 -r -g elektrine -s /usr/sbin/nologin -d /nonexistent -M elektrine || true
 
   install -d -m 0750 -o 0 -g 10001 "${ROOTFS}/etc/elektrine-edge"
-  install -d -m 0750 "${ROOTFS}/etc/caddy"
+  install -d -m 0755 "${ROOTFS}/etc/caddy"
   install -m 0755 "$EDGE_BIN" "${ROOTFS}/usr/local/bin/elektrine-edge"
 
   # Replace MX guard with confidential edge nftables policy (HTTP/HTTPS + optional L4 TCP forwards + WireGuard + GRE; no port 22).
