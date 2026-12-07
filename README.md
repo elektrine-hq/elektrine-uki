@@ -57,8 +57,10 @@ with no persistent writable root filesystem.
    once `elektrine.com` resolves to the edge box. Use an unproxied origin subdomain
    (`https://origin.elektrine.com`) or WireGuard/CGNAT URL (`http://100.64.x.x:4000`).
 2. **Main-server exemptions (before moving DNS):**
-   - Set `EDGE_SITE_IPV4` / `EDGE_SITE_IPV6` in both `/etc/elektrine/host.env` (re-apply
-     `nftables`) and `.env.production` (automatically exempts the edge IP in Ergo IRC
+   - Set `EDGE_SITE_IPV4` / `EDGE_SITE_IPV6` (comma-separated) in both
+     `/etc/elektrine/host.env` (re-apply `nftables`, and re-enable the deploy CI VM
+     SSH rule in `/etc/nftables.d/elektrine-ci.nft` if `setup_host.sh --apply` reset it)
+     and `.env.production` (automatically exempts the edge IP in Ergo IRC
      `ip-limits.exempted` via `deploy/irc/start.sh`).
    - Keep `ATOMINE_GATE_SITE_ENABLED=false` and `ATOMINE_GATE_AUTO_SITE_ENABLED=false`
      on the main server so PoW runs once at the edge.
@@ -66,15 +68,19 @@ with no persistent writable root filesystem.
 3. **Edge UKI `/etc/elektrine-edge/env`:**
    - Configure `EDGE_SITE_TOKEN`, `EDGE_SITE_HMAC_SECRET`,
      `EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX`, and `EDGE_TCP_FORWARDS` for IRC/XMPP/IMAP/POP3/SMTP/DoT/Git SSH
-     (using `+edge_source` on `993`, `995`, `465`, `587`).
-   - Platform wildcard TLS (`elektrine.com` + `*.elektrine.com` including `www`, `git`,
-     `bsky`, `netbird`, and user profiles) syncs automatically into `/run/elektrine-edge/certs/`.
+     (using `+edge_source` against origin's IPv4 address on `993`, `995`, `465`, `587`
+     so kernel iptables DNAT preserves the edge source IP instead of IPv6 `docker-proxy` NAT).
+   - Platform wildcard TLS (`elektrine.com` + `*.elektrine.com` including `www`,
+     `bsky`, `mta-sts`, `autoconfig`, `autodiscover`, and user profiles) syncs
+     automatically into `/run/elektrine-edge/certs/`.
 4. **Verify & lock down:**
-   - Move DNS records for `elektrine.com`, `www`, `git`, `bsky`, `netbird`, `irc`,
-     `xmpp`, and `mail` to the edge IP(s) and verify web, JMAP/DAV, IMAP/POP3/SMTP,
-     IRC, and XMPP through the edge box.
+   - Keep `origin`, `turn` (WebRTC TURN/STUN), `mx`, `mail` (backup MX `:25`),
+     `git` (Forgejo CI package uploads), `ns1`/`ns2`, and `status` direct (unproxied).
+   - Flip `elektrine.com` (`@`), `*`, `www`, `bsky`, `media`, `upload`, `conference`,
+     `xmpp`, and `edge` to proxied and verify web, JMAP/DAV, DoT `:853`, IMAP/POP3/SMTP,
+     IRC, and XMPP through the edge nodes.
    - Flip `EDGE_ORIGIN_LOCKDOWN=true` in `/etc/elektrine/host.env` and re-apply `nftables`
-     to block direct public hits on forwarded ports except from edge & status monitor.
+     only after all forwarded mail/web traffic is verified and DNS TTL has drained.
    - Flip `STATUS_CHECK_EDGE=true` in `/etc/elektrine-status/env` on `aux-us-01`.
 5. **Full origin-IP hiding (optional next step):**
    - Move `ns1.elektrine.com` (UDP/TCP 53) to a second small secondary-DNS VPS (making
