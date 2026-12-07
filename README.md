@@ -47,9 +47,12 @@ with no persistent writable root filesystem.
   + `PathChanged=` Caddy reload so `elektrine.com` & `*.elektrine.com` serve zero-ACME
   wildcard TLS across unlimited reboots/upgrades), periodic SEV-SNP `uki-seal`
   persistence of `/run/caddy` (`/mnt/uki/elektrine-caddy-cache.bin`) for customer
-  custom domains, boot-ephemeral SEV-SNP RAM source-token hashing
-  (`X-Elektrine-Edge-Source` / `X-Elektrine-Edge-Source-Auth` sent only to
-  Elektrine's own origin while stripping raw client IP headers), optional L4 TCP
+  custom domains, hourly-rotating SEV-SNP RAM source-token hashing
+  (`EDGE_SOURCE_TOKEN_EPOCH_SECS`, default 3600s; `X-Elektrine-Edge-Source` /
+  `X-Elektrine-Edge-Source-Auth` sent only to Elektrine's own origin while
+  stripping raw client IP headers), v3 SEV-SNP `REPORT_DATA` binding of the
+  active L7 TLS leaf certificate SPKI SHA-256 (`EDGE_TLS_CERT_FILE` or
+  `<EDGE_PLATFORM_CERT_DIR>/fullchain.pem`), optional L4 TCP
   passthrough (`EDGE_TCP_FORWARDS` for IRC `:6697`, XMPP `:5222`/`:5269`,
   IMAP/POP3/SMTP `:993`/`:995`/`:465`/`:587` with `+edge_source` signed `EES1`
   preamble or `+proxy` v2, DoT `:853`, and Git SSH `:2222`, guarded by per-source
