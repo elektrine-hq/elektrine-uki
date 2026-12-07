@@ -9,6 +9,7 @@ WORK_DIR="${UKI_WORK_DIR:-/tmp/uki-build}"
 REPO_SRC="${UKI_REPO_SRC:-/src}"
 MAID_BIN="${UKI_MAID_BIN:-/usr/local/bin/maid-node}"
 EDGE_BIN="${UKI_EDGE_BIN:-/usr/local/bin/elektrine-edge}"
+CADDY_BIN="${UKI_CADDY_BIN:-/usr/local/bin/caddy-v2}"
 MTA_INBOUND_BIN="${UKI_MTA_INBOUND_BIN:-/usr/local/bin/mta-inbound}"
 MTA_OUTBOUND_BIN="${UKI_MTA_OUTBOUND_BIN:-/usr/local/bin/mta-outbound}"
 MONARCH_BIN="${UKI_MONARCH_BIN:-/usr/local/bin/monarch}"
@@ -580,6 +581,7 @@ elif [[ "$PROFILE" == "edge" ]]; then
   install -d -m 0755 "${ROOTFS}/etc/caddy"
   install -m 0755 "$EDGE_BIN" "${ROOTFS}/usr/local/bin/elektrine-edge"
   install -m 0755 "$MONARCH_BIN" "${ROOTFS}/usr/local/bin/monarch"
+  install -m 0755 "$CADDY_BIN" "${ROOTFS}/usr/bin/caddy"
 
   # Replace MX guard with confidential edge nftables policy (HTTP/HTTPS + optional L4 TCP forwards + WireGuard + GRE; no port 22).
   cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
@@ -631,6 +633,7 @@ EOF
   http_port 80
   https_port 18443
   storage file_system /run/caddy
+  ech ech.elektrine.com
   on_demand_tls {
     ask http://127.0.0.1:18082/_edge/tls/allow
   }
@@ -844,6 +847,119 @@ PathChanged=/run/elektrine-edge/certs/platform-tls.caddy
 WantedBy=multi-user.target
 EOF
 
+  cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-export-ech" <<'EOF'
+#!/usr/bin/env python3
+"""Export Caddy v2.10+ public ECHConfig entries as an RFC 9460 ECHConfigList."""
+import base64
+import grp
+import json
+import os
+import struct
+import tempfile
+
+ECH_DIR = "/run/caddy/ech/configs"
+OUT_DIR = "/run/elektrine-edge"
+OUT_FILE = os.path.join(OUT_DIR, "ech-config-list.b64")
+ECH_VERSION_RFC9460 = 0xFE0D
+
+
+def main() -> int:
+    if not os.path.isdir(ECH_DIR):
+        return 0
+
+    entries = []
+    for name in sorted(os.listdir(ECH_DIR)):
+        cfg_path = os.path.join(ECH_DIR, name, "config.bin")
+        if not os.path.isfile(cfg_path):
+            continue
+        with open(cfg_path, "rb") as fh:
+            raw = fh.read()
+        if len(raw) < 4:
+            continue
+        ver, content_len = struct.unpack(">HH", raw[:4])
+        if ver != ECH_VERSION_RFC9460 or len(raw) != 4 + content_len:
+            continue
+        created = ""
+        meta_path = os.path.join(ECH_DIR, name, "meta.json")
+        if os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    created = str(json.load(mf).get("created") or "")
+            except Exception:
+                created = ""
+        entries.append((created, name, raw))
+
+    if not entries:
+        return 0
+
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    body = b"".join(item[2] for item in entries)
+    if not (0 < len(body) <= 65535):
+        return 0
+
+    wire = struct.pack(">H", len(body)) + body
+    payload = base64.b64encode(wire).decode("ascii") + "\n"
+
+    if os.path.isfile(OUT_FILE):
+        try:
+            with open(OUT_FILE, "r", encoding="utf-8") as fh:
+                if fh.read() == payload:
+                    return 0
+        except OSError:
+            pass
+
+    os.makedirs(OUT_DIR, mode=0o750, exist_ok=True)
+    gid = -1
+    try:
+        gid = grp.getgrnam("elektrine").gr_gid
+    except KeyError:
+        pass
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".ech-config-list.", dir=OUT_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tf:
+            tf.write(payload)
+        if gid >= 0:
+            os.chown(tmp_path, 0, gid)
+        os.chmod(tmp_path, 0o640)
+        os.replace(tmp_path, OUT_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+EOF
+  chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-export-ech"
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-export-ech.service" <<'EOF'
+[Unit]
+Description=Export Caddy RFC 9460 ECHConfigList for elektrine-edge heartbeat
+After=caddy.service elektrine-edge.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/elektrine-edge-export-ech
+EOF
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-export-ech.timer" <<'EOF'
+[Unit]
+Description=Periodically sync Caddy ECHConfigList to elektrine-edge
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=30s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target
+EOF
+
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.service" <<'EOF'
 [Unit]
 Description=Restart Caddy after platform wildcard cert update
@@ -851,6 +967,7 @@ Description=Restart Caddy after platform wildcard cert update
 [Service]
 Type=oneshot
 ExecStart=/bin/systemctl restart caddy.service
+ExecStartPost=-/usr/local/sbin/elektrine-edge-export-ech
 EOF
 
   cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-seal-caddy-cache" <<'EOF'
@@ -955,6 +1072,8 @@ EOF
     "${ROOTFS}/etc/systemd/system/elektrine-monarch.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.path" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-edge-export-ech.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-edge-export-ech.timer" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-seal-caddy-cache.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-seal-caddy-cache.timer"
 
@@ -963,6 +1082,7 @@ EOF
   ln -sf /etc/systemd/system/elektrine-monarch.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-monarch.service"
   ln -sf /etc/systemd/system/elektrine-edge-caddy-reload.path "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-caddy-reload.path"
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
+  ln -sf /etc/systemd/system/elektrine-edge-export-ech.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-edge-export-ech.timer"
   ln -sf /etc/systemd/system/elektrine-edge-seal-caddy-cache.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-edge-seal-caddy-cache.timer"
   ln -sf /usr/lib/systemd/system/caddy.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/caddy.service" 2>/dev/null || true
 fi
@@ -1306,6 +1426,7 @@ for rel in [
     "usr/local/bin/mta-outbound",
     "usr/local/bin/monarch",
     "usr/local/bin/kt-witness",
+    "usr/bin/caddy",
 ]:
     full = os.path.join(rootfs, rel)
     if os.path.isfile(full):

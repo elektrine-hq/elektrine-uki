@@ -46,6 +46,7 @@ def main() -> int:
         for required in (
             "/usr/local/bin/elektrine-edge",
             "/usr/local/bin/monarch",
+            "/usr/bin/caddy",
         ):
             assert required in binaries, f"missing measured binary hash: {required}"
 

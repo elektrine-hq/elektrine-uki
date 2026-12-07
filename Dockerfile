@@ -2,7 +2,10 @@
 
 ARG RUST_IMAGE="rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c"
 ARG DEBIAN_IMAGE="debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc"
+ARG CADDY_IMAGE="caddy:2.10.2-alpine@sha256:d8c17a862962def15cde69863a3a463f25a2664942eafd7bdbf050e9c3116b83"
 ARG SOURCE_DATE_EPOCH=0
+
+FROM ${CADDY_IMAGE} AS caddy-binary
 
 FROM ${RUST_IMAGE} AS maid-builder
 ARG SOURCE_DATE_EPOCH=0
@@ -129,3 +132,4 @@ COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness 
 FROM uki-builder-base AS uki-builder-edge
 COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
 COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch
+COPY --from=caddy-binary /usr/bin/caddy /usr/local/bin/caddy-v2

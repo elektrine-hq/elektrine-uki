@@ -34,9 +34,12 @@ with no persistent writable root filesystem.
   `uki-seal`, `nftables`).
 - **`edge`** — Confidential Edge & RFC 9458 OHTTP gateway image (`elektrine-edge`
   fronting TCP/443 with SNI `blind_l4` passthrough + streaming HTTP/WebSocket
-  proxy + native Edge Rules engine + opt-in RAM GET cache + native Atomine PoW +
-  SSRF guard + connection caps & idle timeouts + validated `EDGE_ECH_CONFIG_FILE`
-  hot-reload, RAM-only `/run/caddy` `http_port 80` / `https_port 18443` on-demand TLS
+  proxy + native Edge Rules engine + opt-in RAM GET cache + native Atomine PoW
+  for both `public` and `platform` origins + SSRF guard + connection caps & idle
+  timeouts + validated `EDGE_ECH_CONFIG_FILE` hot-reload, pinned static Caddy
+  `v2.10.2` with native TLS 1.3 RFC 9460 ECH (`ech ech.elektrine.com` +
+  `elektrine-edge-export-ech` exporting `/run/elektrine-edge/ech-config-list.b64`)
+  and RAM-only `/run/caddy` `http_port 80` / `https_port 18443` on-demand TLS
   with discarded logs + `elektrine-edge-acme-dns`, automatic RAM-only platform
   wildcard cert sync (`/_edge/site/v1/platform-cert` → `/run/elektrine-edge/certs/`
   + `PathChanged=` Caddy reload so `elektrine.com` & `*.elektrine.com` serve zero-ACME
