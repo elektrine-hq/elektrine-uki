@@ -564,6 +564,73 @@ build_attestation_metadata() {
   local kt_pubkey="${NODE_KT_WITNESS_PUBLIC_KEY:-}"
   local sev_report="${NODE_SEV_SNP_REPORT_B64:-}"
 
+  local proc_mounts_file="${NODE_PROC_MOUNTS_FILE:-/proc/mounts}"
+  local readonly_root="${NODE_READONLY_ROOT:-}"
+  if [[ -z "$readonly_root" ]]; then
+    readonly_root="false"
+    if [[ -r "$proc_mounts_file" ]]; then
+      readonly_root="$(
+        awk '
+          $2 == "/" {
+            last_fs = $3
+            last_opts = $4
+          }
+          END {
+            if (last_fs == "") { print "false"; exit }
+            n = split(last_opts, opts, ",")
+            for (i = 1; i <= n; i++) {
+              if (opts[i] == "ro") { print "true"; exit }
+            }
+            if (last_fs == "overlay" && last_opts ~ /upperdir=\/(newroot\/)?(run|\.uki)\//) {
+              print "true"; exit
+            }
+            print "false"
+          }
+        ' "$proc_mounts_file" 2>/dev/null || echo "false"
+      )"
+    fi
+  fi
+
+  local rlimit_core_zero="${NODE_RLIMIT_CORE_ZERO:-}"
+  if [[ -z "$rlimit_core_zero" ]]; then
+    ulimit -c 0 2>/dev/null || true
+    if [[ "$(ulimit -c 2>/dev/null || echo "")" == "0" ]]; then
+      rlimit_core_zero="true"
+    else
+      rlimit_core_zero="false"
+    fi
+  fi
+
+  # Bash scripts cannot invoke mlockall(MCL_CURRENT | MCL_FUTURE); report false
+  # honestly unless an external hardened caller explicitly sets NODE_MLOCKALL_ACTIVE.
+  local mlockall_active="${NODE_MLOCKALL_ACTIVE:-false}"
+
+  local ram_only="${NODE_RAM_ONLY:-}"
+  if [[ -z "$ram_only" ]]; then
+    local has_rw_block="false"
+    if [[ -r "$proc_mounts_file" ]]; then
+      has_rw_block="$(
+        awk '
+          $1 ~ /^\/dev\/(sd|vd|nvme|mmcblk|xvd|mapper\/|dm-|md)/ {
+            is_ro = 0
+            n = split($4, opts, ",")
+            for (i = 1; i <= n; i++) if (opts[i] == "ro") is_ro = 1
+            if (!is_ro) { print "true"; exit }
+          }
+          END { if (!seen) {} }
+        ' "$proc_mounts_file" 2>/dev/null || echo ""
+      )"
+      [[ -z "$has_rw_block" ]] && has_rw_block="false"
+    else
+      has_rw_block="true"
+    fi
+    if [[ "$readonly_root" == "true" && "$swap_bytes" == "0" && "$has_rw_block" == "false" ]]; then
+      ram_only="true"
+    else
+      ram_only="false"
+    fi
+  fi
+
   local json_out
   json_out="$(
     NODE_ATT_VERSION="$NODE_ATTESTATION_VERSION" \
@@ -575,10 +642,10 @@ build_attestation_metadata() {
     NODE_ATT_BOOTED_AT="$booted_at" \
     NODE_ATT_ATTESTED_AT="$attested_at" \
     NODE_ATT_SWAP_BYTES="$swap_bytes" \
-    NODE_ATT_RAM_ONLY="${NODE_RAM_ONLY:-true}" \
-    NODE_ATT_READONLY_ROOT="${NODE_READONLY_ROOT:-true}" \
-    NODE_ATT_MLOCKALL_ACTIVE="${NODE_MLOCKALL_ACTIVE:-true}" \
-    NODE_ATT_RLIMIT_CORE_ZERO="${NODE_RLIMIT_CORE_ZERO:-true}" \
+    NODE_ATT_RAM_ONLY="$ram_only" \
+    NODE_ATT_READONLY_ROOT="$readonly_root" \
+    NODE_ATT_MLOCKALL_ACTIVE="$mlockall_active" \
+    NODE_ATT_RLIMIT_CORE_ZERO="$rlimit_core_zero" \
     NODE_ATT_KEY_PEM="$key_pem" \
     NODE_ATT_SEV_GUEST_DEV="$NODE_SEV_GUEST_DEV" \
     NODE_ATT_SEV_REPORT_B64="$sev_report" \

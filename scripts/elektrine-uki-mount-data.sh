@@ -602,13 +602,19 @@ main() {
     # Optional SEV-SNP sealed Caddy ACME cache for edge UKI reboots (skips cleanly on UKI measurement upgrades).
     local caddy_vault="${MOUNT_DIR}/elektrine-caddy-cache.bin"
     if [[ -f "$caddy_vault" && ! -L "$caddy_vault" ]] && is_sev_guest_present && [[ -x "$UKI_SEAL_BIN" ]]; then
-      install -d -m 0700 /run/caddy
-      if "$UKI_SEAL_BIN" unseal --vault "$caddy_vault" --dest-dir /run/caddy >/dev/null 2>&1; then
+      local caddy_stage=""
+      caddy_stage="$(mktemp -d /run/elektrine-caddy-unseal.XXXXXX)"
+      chmod 0700 "$caddy_stage"
+      if "$UKI_SEAL_BIN" unseal --vault "$caddy_vault" --dest-dir "$caddy_stage" >/dev/null 2>&1 \
+        && [[ -d "${caddy_stage}/run/caddy" ]]; then
+        install -d -m 0700 /run/caddy
+        cp -a "${caddy_stage}/run/caddy/." /run/caddy/
         chown -R caddy:caddy /run/caddy 2>/dev/null || true
         printf 'caddy_cache=unsealed\n' >> "$status_file"
       else
         printf 'caddy_cache=skipped-measurement-changed\n' >> "$status_file"
       fi
+      rm -rf "$caddy_stage" || true
     fi
   else
     echo "elektrine-uki-mount-data: WARNING no elektrine data partition found after 15 attempts" >&2

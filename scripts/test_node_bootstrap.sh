@@ -235,6 +235,14 @@ assert_eq "elektrine-maid-agent.service" "$units_maid_rspamd" \
 
 att_key="${TMP_ROOT}/attest-ed25519.pem"
 rd_file="${TMP_ROOT}/sev-snp-report-data.hex"
+clean_mounts_file="${TMP_ROOT}/proc_mounts_clean"
+cat > "$clean_mounts_file" <<'EOF'
+rootfs / rootfs rw 0 0
+tmpfs /.uki tmpfs rw,nosuid,nodev 0 0
+/dev/vda1 /boot vfat ro,relatime 0 0
+overlay / overlay rw,relatime,lowerdir=/newroot/.uki/ro,upperdir=/newroot/.uki/upper,workdir=/newroot/.uki/work 0 0
+EOF
+
 att_json="$(
   NODE_ATTEST_KEY_PEM="$att_key" \
   NODE_BOOT_ID="test-boot-001" \
@@ -242,6 +250,7 @@ att_json="$(
   NODE_BOOTED_AT="2026-12-08T05:00:00Z" \
   NODE_ATTESTED_AT="2026-12-08T05:01:00Z" \
   NODE_SWAP_BYTES="0" \
+  NODE_PROC_MOUNTS_FILE="$clean_mounts_file" \
   NODE_ATT_WRITE_REPORT_DATA="$rd_file" \
   build_attestation_metadata "Abc123.Nodes.Elektrine.Com." "edge_proxy,maid_exit" "false"
 )"
@@ -264,7 +273,7 @@ assert m["hostname"] == "abc123.nodes.elektrine.com", m
 assert m["role_mask_digest"] == expected_digest, (m["role_mask_digest"], expected_digest)
 assert m["ram_only"] is True
 assert m["readonly_root"] is True
-assert m["mlockall_active"] is True
+assert m["mlockall_active"] is False
 assert m["rlimit_core_zero"] is True
 assert m["swap_bytes"] == 0
 assert m["boot_id"] == "test-boot-001"
@@ -278,6 +287,29 @@ expected_rd = hashlib.sha512(
 assert rd_hex == expected_rd, (rd_hex, expected_rd)
 PY
 pass "build_attestation_metadata produces valid dedicated-node-attest-v1 JSON with exact SEV-SNP REPORT_DATA binding"
+
+dirty_mounts_file="${TMP_ROOT}/proc_mounts_dirty"
+cat > "$dirty_mounts_file" <<'EOF'
+/dev/vda1 / ext4 rw,relatime 0 0
+EOF
+dirty_json="$(
+  NODE_ATTEST_KEY_PEM="$att_key" \
+  NODE_BOOT_ID="test-boot-002" \
+  NODE_KERNEL_RELEASE="6.12.0-generic" \
+  NODE_BOOTED_AT="2026-12-08T05:00:00Z" \
+  NODE_ATTESTED_AT="2026-12-08T05:01:00Z" \
+  NODE_SWAP_BYTES="0" \
+  NODE_PROC_MOUNTS_FILE="$dirty_mounts_file" \
+  build_attestation_metadata "dirty.nodes.elektrine.com" "edge_proxy" "false"
+)"
+python3 - "$dirty_json" <<'PY'
+import json, sys
+m = json.loads(sys.argv[1])["measurements"]
+assert m["ram_only"] is False, m
+assert m["readonly_root"] is False, m
+assert m["mlockall_active"] is False, m
+PY
+pass "build_attestation_metadata honestly reports ram_only=false and readonly_root=false on writable root"
 
 pub_b64="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["public_key"])' "$att_json")"
 rd_fn="$(compute_sev_snp_report_data_hex "$pub_b64" "Abc123.Nodes.Elektrine.Com." "test-boot-001" "$actual_combo_a")"

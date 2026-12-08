@@ -998,12 +998,20 @@ EOF
   cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-seal-caddy-cache" <<'EOF'
 #!/usr/bin/env bash
 # Persists /run/caddy (customer custom-domain ACME cache) encrypted via AMD SEV-SNP
-# uki-seal to /mnt/uki/elektrine-caddy-cache.bin so reboots never re-issue certs and
-# zero plaintext private keys ever touch disk.
+# uki-seal to elektrine-caddy-cache.bin on the Elektrine data partition so reboots
+# never re-issue certs and zero plaintext private keys ever touch disk.
+# Mounts the data partition transiently only while writing the sealed vault, then
+# unmounts immediately so steady-state zero_writable_block_mounts stays clean.
 set -euo pipefail
 
 [[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal && -d /run/caddy ]] || exit 0
-mountpoint -q /mnt/uki || exit 0
+
+status_file="/run/elektrine-uki-data.status"
+data_dev=""
+if [[ -f "$status_file" ]]; then
+  data_dev="$(awk -F= '$1=="data_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
+fi
+[[ -n "$data_dev" && "$data_dev" != "MISSING" && -b "$data_dev" ]] || exit 0
 
 digest="$(find /run/caddy -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')"
 [[ -n "$digest" ]] || exit 0
@@ -1016,18 +1024,31 @@ if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
   exit 0
 fi
 
+stage_dir="$(mktemp -d /run/elektrine-caddy-stage.XXXXXX)"
+mnt_dir="$(mktemp -d /run/elektrine-caddy-mnt.XXXXXX)"
 tmp_vault="$(mktemp /run/elektrine-caddy-cache.XXXXXX)"
-cleanup() { rm -f "$tmp_vault" || true; }
+mounted_data=0
+cleanup() {
+  if [[ "$mounted_data" -eq 1 ]] && mountpoint -q "$mnt_dir" 2>/dev/null; then
+    umount "$mnt_dir" || true
+  fi
+  rm -rf "$stage_dir" "$mnt_dir" "$tmp_vault" || true
+}
 trap cleanup EXIT
 
-/usr/local/bin/uki-seal seal --src-dir /run/caddy --out "$tmp_vault"
-mount -o remount,rw /mnt/uki
-if mv -f "$tmp_vault" /mnt/uki/elektrine-caddy-cache.bin; then
-  chmod 0600 /mnt/uki/elektrine-caddy-cache.bin || true
+install -d -m 0700 "${stage_dir}/run"
+cp -a /run/caddy "${stage_dir}/run/caddy"
+
+/usr/local/bin/uki-seal seal --src-dir "$stage_dir" --out "$tmp_vault"
+mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
+mounted_data=1
+if mv -f "$tmp_vault" "${mnt_dir}/elektrine-caddy-cache.bin"; then
+  chmod 0600 "${mnt_dir}/elektrine-caddy-cache.bin" || true
   sync || true
   printf '%s\n' "$digest" > "$stamp"
 fi
-mount -o remount,ro /mnt/uki || true
+umount "$mnt_dir"
+mounted_data=0
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-seal-caddy-cache"
 
