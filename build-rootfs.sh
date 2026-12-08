@@ -1006,7 +1006,7 @@ set -euo pipefail
 
 [[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal && -d /run/caddy ]] || exit 0
 
-status_file="/run/elektrine-uki-data.status"
+status_file="/run/elektrine-uki-mount.status"
 data_dev=""
 if [[ -f "$status_file" ]]; then
   data_dev="$(awk -F= '$1=="data_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
