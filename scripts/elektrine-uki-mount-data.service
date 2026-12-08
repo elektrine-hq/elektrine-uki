@@ -3,7 +3,7 @@ Description=Unseal hardware-bound Elektrine secrets and load sanitized config in
 DefaultDependencies=no
 After=local-fs.target systemd-udevd.service systemd-udev-trigger.service
 Wants=systemd-udev-trigger.service
-Before=sysinit.target systemd-networkd.service elektrine-rspamd.service elektrine-mta-outbound.service elektrine-mta-inbound.service elektrine-monarch.service elektrine-kt-witness.service elektrine-maid-agent.service elektrine-cert-sync.service
+Before=sysinit.target systemd-networkd.service elektrine-node-bootstrap.service elektrine-rspamd.service elektrine-mta-outbound.service elektrine-mta-inbound.service elektrine-monarch.service elektrine-kt-witness.service elektrine-maid-agent.service elektrine-cert-sync.service
 
 [Service]
 Type=oneshot

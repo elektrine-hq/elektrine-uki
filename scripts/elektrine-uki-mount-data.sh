@@ -41,6 +41,8 @@ has_elektrine_markers() {
   [[ -f "${root}/opt/elektrine-monarch/monarch.env" ]] && return 0
   [[ -f "${root}/etc/elektrine-kt-witness.env" ]] && return 0
   [[ -f "${root}/etc/elektrine-edge/env" ]] && return 0
+  [[ -f "${root}/etc/elektrine-node/node.env" ]] && return 0
+  [[ -f "${root}/run/elektrine/node.env" ]] && return 0
   return 1
 }
 
@@ -234,7 +236,7 @@ sanitize_env_file() {
 
     # Pin network endpoint URLs so an unmeasured disk cannot redirect traffic to an attacker host.
     case "$key" in
-      CONTROL_PLANE_URL|PHOENIX_BASE_URL|MTA_WEBHOOK_URL|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL)
+      CONTROL_PLANE_URL|PHOENIX_BASE_URL|MTA_WEBHOOK_URL|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|ELEKTRINE_API_BASE_URL)
         is_allowed_elektrine_url "$val" || continue
         ;;
     esac
@@ -255,6 +257,7 @@ MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NA
 KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_LISTEN)$'
 EDGE_ENV_ALLOW_RE='^(EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_PLATFORM_CERT_DIR)$'
 EDGE_INGRESS_ENV_ALLOW_RE='^(INGRESS_GRE_IFACE|INGRESS_LOCAL_PUBLIC_IP|INGRESS_REMOTE_PUBLIC_IP|INGRESS_GRE_MTU|INGRESS_TUNNEL_CIDR|INGRESS_PEER_TUNNEL_IP|INGRESS_LOCAL_TUNNEL_IP)$'
+NODE_ENV_ALLOW_RE='^(NODE_PUBLIC_ID|NODE_HOSTNAME|NODE_ROLES|NODE_RSPAMD_ENABLED|NODE_API_KEY|NODE_WEBHOOK_SECRET|ELEKTRINE_API_BASE_URL|NODE_ROLE_MASK_DIGEST|NODE_CUSTOM_DOMAIN|NODE_PUBLIC_IFACE|NODE_HEARTBEAT_INTERVAL_SECS)$'
 
 copy_regular_tree() {
   local src_root="$1"
@@ -353,6 +356,20 @@ install_secrets_from_root() {
     "0600" "$owner_root" \
     "$EDGE_INGRESS_ENV_ALLOW_RE"
 
+  if [[ -f "${secret_root}/run/elektrine/node.env" && ! -L "${secret_root}/run/elektrine/node.env" ]]; then
+    sanitize_env_file \
+      "${secret_root}/run/elektrine/node.env" \
+      "${ram_root}/run/elektrine/node.env" \
+      "0600" "$owner_root" \
+      "$NODE_ENV_ALLOW_RE"
+  elif [[ -f "${secret_root}/etc/elektrine-node/node.env" && ! -L "${secret_root}/etc/elektrine-node/node.env" ]]; then
+    sanitize_env_file \
+      "${secret_root}/etc/elektrine-node/node.env" \
+      "${ram_root}/run/elektrine/node.env" \
+      "0600" "$owner_root" \
+      "$NODE_ENV_ALLOW_RE"
+  fi
+
   copy_regular_tree "${secret_root}/opt/elektrine/certs" "${ram_root}/opt/elektrine/certs" "0644" "$owner_root" "0755"
   shopt -s nullglob
   local key_file
@@ -393,6 +410,8 @@ stage_plaintext_secrets_for_seal() {
     etc/elektrine-kt-witness.env \
     etc/elektrine-edge/env \
     etc/elektrine-edge/ingress.env \
+    etc/elektrine-node/node.env \
+    run/elektrine/node.env \
     etc/wireguard/wg-mesh.conf \
     opt/elektrine-mta/mta.env \
     opt/elektrine-monarch/monarch.env; do

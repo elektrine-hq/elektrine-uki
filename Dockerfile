@@ -141,3 +141,13 @@ COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/ele
 COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch
 COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness /usr/local/bin/kt-witness
 COPY --from=caddy-builder /out/caddy-v2 /usr/local/bin/caddy-v2
+
+FROM uki-builder-base AS uki-builder-node
+COPY --from=mta-builder /build/target/release/mta-inbound /usr/local/bin/mta-inbound
+COPY --from=mta-builder /build/target/release/mta-outbound /usr/local/bin/mta-outbound
+COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
+COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch
+COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness /usr/local/bin/kt-witness
+COPY --from=caddy-builder /out/caddy-v2 /usr/local/bin/caddy-v2
+COPY deploy/uki/scripts/elektrine-node-bootstrap.sh /usr/local/sbin/elektrine-node-bootstrap
+RUN chmod 0755 /usr/local/sbin/elektrine-node-bootstrap

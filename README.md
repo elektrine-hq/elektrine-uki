@@ -36,6 +36,19 @@ with no persistent writable root filesystem.
   Caddy with TLS 1.3 RFC 9460 ECH and RAM-only on-demand TLS, optional `monarch`
   RAM-only VOPRF oracle, optional `kt-witness` C2SP Key Transparency witness with
   AMD SEV-SNP `GET /attestation`, `uki-seal`, and `nftables`).
+- **`node`** — Unified multi-role AMD SEV-SNP Elektrine Compute image
+  (`elektrine-node.efi`) bundling `maid-node`, `elektrine-edge`, `caddy`,
+  `mta-inbound`, `mta-outbound`, `rspamd`, `kt-witness`, `uki-seal`, and
+  `elektrine-node-bootstrap`. All role daemons stay disabled by default until
+  `elektrine-node-bootstrap.service` validates `/run/elektrine/node.env`
+  (unsealed via `uki-seal`), verifies the canonical SHA-256 `role_mask_digest`
+  (`elektrine-node-roles-v1:<sorted_roles>:rspamd=<bool>`), applies strict
+  role-scoped `nftables` (TCP `22` unconditionally blocked; inbound/outbound TCP
+  `25` blocked unless `mta_relay` is enabled), starts only selected role units
+  (`maid_exit`, `mta_relay`, `edge_proxy`, `kt_witness`, `ohttp_relay`), and
+  posts signed boot attestation (`POST /api/compute/:public_id/attest` with
+  `role_mask_digest` bound into AMD SEV-SNP `REPORT_DATA`) and periodic
+  heartbeats (`POST /api/compute/:public_id/heartbeat`).
 
 ## Building
 
@@ -44,6 +57,7 @@ container and writes artifacts to `deploy/uki/out/`):
 
 ```sh
 ./build.sh --profile mx
+./build.sh --profile node
 ```
 
 Optional environment variables:

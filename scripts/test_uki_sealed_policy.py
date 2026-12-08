@@ -399,6 +399,45 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             parsed = self.run_sanitize("MAID_AGENT_ENV_ALLOW_RE", f"CONTROL_PLANE_URL={url}\n")
             self.assertNotIn("CONTROL_PLANE_URL", parsed, msg=f"expected rejected URL: {url}")
 
+    def test_node_env_allowlist_and_url_pinning(self) -> None:
+        parsed = self.run_sanitize(
+            "NODE_ENV_ALLOW_RE",
+            "\n".join(
+                [
+                    "NODE_PUBLIC_ID=nod_abc123",
+                    "NODE_HOSTNAME=abc123.nodes.elektrine.com",
+                    "NODE_ROLES=maid_exit,edge_proxy",
+                    "NODE_RSPAMD_ENABLED=false",
+                    "NODE_API_KEY=secret_key",
+                    "NODE_WEBHOOK_SECRET=secret_wh",
+                    "ELEKTRINE_API_BASE_URL=https://elektrine.com",
+                    # Must be stripped:
+                    "LD_PRELOAD=/tmp/evil.so",
+                    "PATH=/tmp/evil",
+                    "NODE_ROLES=$(id)",
+                ]
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            parsed,
+            {
+                "NODE_PUBLIC_ID": "nod_abc123",
+                "NODE_HOSTNAME": "abc123.nodes.elektrine.com",
+                "NODE_ROLES": "maid_exit,edge_proxy",
+                "NODE_RSPAMD_ENABLED": "false",
+                "NODE_API_KEY": "secret_key",
+                "NODE_WEBHOOK_SECRET": "secret_wh",
+                "ELEKTRINE_API_BASE_URL": "https://elektrine.com",
+            },
+        )
+
+        untrusted = self.run_sanitize(
+            "NODE_ENV_ALLOW_RE",
+            "ELEKTRINE_API_BASE_URL=https://evil.example\n",
+        )
+        self.assertEqual(untrusted, {})
+
     def test_symlink_source_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             real_src = Path(tmpdir) / "real.env"
@@ -710,6 +749,16 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "/usr/local/sbin/elektrine-edge-acme-dns",
         ]:
             self.assertIn(edge_token, build_src, msg=f"missing required edge UKI token {edge_token!r}")
+
+        for node_token in [
+            'elif [[ "$PROFILE" == "node" ]]; then',
+            "elektrine-node-bootstrap.service",
+            "/usr/local/sbin/elektrine-node-bootstrap",
+            "elektrine-node-heartbeat.timer",
+            "ConditionPathExists=/run/elektrine/node-role-mask.sha256",
+            "tcp dport 25 counter drop",
+        ]:
+            self.assertIn(node_token, build_src, msg=f"missing required node UKI token {node_token!r}")
 
         self.assertIn("elektrine-sealed-secrets.bin", mount_sh)
 

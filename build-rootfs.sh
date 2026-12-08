@@ -47,9 +47,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
-  mx|maid-node|edge) ;;
+  mx|maid-node|edge|node) ;;
   *)
-    echo "Unsupported profile: $PROFILE (expected mx, maid-node, or edge)" >&2
+    echo "Unsupported profile: $PROFILE (expected mx, maid-node, edge, or node)" >&2
     exit 1
     ;;
 esac
@@ -58,8 +58,13 @@ export SOURCE_DATE_EPOCH
 export TZ=UTC
 export LC_ALL=C
 
-# Run sealed UKI policy and disk-network import tests inside the builder container.
-bash -n "${REPO_SRC}/deploy/uki/build-rootfs.sh" "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.sh"
+# Run sealed UKI policy, node bootstrap, and disk-network import tests inside the builder container.
+bash -n \
+  "${REPO_SRC}/deploy/uki/build-rootfs.sh" \
+  "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.sh" \
+  "${REPO_SRC}/deploy/uki/scripts/elektrine-node-bootstrap.sh" \
+  "${REPO_SRC}/deploy/uki/scripts/test_node_bootstrap.sh"
+bash "${REPO_SRC}/deploy/uki/scripts/test_node_bootstrap.sh"
 python3 -m unittest discover -s "${REPO_SRC}/deploy/uki/scripts" -p 'test_*.py' -v
 
 ROOTFS="${WORK_DIR}/rootfs"
@@ -98,6 +103,8 @@ if [[ "$PROFILE" == "mx" ]]; then
   PACKAGES+=(rspamd)
 elif [[ "$PROFILE" == "edge" ]]; then
   PACKAGES+=(caddy iproute2)
+elif [[ "$PROFILE" == "node" ]]; then
+  PACKAGES+=(rspamd caddy)
 fi
 
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
@@ -279,7 +286,9 @@ EOF
 
 ln -sf /etc/systemd/system/elektrine-uki-mount-data.service "${ROOTFS}/etc/systemd/system/sysinit.target.wants/elektrine-uki-mount-data.service"
 ln -sf /etc/systemd/system/elektrine-firewall.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-firewall.service"
-ln -sf /etc/systemd/system/elektrine-maid-agent.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-maid-agent.service"
+if [[ "$PROFILE" != "node" ]]; then
+  ln -sf /etc/systemd/system/elektrine-maid-agent.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-maid-agent.service"
+fi
 chroot "$ROOTFS" systemctl enable \
   systemd-networkd.service \
   systemd-networkd-wait-online.service \
@@ -573,7 +582,7 @@ EOF
   done
 
   ln -sf /etc/systemd/system/elektrine-cert-sync.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-cert-sync.timer"
-elif [[ "$PROFILE" == "edge" ]]; then
+elif [[ "$PROFILE" == "edge" || "$PROFILE" == "node" ]]; then
   chroot "$ROOTFS" /usr/sbin/groupadd -g 10001 -r elektrine || true
   chroot "$ROOTFS" /usr/sbin/useradd -u 10001 -r -g elektrine -s /usr/sbin/nologin -d /nonexistent -M elektrine || true
 
@@ -586,8 +595,9 @@ elif [[ "$PROFILE" == "edge" ]]; then
   install -m 0755 "$KT_WITNESS_BIN" "${ROOTFS}/usr/local/bin/kt-witness"
   install -m 0755 "$CADDY_BIN" "${ROOTFS}/usr/bin/caddy"
 
-  # Replace MX guard with confidential edge nftables policy (HTTP/HTTPS + optional L4 TCP forwards + WireGuard + GRE; no port 22).
-  cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
+  if [[ "$PROFILE" == "edge" ]]; then
+    # Replace MX guard with confidential edge nftables policy (HTTP/HTTPS + optional L4 TCP forwards + WireGuard + GRE; no port 22).
+    cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
 # Elektrine Confidential Edge UKI public interface guard (sealed measured UKI).
 table inet elektrine_guard {
   set tcp_fwd_meter_v4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }
@@ -621,15 +631,16 @@ table inet elektrine_guard {
   }
 }
 EOF
-  chmod 0644 "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
+    chmod 0644 "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
 
-  cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf" <<'EOF'
+    cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf" <<'EOF'
 d /run/caddy 0700 caddy caddy -
 d /run/elektrine-edge 0750 elektrine elektrine -
 d /run/elektrine-edge/certs 0750 elektrine elektrine -
 d /var/lib/kt-witness 0750 elektrine elektrine -
 EOF
-  chmod 0644 "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf"
+    chmod 0644 "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf"
+  fi
 
   cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
 {
@@ -805,6 +816,7 @@ Environment=EDGE_SNI_LISTEN_ADDR=0.0.0.0:443
 Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443
 Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64
 Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
+EnvironmentFile=-/run/elektrine/role-env/edge.env
 EnvironmentFile=-/etc/elektrine-edge/env
 ExecStartPre=+/bin/sh -c 'if [ -c /dev/sev-guest ]; then chgrp elektrine /dev/sev-guest && chmod 0660 /dev/sev-guest; fi'
 ExecStart=/usr/local/bin/elektrine-edge
@@ -836,6 +848,7 @@ After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service
 
 [Service]
 SupplementaryGroups=elektrine
+EnvironmentFile=-/run/elektrine/role-env/edge.env
 EnvironmentFile=-/etc/elektrine-edge/env
 Environment=HOME=/run/caddy
 Environment=XDG_DATA_HOME=/run/caddy
@@ -1128,15 +1141,303 @@ EOF
     "${ROOTFS}/etc/systemd/system/elektrine-edge-seal-caddy-cache.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-edge-seal-caddy-cache.timer"
 
-  ln -sf /etc/systemd/system/elektrine-edge-ingress.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-ingress.service"
-  ln -sf /etc/systemd/system/elektrine-edge.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge.service"
-  ln -sf /etc/systemd/system/elektrine-monarch.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-monarch.service"
-  ln -sf /etc/systemd/system/elektrine-kt-witness.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-kt-witness.service"
-  ln -sf /etc/systemd/system/elektrine-edge-caddy-reload.path "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-caddy-reload.path"
-  install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
-  ln -sf /etc/systemd/system/elektrine-edge-export-ech.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-edge-export-ech.timer"
-  ln -sf /etc/systemd/system/elektrine-edge-seal-caddy-cache.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-edge-seal-caddy-cache.timer"
-  ln -sf /usr/lib/systemd/system/caddy.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/caddy.service" 2>/dev/null || true
+  if [[ "$PROFILE" == "edge" ]]; then
+    ln -sf /etc/systemd/system/elektrine-edge-ingress.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-ingress.service"
+    ln -sf /etc/systemd/system/elektrine-edge.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge.service"
+    ln -sf /etc/systemd/system/elektrine-monarch.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-monarch.service"
+    ln -sf /etc/systemd/system/elektrine-kt-witness.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-kt-witness.service"
+    ln -sf /etc/systemd/system/elektrine-edge-caddy-reload.path "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-edge-caddy-reload.path"
+    install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
+    ln -sf /etc/systemd/system/elektrine-edge-export-ech.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-edge-export-ech.timer"
+    ln -sf /etc/systemd/system/elektrine-edge-seal-caddy-cache.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-edge-seal-caddy-cache.timer"
+    ln -sf /usr/lib/systemd/system/caddy.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/caddy.service" 2>/dev/null || true
+  elif [[ "$PROFILE" == "node" ]]; then
+    # Unified multi-role AMD SEV-SNP Dedicated Node UKI.
+    # All role services remain disabled by default until elektrine-node-bootstrap.service
+    # validates /run/elektrine/node.env and verifies the sealed role_mask_digest at boot.
+    install -d -m 0755 \
+      "${ROOTFS}/opt/elektrine-mta" \
+      "${ROOTFS}/etc/rspamd/local.d" \
+      "${ROOTFS}/etc/rspamd/override.d" \
+      "${ROOTFS}/etc/elektrine-node" \
+      "${ROOTFS}/etc/systemd/system/elektrine-kt-witness.service.d"
+    install -d -m 0750 -o 10001 -g 10001 \
+      "${ROOTFS}/etc/elektrine/legacy-dkim" \
+      "${ROOTFS}/var/lib/elektrine/dkim"
+    mkdir -p "${ROOTFS}/var/lib/rspamd" "${ROOTFS}/var/log/rspamd"
+    chmod 0750 "${ROOTFS}/var/lib/rspamd" "${ROOTFS}/var/log/rspamd"
+
+    install -m 0755 "$MTA_INBOUND_BIN" "${ROOTFS}/usr/local/bin/mta-inbound"
+    install -m 0755 "$MTA_OUTBOUND_BIN" "${ROOTFS}/usr/local/bin/mta-outbound"
+    install -m 0755 "${REPO_SRC}/deploy/uki/scripts/elektrine-node-bootstrap.sh" "${ROOTFS}/usr/local/sbin/elektrine-node-bootstrap"
+
+    for cfg_sub in local.d override.d; do
+      shopt -s nullglob
+      for cfg in "${REPO_SRC}/elektrine-mta/config/rspamd/${cfg_sub}"/*; do
+        [[ -f "$cfg" ]] || continue
+        base="$(basename "$cfg")"
+        install -m 0644 "$cfg" "${ROOTFS}/etc/rspamd/${cfg_sub}/${base}"
+      done
+      shopt -u nullglob
+    done
+
+    # Fail-closed pre-bootstrap nftables guard: drops unsolicited inbound, TCP 22,
+    # and inbound/forwarded/outbound TCP 25 until elektrine-node-bootstrap.service
+    # validates the sealed role mask and atomically applies /run/elektrine/nftables-node.conf.
+    cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
+# Elektrine Dedicated Node fail-closed pre-bootstrap guard (sealed measured UKI).
+table inet elektrine_guard {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iifname "lo" accept
+    ct state invalid counter drop
+    ct state established,related accept
+    tcp dport 22 counter drop
+    tcp dport 25 counter drop
+    meta l4proto { icmp, ipv6-icmp } accept
+    counter drop
+  }
+
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+    ct state invalid counter drop
+    ct state established,related accept
+    tcp dport 25 counter drop
+    counter drop
+  }
+
+  chain output {
+    type filter hook output priority 0; policy accept;
+    oifname "lo" accept
+    ct state invalid counter drop
+    tcp dport 25 counter drop
+  }
+}
+EOF
+    chmod 0644 "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
+
+    cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-node.conf" <<'EOF'
+d /run/elektrine 0770 10001 10001 -
+d /run/rspamd 0755 _rspamd _rspamd -
+d /run/caddy 0700 caddy caddy -
+d /run/elektrine-edge 0750 elektrine elektrine -
+d /run/elektrine-edge/certs 0750 elektrine elektrine -
+d /var/lib/rspamd 0750 _rspamd elektrine -
+d /var/log/rspamd 0750 _rspamd elektrine -
+d /var/lib/elektrine/dkim 0750 10001 10001 -
+d /var/lib/kt-witness 0750 10001 10001 -
+EOF
+    chmod 0644 "${ROOTFS}/etc/tmpfiles.d/elektrine-node.conf"
+
+    # Mask upstream package units and disable Caddy so zero role daemons auto-start
+    # before elektrine-node-bootstrap.service verifies the sealed role mask.
+    ln -sf /dev/null "${ROOTFS}/etc/systemd/system/rspamd.service"
+    rm -f "${ROOTFS}/etc/systemd/system/multi-user.target.wants/caddy.service"
+    chroot "$ROOTFS" systemctl disable caddy.service 2>/dev/null || true
+
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-rspamd.service" <<'EOF'
+[Unit]
+Description=Elektrine Rspamd scanner (Dedicated Node opt-in role)
+ConditionPathExists=/run/elektrine/node-role-mask.sha256
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=_rspamd
+Group=elektrine
+SupplementaryGroups=_rspamd
+RuntimeDirectory=rspamd
+ExecStartPre=+/bin/mkdir -p /run/elektrine /var/lib/rspamd /var/log/rspamd
+ExecStartPre=+/bin/chown 10001:10001 /run/elektrine
+ExecStartPre=+/bin/chmod 0770 /run/elektrine
+ExecStartPre=+/bin/chown -R _rspamd:elektrine /var/lib/rspamd /var/log/rspamd
+ExecStart=/usr/bin/rspamd -f -c /etc/rspamd/rspamd.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+LimitCORE=0
+MemoryMax=512M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/run/elektrine /var/lib/rspamd /var/log/rspamd
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-mta-outbound.service" <<'EOF'
+[Unit]
+Description=Elektrine MTA Outbound Daemon (Dedicated Node mta_relay role)
+ConditionPathExists=/run/elektrine/node-role-mask.sha256
+After=network-online.target systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service
+Wants=network-online.target systemd-sysctl.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=ELEKTRINE_MX_ROLE=dedicated
+Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
+Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
+Environment=ELEKTRINE_DKIM_SELECTOR=default
+Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
+Environment=ELEKTRINE_DNS_SERVERS=1.1.1.1:53,9.9.9.9:53
+Environment=ELEKTRINE_DNSSEC_VALIDATE=1
+Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
+EnvironmentFile=-/run/elektrine/role-env/mta.env
+EnvironmentFile=-/opt/elektrine-mta/mta.env
+ExecStart=/usr/local/bin/mta-outbound
+Restart=always
+RestartSec=2
+CapabilityBoundingSet=CAP_IPC_LOCK CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
+LimitMEMLOCK=536870912
+LimitCORE=0
+MemoryMax=512M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/elektrine/dkim /run/elektrine
+PrivateTmp=true
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LockPersonality=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-mta-inbound.service" <<'EOF'
+[Unit]
+Description=Elektrine MTA Inbound Daemon (Dedicated Node mta_relay role)
+ConditionPathExists=/run/elektrine/node-role-mask.sha256
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service
+Wants=network-online.target elektrine-mta-outbound.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=ELEKTRINE_MX_ROLE=dedicated
+Environment=ELEKTRINE_SMTP_LISTEN_V4=0.0.0.0:25
+Environment=ELEKTRINE_SMTP_LISTEN_V6=[::]:25
+Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
+Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
+EnvironmentFile=-/run/elektrine/role-env/mta.env
+EnvironmentFile=-/opt/elektrine-mta/mta.env
+ExecStart=/usr/local/bin/mta-inbound
+Restart=always
+RestartSec=2
+CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
+LimitMEMLOCK=1073741824
+LimitCORE=0
+MemoryMax=512M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/run/elektrine
+PrivateTmp=true
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LockPersonality=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-kt-witness.service.d/20-node.conf" <<'EOF'
+[Unit]
+ConditionPathExists=
+ConditionPathExists=/run/elektrine/node-role-mask.sha256
+
+[Service]
+Environment=KT_WITNESS_LISTEN=0.0.0.0:8443
+EnvironmentFile=
+EnvironmentFile=-/run/elektrine/role-env/kt-witness.env
+EnvironmentFile=-/etc/elektrine-kt-witness.env
+EOF
+
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/20-node.conf" <<'EOF'
+[Unit]
+ConditionPathExists=
+ConditionPathExists=/run/elektrine/node-role-mask.sha256
+
+[Service]
+Environment=RAM_ONLY=true
+Environment=CREDENTIALS_FILE=/etc/elektrine-maid-credentials.env
+EnvironmentFile=
+EnvironmentFile=-/run/elektrine/role-env/maid.env
+EnvironmentFile=-/etc/elektrine-maid-agent.env
+EOF
+
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-node-bootstrap.service" <<'EOF'
+[Unit]
+Description=Elektrine Dedicated Node Role-Mask Verifier, Firewall, and SEV-SNP Attestor
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-firewall.service
+Wants=network-online.target
+Before=elektrine-uki-boot-status.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStart=/usr/local/sbin/elektrine-node-bootstrap bootstrap
+LimitCORE=0
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-node-heartbeat.service" <<'EOF'
+[Unit]
+Description=Elektrine Dedicated Node Periodic Heartbeat Reporter
+ConditionPathExists=/run/elektrine/node-role-mask.sha256
+After=network-online.target elektrine-node-bootstrap.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/elektrine-node-bootstrap heartbeat
+LimitCORE=0
+PrivateTmp=true
+ProtectHome=true
+EOF
+
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-node-heartbeat.timer" <<'EOF'
+[Unit]
+Description=Periodically report Elektrine Dedicated Node heartbeat
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    chmod 0644 \
+      "${ROOTFS}/etc/systemd/system/elektrine-rspamd.service" \
+      "${ROOTFS}/etc/systemd/system/elektrine-mta-outbound.service" \
+      "${ROOTFS}/etc/systemd/system/elektrine-mta-inbound.service" \
+      "${ROOTFS}/etc/systemd/system/elektrine-kt-witness.service.d/20-node.conf" \
+      "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/20-node.conf" \
+      "${ROOTFS}/etc/systemd/system/elektrine-node-bootstrap.service" \
+      "${ROOTFS}/etc/systemd/system/elektrine-node-heartbeat.service" \
+      "${ROOTFS}/etc/systemd/system/elektrine-node-heartbeat.timer"
+
+    # Enable ONLY elektrine-node-bootstrap.service; all role units stay disabled until
+    # elektrine-node-bootstrap validates the sealed role mask and activates enabled roles.
+    ln -sf /etc/systemd/system/elektrine-node-bootstrap.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-node-bootstrap.service"
+  fi
 fi
 
 # Print read-only non-secret boot diagnostics to console, with ALL interactive
@@ -1148,6 +1449,9 @@ set -uo pipefail
   echo "=== Elektrine Sealed UKI Status ==="
   cat /etc/elektrine-uki-native 2>/dev/null || true
   cat /run/elektrine-uki-mount.status 2>/dev/null || echo "mount_status=missing"
+  if [[ -r /run/elektrine/node-role-mask.sha256 ]]; then
+    printf 'role_mask_digest=%s\n' "$(cat /run/elektrine/node-role-mask.sha256 2>/dev/null || true)"
+  fi
   echo "--- lockdown ---"
   cat /sys/kernel/security/lockdown 2>/dev/null || echo "unknown"
   echo "--- interfaces ---"
@@ -1159,7 +1463,7 @@ set -uo pipefail
     wg show wg-mesh latest-handshakes 2>/dev/null || true
   fi
   echo "--- units ---"
-  for u in systemd-networkd elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-maid-agent elektrine-edge caddy; do
+  for u in systemd-networkd elektrine-node-bootstrap elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-maid-agent elektrine-edge elektrine-kt-witness caddy; do
     state="$(systemctl is-active "$u" 2>/dev/null || true)"
     printf '%s=%s ' "$u" "${state:-unknown}"
   done
@@ -1479,6 +1783,7 @@ for rel in [
     "usr/local/bin/monarch",
     "usr/local/bin/kt-witness",
     "usr/bin/caddy",
+    "usr/local/sbin/elektrine-node-bootstrap",
 ]:
     full = os.path.join(rootfs, rel)
     if os.path.isfile(full):
