@@ -139,4 +139,5 @@ COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness 
 FROM uki-builder-base AS uki-builder-edge
 COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
 COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch
+COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness /usr/local/bin/kt-witness
 COPY --from=caddy-builder /out/caddy-v2 /usr/local/bin/caddy-v2
