@@ -1527,6 +1527,26 @@ for masked_unit in \
   ln -sf /dev/null "${ROOTFS}/etc/systemd/system/${masked_unit}"
 done
 
+# Strip interactive login, privilege-escalation, getty, and remote-shell binaries
+# shipped by Debian minbase (util-linux / login) so zero SSH or login binaries
+# remain in the sealed SquashFS image and runtime_invariants passes on-host.
+rm -f \
+  "${ROOTFS}/usr/sbin/sshd" \
+  "${ROOTFS}/sbin/sshd" \
+  "${ROOTFS}/usr/bin/ssh" \
+  "${ROOTFS}/usr/sbin/dropbear" \
+  "${ROOTFS}/usr/bin/dropbear" \
+  "${ROOTFS}/usr/sbin/telnetd" \
+  "${ROOTFS}/usr/sbin/in.telnetd" \
+  "${ROOTFS}/usr/sbin/rshd" \
+  "${ROOTFS}/usr/sbin/in.rshd" \
+  "${ROOTFS}/bin/su" \
+  "${ROOTFS}/usr/bin/su" \
+  "${ROOTFS}/bin/login" \
+  "${ROOTFS}/usr/bin/login" \
+  "${ROOTFS}/sbin/agetty" \
+  "${ROOTFS}/usr/sbin/agetty"
+
 # Snapshot full sorted dpkg package list for independent third-party reproduction.
 chroot "$ROOTFS" dpkg-query -W -f='${Package}=${Version}\n' | LC_ALL=C sort > "${WORK_DIR}/packages.txt"
 

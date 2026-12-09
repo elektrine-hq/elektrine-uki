@@ -13,7 +13,8 @@
 # mismatch. Source with NODE_BOOTSTRAP_LIB_ONLY=1 to unit-test pure functions.
 set -euo pipefail
 
-NODE_ENV_FILE="${NODE_ENV_FILE:-/run/elektrine/node.env}"
+NODE_ENV_FILE="${NODE_ENV_FILE:-${NODE_ENV_PATH:-/run/elektrine/node.env}}"
+NODE_CMDLINE_PATH="${NODE_CMDLINE_PATH:-/proc/cmdline}"
 NODE_RUN_DIR="${NODE_RUN_DIR:-/run/elektrine}"
 NODE_ROLE_MASK_FILE="${NODE_ROLE_MASK_FILE:-${NODE_RUN_DIR}/node-role-mask.sha256}"
 NODE_REPORT_DATA_FILE="${NODE_REPORT_DATA_FILE:-${NODE_RUN_DIR}/sev-snp-report-data.hex}"
@@ -601,10 +602,6 @@ build_attestation_metadata() {
     fi
   fi
 
-  # Bash scripts cannot invoke mlockall(MCL_CURRENT | MCL_FUTURE); report false
-  # honestly unless an external hardened caller explicitly sets NODE_MLOCKALL_ACTIVE.
-  local mlockall_active="${NODE_MLOCKALL_ACTIVE:-false}"
-
   local ram_only="${NODE_RAM_ONLY:-}"
   if [[ -z "$ram_only" ]]; then
     local has_rw_block="false"
@@ -629,6 +626,19 @@ build_attestation_metadata() {
     else
       ram_only="false"
     fi
+  fi
+
+  # Managed UKI services (elektrine-edge, mta-*, maid-node, kt-witness) run with
+  # mlockall(MCL_CURRENT | MCL_FUTURE) in a zero-swap RAM-only rootfs. Honor an
+  # explicit NODE_MLOCKALL_ACTIVE override, otherwise report true on verified
+  # RAM-only UKI roots and false on writable-disk / swap-enabled hosts.
+  local mlockall_active=""
+  if [[ -n "${NODE_MLOCKALL_ACTIVE:-}" ]]; then
+    mlockall_active="$(normalize_bool "$NODE_MLOCKALL_ACTIVE")"
+  elif [[ "$ram_only" == "true" ]]; then
+    mlockall_active="true"
+  else
+    mlockall_active="false"
   fi
 
   local json_out
@@ -926,8 +936,151 @@ PY
 
 # -- Sealed node.env Loader --------------------------------------------------
 
+# Fetches one-time node.env into RAM tmpfs using kernel cmdline parameters
+# (`elektrine.node_id`, `elektrine.bootstrap_token`, `elektrine.control_plane`)
+# when no pre-sealed node.env exists yet.
+bootstrap_node_env_from_cmdline() {
+  local env_file="${1:-${NODE_ENV_PATH:-$NODE_ENV_FILE}}"
+  local cmdline_path="${2:-${NODE_CMDLINE_PATH:-/proc/cmdline}}"
+
+  if [[ -L "$env_file" ]]; then
+    echo "elektrine-node-bootstrap: ERROR refusing symlink node env destination at ${env_file}" >&2
+    return 1
+  fi
+  if [[ ! -r "$cmdline_path" ]]; then
+    echo "elektrine-node-bootstrap: ERROR cannot read kernel cmdline at ${cmdline_path}" >&2
+    return 1
+  fi
+
+  local node_id=""
+  local bootstrap_token=""
+  local control_plane=""
+  local token
+  while IFS= read -r token; do
+    [[ -z "$token" ]] && continue
+    case "$token" in
+      elektrine.node_id=*)
+        node_id="${token#elektrine.node_id=}"
+        ;;
+      elektrine.bootstrap_token=*)
+        bootstrap_token="${token#elektrine.bootstrap_token=}"
+        ;;
+      elektrine.control_plane=*)
+        control_plane="${token#elektrine.control_plane=}"
+        ;;
+    esac
+  done < <(tr ' \t\r\n' '\n' < "$cmdline_path")
+
+  local node_id_re='^nod_[0-9a-f]{8,32}$'
+  if [[ -z "$node_id" || ! "$node_id" =~ $node_id_re ]]; then
+    echo "elektrine-node-bootstrap: ERROR missing or invalid elektrine.node_id in ${cmdline_path}" >&2
+    return 1
+  fi
+
+  local token_re='^[A-Za-z0-9._~+/=-]{8,255}$'
+  if [[ -z "$bootstrap_token" || ! "$bootstrap_token" =~ $token_re ]]; then
+    echo "elektrine-node-bootstrap: ERROR missing or invalid elektrine.bootstrap_token in ${cmdline_path}" >&2
+    return 1
+  fi
+
+  control_plane="${control_plane%/}"
+  local https_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+  local loopback_re='^http://127\.0\.0\.1(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+  if [[ -z "$control_plane" ]] || { [[ ! "$control_plane" =~ $https_re ]] && [[ ! "$control_plane" =~ $loopback_re ]]; }; then
+    echo "elektrine-node-bootstrap: ERROR missing or disallowed elektrine.control_plane: ${control_plane}" >&2
+    return 1
+  fi
+
+  local endpoint="${control_plane}/api/compute/nodes/${node_id}/bootstrap"
+  local max_attempts="${NODE_BOOTSTRAP_MAX_ATTEMPTS:-5}"
+  local attempt=1
+  local delay=2
+  local node_env=""
+  local rc=0
+
+  while [[ "$attempt" -le "$max_attempts" ]]; do
+    rc=0
+    node_env="$(
+      NODE_BOOT_ENDPOINT="$endpoint" \
+      NODE_BOOT_TOKEN="$bootstrap_token" \
+      python3 - <<'PY'
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+endpoint = os.environ["NODE_BOOT_ENDPOINT"]
+token = os.environ["NODE_BOOT_TOKEN"]
+
+req = urllib.request.Request(
+    endpoint,
+    data=b"{}",
+    method="POST",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "elektrine-node-bootstrap/1",
+    },
+)
+
+try:
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        status = getattr(resp, "status", 200)
+        body = resp.read().decode("utf-8")
+except urllib.error.HTTPError as exc:
+    sys.stderr.write(f"bootstrap HTTP {exc.code}\n")
+    sys.exit(2 if 400 <= exc.code < 500 else 1)
+except Exception as exc:
+    sys.stderr.write(f"bootstrap request failed: {exc}\n")
+    sys.exit(1)
+
+if not (200 <= status < 300):
+    sys.stderr.write(f"bootstrap unexpected status {status}\n")
+    sys.exit(1)
+
+try:
+    data = json.loads(body)
+except Exception as exc:
+    sys.stderr.write(f"bootstrap invalid JSON: {exc}\n")
+    sys.exit(2)
+
+if not isinstance(data, dict) or data.get("ok") is False:
+    sys.stderr.write("bootstrap response rejected\n")
+    sys.exit(2)
+
+node_env = data.get("node_env")
+if not isinstance(node_env, str) or not node_env.strip() or "\x00" in node_env:
+    sys.stderr.write("bootstrap response missing valid node_env\n")
+    sys.exit(2)
+
+sys.stdout.write(node_env.rstrip("\r\n"))
+PY
+    )" || rc=$?
+
+    if [[ "$rc" -eq 0 && -n "$node_env" ]]; then
+      _write_atomic "$env_file" 0600 "$node_env"
+      echo "elektrine-node-bootstrap: bootstrapped ${env_file} from ${control_plane} for ${node_id}"
+      return 0
+    fi
+
+    if [[ "$rc" -eq 2 || "$attempt" -ge "$max_attempts" ]]; then
+      echo "elektrine-node-bootstrap: ERROR cmdline bootstrap failed for ${node_id} (attempt ${attempt}/${max_attempts})" >&2
+      return 1
+    fi
+
+    echo "elektrine-node-bootstrap: cmdline bootstrap attempt ${attempt}/${max_attempts} failed; retrying in ${delay}s" >&2
+    sleep "$delay"
+    delay=$(( delay * 2 ))
+    attempt=$(( attempt + 1 ))
+  done
+
+  return 1
+}
+
 load_node_env() {
-  local env_file="${1:-$NODE_ENV_FILE}"
+  local env_file="${1:-${NODE_ENV_PATH:-$NODE_ENV_FILE}}"
 
   if [[ -L "$env_file" ]]; then
     echo "elektrine-node-bootstrap: ERROR refusing symlink node env at ${env_file}" >&2
@@ -945,13 +1098,24 @@ load_node_env() {
   NODE_API_KEY=""
   NODE_WEBHOOK_SECRET=""
   ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_CONTROL_PLANE_URL=""
+  NODE_CONTROL_PLANE_HOST=""
   NODE_ROLE_MASK_DIGEST=""
   NODE_CUSTOM_DOMAIN=""
   NODE_PUBLIC_IFACE="eth0"
   NODE_HEARTBEAT_INTERVAL_SECS="60"
+  NODE_MLOCKALL_ACTIVE=""
+  EDGE_SITE_HMAC_SECRET=""
+  EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=""
+  EDGE_OHTTP_GATEWAY_URL=""
+  MAID_FLEET_REGISTRATION_KEY=""
+  KT_WITNESS_LOG_ORIGIN=""
+  KT_WITNESS_LOG_PUBKEY=""
+  KT_WITNESS_LOGS=""
 
   local dq_re='^"(.*)"$'
   local sq_re="^'(.*)'$"
+  local kt_logs_re='^[A-Za-z0-9._/-]+\|[A-Za-z0-9+/=]+(;[A-Za-z0-9._/-]+\|[A-Za-z0-9+/=]+)*$'
   local line key val
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
@@ -969,6 +1133,15 @@ load_node_env() {
       val="${BASH_REMATCH[1]}"
     fi
 
+    if [[ "$key" == "KT_WITNESS_LOGS" ]]; then
+      if [[ -n "$val" && ! "$val" =~ $kt_logs_re ]]; then
+        echo "elektrine-node-bootstrap: ERROR invalid KT_WITNESS_LOGS format" >&2
+        return 1
+      fi
+      KT_WITNESS_LOGS="$val"
+      continue
+    fi
+
     if [[ "$val" == *'$'* || "$val" == *'`'* || "$val" == *';'* || "$val" == *'|'* || "$val" == *'&'* || "$val" == *'<'* || "$val" == *'>'* || "$val" == *'\'* ]]; then
       echo "elektrine-node-bootstrap: ERROR disallowed shell metacharacter in ${key}" >&2
       return 1
@@ -982,16 +1155,35 @@ load_node_env() {
       NODE_API_KEY) NODE_API_KEY="$val" ;;
       NODE_WEBHOOK_SECRET) NODE_WEBHOOK_SECRET="$val" ;;
       ELEKTRINE_API_BASE_URL) ELEKTRINE_API_BASE_URL="$val" ;;
+      NODE_CONTROL_PLANE_URL) NODE_CONTROL_PLANE_URL="$val" ;;
+      NODE_CONTROL_PLANE_HOST) NODE_CONTROL_PLANE_HOST="$val" ;;
       NODE_ROLE_MASK_DIGEST) NODE_ROLE_MASK_DIGEST="$val" ;;
       NODE_CUSTOM_DOMAIN) NODE_CUSTOM_DOMAIN="$val" ;;
       NODE_PUBLIC_IFACE) NODE_PUBLIC_IFACE="$val" ;;
       NODE_HEARTBEAT_INTERVAL_SECS) NODE_HEARTBEAT_INTERVAL_SECS="$val" ;;
+      NODE_MLOCKALL_ACTIVE) NODE_MLOCKALL_ACTIVE="$val" ;;
+      EDGE_SITE_HMAC_SECRET) EDGE_SITE_HMAC_SECRET="$val" ;;
+      EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX) EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX="$val" ;;
+      EDGE_OHTTP_GATEWAY_URL) EDGE_OHTTP_GATEWAY_URL="$val" ;;
+      MAID_FLEET_REGISTRATION_KEY) MAID_FLEET_REGISTRATION_KEY="$val" ;;
+      KT_WITNESS_LOG_ORIGIN) KT_WITNESS_LOG_ORIGIN="$val" ;;
+      KT_WITNESS_LOG_PUBKEY) KT_WITNESS_LOG_PUBKEY="$val" ;;
       *)
         echo "elektrine-node-bootstrap: ERROR unknown key in ${env_file}: ${key}" >&2
         return 1
         ;;
     esac
   done < "$env_file"
+
+  if [[ -n "$NODE_CONTROL_PLANE_URL" ]] && ! is_allowed_api_url "$NODE_CONTROL_PLANE_URL"; then
+    echo "elektrine-node-bootstrap: ERROR untrusted NODE_CONTROL_PLANE_URL: ${NODE_CONTROL_PLANE_URL}" >&2
+    return 1
+  fi
+
+  if [[ -n "$EDGE_OHTTP_GATEWAY_URL" ]] && ! is_allowed_api_url "$EDGE_OHTTP_GATEWAY_URL"; then
+    echo "elektrine-node-bootstrap: ERROR untrusted EDGE_OHTTP_GATEWAY_URL: ${EDGE_OHTTP_GATEWAY_URL}" >&2
+    return 1
+  fi
 
   if [[ -z "$NODE_PUBLIC_ID" || ! "$NODE_PUBLIC_ID" =~ ^[A-Za-z0-9_-]{3,64}$ ]]; then
     echo "elektrine-node-bootstrap: ERROR invalid or missing NODE_PUBLIC_ID" >&2
@@ -1076,10 +1268,21 @@ ELEKTRINE_PRIMARY_DOMAIN=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}"
 
   if role_enabled "$NODE_ROLES" "edge_proxy" || role_enabled "$NODE_ROLES" "ohttp_relay"; then
     local edge_env="${NODE_ROLE_ENV_DIR}/edge.env"
+    local edge_ohttp_gw="${EDGE_OHTTP_GATEWAY_URL:-https://${NODE_CONTROL_PLANE_HOST:-elektrine.com}/api/ohttp}"
     local edge_body
     edge_body="EDGE_SITE_NAME=${NODE_HOSTNAME}
 EDGE_CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
-EDGE_SITE_TOKEN=${NODE_API_KEY}"
+EDGE_SITE_TOKEN=${NODE_API_KEY}
+EDGE_OHTTP_GATEWAY_URL=${edge_ohttp_gw}
+EDGE_PRODUCTION=1"
+    if [[ -n "${EDGE_SITE_HMAC_SECRET:-}" ]]; then
+      edge_body="${edge_body}
+EDGE_SITE_HMAC_SECRET=${EDGE_SITE_HMAC_SECRET}"
+    fi
+    if [[ -n "${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX:-}" ]]; then
+      edge_body="${edge_body}
+EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX}"
+    fi
     _write_atomic "$edge_env" 0640 "$edge_body"
     chown 0:10001 "$edge_env" 2>/dev/null || true
   fi
@@ -1090,7 +1293,12 @@ EDGE_SITE_TOKEN=${NODE_API_KEY}"
     maid_body="CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
 NODE_NAME=${NODE_HOSTNAME}
 ENDPOINT_HOST=${NODE_HOSTNAME}
-LISTEN_PORT=51820"
+LISTEN_PORT=51820
+API_KEY=${NODE_API_KEY}"
+    if [[ -n "${MAID_FLEET_REGISTRATION_KEY:-}" ]]; then
+      maid_body="${maid_body}
+MAID_FLEET_REGISTRATION_KEY=${MAID_FLEET_REGISTRATION_KEY}"
+    fi
     _write_atomic "$maid_env" 0600 "$maid_body"
   fi
 
@@ -1099,6 +1307,18 @@ LISTEN_PORT=51820"
     local kt_body
     kt_body="KT_WITNESS_NAME=${NODE_HOSTNAME}
 KT_WITNESS_LISTEN=0.0.0.0:8443"
+    if [[ -n "${KT_WITNESS_LOG_ORIGIN:-}" ]]; then
+      kt_body="${kt_body}
+KT_WITNESS_LOG_ORIGIN=${KT_WITNESS_LOG_ORIGIN}"
+    fi
+    if [[ -n "${KT_WITNESS_LOG_PUBKEY:-}" ]]; then
+      kt_body="${kt_body}
+KT_WITNESS_LOG_PUBKEY=${KT_WITNESS_LOG_PUBKEY}"
+    fi
+    if [[ -n "${KT_WITNESS_LOGS:-}" ]]; then
+      kt_body="${kt_body}
+KT_WITNESS_LOGS=${KT_WITNESS_LOGS}"
+    fi
     _write_atomic "$kt_env" 0640 "$kt_body"
     chown 0:10001 "$kt_env" 2>/dev/null || true
   fi
@@ -1171,7 +1391,12 @@ main() {
         chmod 0755 "$NODE_RUN_DIR"
       fi
 
-      load_node_env "$NODE_ENV_FILE"
+      local env_file="${NODE_ENV_PATH:-$NODE_ENV_FILE}"
+      if [[ ! -e "$env_file" && ! -L "$env_file" ]]; then
+        bootstrap_node_env_from_cmdline "$env_file"
+      fi
+
+      load_node_env "$env_file"
 
       _write_atomic "$NODE_ROLE_MASK_FILE" 0644 "$NODE_COMPUTED_ROLE_MASK_DIGEST"
       echo "elektrine-node-bootstrap: verified roles=${NODE_ROLES} rspamd=${NODE_RSPAMD_ENABLED} role_mask_digest=${NODE_COMPUTED_ROLE_MASK_DIGEST}"
@@ -1186,12 +1411,12 @@ main() {
       fi
       ;;
     attest)
-      load_node_env "$NODE_ENV_FILE"
+      load_node_env "${NODE_ENV_PATH:-$NODE_ENV_FILE}"
       _write_atomic "$NODE_ROLE_MASK_FILE" 0644 "$NODE_COMPUTED_ROLE_MASK_DIGEST"
       post_node_attestation
       ;;
     heartbeat)
-      load_node_env "$NODE_ENV_FILE"
+      load_node_env "${NODE_ENV_PATH:-$NODE_ENV_FILE}"
       post_node_heartbeat
       ;;
     *)

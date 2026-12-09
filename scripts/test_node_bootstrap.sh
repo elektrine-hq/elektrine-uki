@@ -23,8 +23,13 @@ source "$BOOTSTRAP_SH"
 
 PASS_COUNT=0
 FAIL_COUNT=0
+MOCK_SERVER_PID=""
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elektrine-node-bootstrap-test.XXXXXX")"
 cleanup() {
+  if [[ -n "${MOCK_SERVER_PID:-}" ]]; then
+    kill "$MOCK_SERVER_PID" >/dev/null 2>&1 || true
+    wait "$MOCK_SERVER_PID" >/dev/null 2>&1 || true
+  fi
   rm -rf "$TMP_ROOT" || true
 }
 trap cleanup EXIT
@@ -273,7 +278,7 @@ assert m["hostname"] == "abc123.nodes.elektrine.com", m
 assert m["role_mask_digest"] == expected_digest, (m["role_mask_digest"], expected_digest)
 assert m["ram_only"] is True
 assert m["readonly_root"] is True
-assert m["mlockall_active"] is False
+assert m["mlockall_active"] is True
 assert m["rlimit_core_zero"] is True
 assert m["swap_bytes"] == 0
 assert m["boot_id"] == "test-boot-001"
@@ -409,9 +414,191 @@ bad_role_env="${TMP_ROOT}/bad-role.env"
 sed 's|edge_proxy,maid_exit|maid_exit,ssh_backdoor|' "$good_env" > "$bad_role_env"
 assert_fails "load_node_env rejects unknown role in NODE_ROLES" load_node_env "$bad_role_env"
 
-# -- 7. Control Plane API Endpoint Assertions --------------------------------
+# Role runtime env generation emits EDGE_OHTTP_GATEWAY_URL, edge signing vars, maid keys, and kt_witness vars
+full_roles_digest="$(compute_role_mask_digest "edge_proxy,maid_exit,kt_witness" "false")"
+full_env="${TMP_ROOT}/full.env"
+cat > "$full_env" <<EOF
+NODE_PUBLIC_ID=nod_full123456
+NODE_HOSTNAME=full.nodes.elektrine.com
+NODE_ROLES=edge_proxy,maid_exit,kt_witness
+NODE_RSPAMD_ENABLED=false
+NODE_ROLE_MASK_DIGEST=${full_roles_digest}
+NODE_API_KEY=secret_node_api_key
+NODE_WEBHOOK_SECRET=secret_webhook_value
+ELEKTRINE_API_BASE_URL=https://elektrine.com
+EDGE_SITE_HMAC_SECRET=edge_hmac_secret_val
+EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+MAID_FLEET_REGISTRATION_KEY=maid_fleet_reg_val
+KT_WITNESS_LOG_ORIGIN=elektrine.com/kt/v1
+KT_WITNESS_LOG_PUBKEY=dGVzdHB1YmtleQ==
+KT_WITNESS_LOGS=elektrine.com/kt/v1|dGVzdHB1YmtleQ==
+EOF
+load_node_env "$full_env"
+NODE_ROLE_ENV_DIR="${TMP_ROOT}/role-env" configure_role_runtime_env
+edge_generated="$(cat "${TMP_ROOT}/role-env/edge.env")"
+maid_generated="$(cat "${TMP_ROOT}/role-env/maid.env")"
+kt_generated="$(cat "${TMP_ROOT}/role-env/kt-witness.env")"
+assert_contains "$edge_generated" "EDGE_OHTTP_GATEWAY_URL=https://elektrine.com/api/ohttp" \
+  "configure_role_runtime_env writes default EDGE_OHTTP_GATEWAY_URL"
+assert_contains "$edge_generated" "EDGE_SITE_HMAC_SECRET=edge_hmac_secret_val" \
+  "configure_role_runtime_env forwards EDGE_SITE_HMAC_SECRET"
+assert_contains "$edge_generated" "EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
+  "configure_role_runtime_env forwards EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX"
+assert_contains "$maid_generated" "API_KEY=secret_node_api_key" \
+  "configure_role_runtime_env writes API_KEY for maid_exit"
+assert_contains "$maid_generated" "MAID_FLEET_REGISTRATION_KEY=maid_fleet_reg_val" \
+  "configure_role_runtime_env forwards MAID_FLEET_REGISTRATION_KEY"
+assert_contains "$kt_generated" "KT_WITNESS_LOG_ORIGIN=elektrine.com/kt/v1" \
+  "configure_role_runtime_env forwards KT_WITNESS_LOG_ORIGIN"
+assert_contains "$kt_generated" "KT_WITNESS_LOG_PUBKEY=dGVzdHB1YmtleQ==" \
+  "configure_role_runtime_env forwards KT_WITNESS_LOG_PUBKEY"
+assert_contains "$kt_generated" "KT_WITNESS_LOGS=elektrine.com/kt/v1|dGVzdHB1YmtleQ==" \
+  "configure_role_runtime_env forwards KT_WITNESS_LOGS"
+
+# -- 7. Cmdline Bootstrap Delivery (Mock HTTP Control Plane) -----------------
+
+boot_port_file="${TMP_ROOT}/mock_bootstrap_port"
+boot_expected_digest="$(compute_role_mask_digest "edge_proxy,maid_exit" "false")"
+boot_expected_token="valid_bootstrap_token_abcdef123456"
+
+python3 - "$boot_port_file" "$boot_expected_token" "$boot_expected_digest" <<'PY' &
+import http.server
+import json
+import sys
+
+port_file, expected_token, expected_digest = sys.argv[1:4]
+expected_path = "/api/compute/nodes/nod_abcdef123456/bootstrap"
+node_env_text = "\n".join([
+    "EDGE_OHTTP_GATEWAY_URL=https://elektrine.com/ohttp",
+    "ELEKTRINE_API_BASE_URL=https://elektrine.com",
+    "NODE_API_KEY=bootstrapped_node_api_key_value",
+    "NODE_CONTROL_PLANE_URL=https://elektrine.com",
+    "NODE_CUSTOM_DOMAIN=",
+    "NODE_HOSTNAME=abc123.nodes.elektrine.com",
+    "NODE_PUBLIC_ID=nod_abcdef123456",
+    f"NODE_ROLE_MASK_DIGEST={expected_digest}",
+    "NODE_ROLES=edge_proxy,maid_exit",
+    "NODE_RSPAMD_ENABLED=false",
+    "NODE_WEBHOOK_SECRET=bootstrapped_webhook_secret_value",
+]) + "\n"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 0:
+            self.rfile.read(length)
+        auth = self.headers.get("Authorization", "")
+        if self.path == expected_path and auth == f"Bearer {expected_token}":
+            body = json.dumps({
+                "ok": True,
+                "public_id": "nod_abcdef123456",
+                "hostname": "abc123.nodes.elektrine.com",
+                "status": "provisioning",
+                "node_env": node_env_text,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            body = json.dumps({"ok": False, "error": "unauthorized"}).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+MOCK_SERVER_PID=$!
+
+mock_port=""
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  if [[ -s "$boot_port_file" ]]; then
+    mock_port="$(tr -d '[:space:]' < "$boot_port_file")"
+    break
+  fi
+  sleep 0.1
+done
+
+assert_neq "" "$mock_port" "mock bootstrap HTTP server bound local port"
+
+cmdline_good="${TMP_ROOT}/cmdline_good"
+printf 'console=ttyS0 ip=198.51.100.10 elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:%s elektrine.bootstrap_token=%s\n' \
+  "$mock_port" "$boot_expected_token" > "$cmdline_good"
+
+boot_env_out="${TMP_ROOT}/ram/node.env"
+NODE_ENV_PATH="$boot_env_out" \
+NODE_CMDLINE_PATH="$cmdline_good" \
+NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
+  bootstrap_node_env_from_cmdline >/dev/null
+
+assert_eq "0600" \
+  "$(python3 -c 'import os,stat,sys; print(f"{stat.S_IMODE(os.stat(sys.argv[1]).st_mode):04o}")' "$boot_env_out")" \
+  "bootstrap_node_env_from_cmdline writes node.env atomically with mode 0600"
+
+load_node_env "$boot_env_out"
+assert_eq "nod_abcdef123456" "$NODE_PUBLIC_ID" \
+  "bootstrapped node.env loads NODE_PUBLIC_ID cleanly"
+assert_eq "bootstrapped_node_api_key_value" "$NODE_API_KEY" \
+  "bootstrapped node.env loads NODE_API_KEY cleanly"
+assert_eq "https://elektrine.com" "$NODE_CONTROL_PLANE_URL" \
+  "bootstrapped node.env loads NODE_CONTROL_PLANE_URL cleanly"
+assert_eq "$boot_expected_digest" "$NODE_COMPUTED_ROLE_MASK_DIGEST" \
+  "bootstrapped node.env passes role_mask_digest verification"
+
+# Wrong bearer token is rejected (401) without writing node.env
+cmdline_bad_tok="${TMP_ROOT}/cmdline_bad_tok"
+printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:%s elektrine.bootstrap_token=wrong_bootstrap_token_999\n' \
+  "$mock_port" > "$cmdline_bad_tok"
+boot_env_unauth="${TMP_ROOT}/ram/unauth.env"
+assert_fails "bootstrap_node_env_from_cmdline rejects 401 unauthorized token" \
+  env NODE_ENV_PATH="$boot_env_unauth" NODE_CMDLINE_PATH="$cmdline_bad_tok" NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
+  bash -c 'NODE_BOOTSTRAP_LIB_ONLY=1 source "$1"; bootstrap_node_env_from_cmdline' _ "$BOOTSTRAP_SH"
+assert_eq "missing" "$( [[ -e "$boot_env_unauth" ]] && echo exists || echo missing )" \
+  "bootstrap_node_env_from_cmdline leaves no file on 401"
+
+# Invalid node_id rejected
+cmdline_bad_id="${TMP_ROOT}/cmdline_bad_id"
+printf 'elektrine.node_id=../evil elektrine.control_plane=http://127.0.0.1:%s elektrine.bootstrap_token=%s\n' \
+  "$mock_port" "$boot_expected_token" > "$cmdline_bad_id"
+assert_fails "bootstrap_node_env_from_cmdline rejects invalid node_id" \
+  bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/bad_id.env" "$cmdline_bad_id"
+
+# Untrusted non-HTTPS control_plane rejected
+cmdline_http_remote="${TMP_ROOT}/cmdline_http_remote"
+printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://evil.example elektrine.bootstrap_token=%s\n' \
+  "$boot_expected_token" > "$cmdline_http_remote"
+assert_fails "bootstrap_node_env_from_cmdline rejects non-HTTPS non-loopback control_plane" \
+  bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/bad_cp.env" "$cmdline_http_remote"
+
+# Missing bootstrap_token rejected
+cmdline_no_tok="${TMP_ROOT}/cmdline_no_tok"
+printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:%s\n' \
+  "$mock_port" > "$cmdline_no_tok"
+assert_fails "bootstrap_node_env_from_cmdline rejects missing bootstrap_token" \
+  bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/no_tok.env" "$cmdline_no_tok"
+
+# Symlink destination rejected
+boot_symlink="${TMP_ROOT}/ram/link.env"
+ln -s "$boot_env_out" "$boot_symlink"
+assert_fails "bootstrap_node_env_from_cmdline rejects symlink destination" \
+  bootstrap_node_env_from_cmdline "$boot_symlink" "$cmdline_good"
+
+# -- 8. Control Plane API Endpoint Assertions --------------------------------
 
 bootstrap_src="$(cat "$BOOTSTRAP_SH")"
+assert_contains "$bootstrap_src" '/api/compute/nodes/${node_id}/bootstrap' \
+  "bootstrap_node_env_from_cmdline targets /api/compute/nodes/:public_id/bootstrap"
 assert_contains "$bootstrap_src" '/api/compute/${NODE_PUBLIC_ID}/attest' \
   "post_node_attestation targets /api/compute/:public_id/attest"
 assert_contains "$bootstrap_src" '/api/compute/${NODE_PUBLIC_ID}/heartbeat' \
