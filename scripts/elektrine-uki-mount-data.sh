@@ -236,7 +236,7 @@ sanitize_env_file() {
 
     # Pin network endpoint URLs so an unmeasured disk cannot redirect traffic to an attacker host.
     case "$key" in
-      CONTROL_PLANE_URL|PHOENIX_BASE_URL|MTA_WEBHOOK_URL|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|ELEKTRINE_API_BASE_URL)
+      CONTROL_PLANE_URL|PHOENIX_BASE_URL|MTA_WEBHOOK_URL|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|ELEKTRINE_API_BASE_URL|NODE_CONTROL_PLANE_URL)
         is_allowed_elektrine_url "$val" || continue
         ;;
     esac
@@ -251,13 +251,13 @@ sanitize_env_file() {
   mv -f "$tmp" "$dest"
 }
 
-MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_KT_VERIFY_PUBKEY_HEX|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_IDENTITY_ED25519_SEED_HEX|MTA_SEAL_ED25519_SEED_HEX|MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_ADMIN_ALLOW_WG_MESH|MONARCH_LISTEN|MONARCH_NODE_ID)$'
-MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_ADMIN_ALLOW_WG_MESH|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_ORACLE_ONLY|ELEKTRINE_HTTP_API_LISTEN)$'
+MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_KT_VERIFY_PUBKEY_HEX|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_IDENTITY_ED25519_SEED_HEX|MTA_SEAL_ED25519_SEED_HEX)$'
+MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_ADMIN_ALLOW_WG_MESH|MONARCH_DISABLE_LOOPBACK_CONTROL|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_ORACLE_ONLY|ELEKTRINE_HTTP_API_LISTEN)$'
 MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MANAGE_INTERFACE|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY)$'
 KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_LISTEN)$'
-EDGE_ENV_ALLOW_RE='^(EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_REQUIRE_SIGNED_CONFIG|EDGE_PRODUCTION|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_PLATFORM_CERT_DIR|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS)$'
+EDGE_ENV_ALLOW_RE='^(EDGE_SITE_ID|EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_REQUIRE_SIGNED_CONFIG|EDGE_PRODUCTION|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_PLATFORM_CERT_DIR|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS)$'
 EDGE_INGRESS_ENV_ALLOW_RE='^(INGRESS_GRE_IFACE|INGRESS_LOCAL_PUBLIC_IP|INGRESS_REMOTE_PUBLIC_IP|INGRESS_GRE_MTU|INGRESS_TUNNEL_CIDR|INGRESS_PEER_TUNNEL_IP|INGRESS_LOCAL_TUNNEL_IP)$'
-NODE_ENV_ALLOW_RE='^(NODE_PUBLIC_ID|NODE_HOSTNAME|NODE_ROLES|NODE_RSPAMD_ENABLED|NODE_API_KEY|NODE_WEBHOOK_SECRET|ELEKTRINE_API_BASE_URL|NODE_CONTROL_PLANE_HOST|NODE_ROLE_MASK_DIGEST|NODE_CUSTOM_DOMAIN|NODE_PUBLIC_IFACE|NODE_HEARTBEAT_INTERVAL_SECS|NODE_MLOCKALL_ACTIVE|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_OHTTP_GATEWAY_URL|MAID_FLEET_REGISTRATION_KEY|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS)$'
+NODE_ENV_ALLOW_RE='^(NODE_PUBLIC_ID|NODE_HOSTNAME|NODE_ROLES|NODE_RSPAMD_ENABLED|NODE_API_KEY|NODE_WEBHOOK_SECRET|ELEKTRINE_API_BASE_URL|NODE_CONTROL_PLANE_URL|NODE_CONTROL_PLANE_HOST|NODE_ROLE_MASK_DIGEST|NODE_CUSTOM_DOMAIN|NODE_PUBLIC_IFACE|NODE_HEARTBEAT_INTERVAL_SECS|NODE_KT_WITNESS_PUBLIC_KEY|NODE_WG_PUBLIC_KEY|NODE_ONION_ADDRESS|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_OHTTP_GATEWAY_URL|MAID_SERVER_ID|MAID_FLEET_REGISTRATION_KEY|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS)$'
 
 copy_regular_tree() {
   local src_root="$1"
@@ -332,11 +332,32 @@ install_secrets_from_root() {
     "0600" "$owner_root" \
     "$MTA_ENV_ALLOW_RE"
 
-  sanitize_env_file \
-    "${secret_root}/opt/elektrine-monarch/monarch.env" \
-    "${ram_root}/opt/elektrine-monarch/monarch.env" \
-    "0600" "$owner_root" \
-    "$MONARCH_ENV_ALLOW_RE"
+  if [[ -f "${secret_root}/opt/elektrine-monarch/monarch.env" && ! -L "${secret_root}/opt/elektrine-monarch/monarch.env" ]]; then
+    sanitize_env_file \
+      "${secret_root}/opt/elektrine-monarch/monarch.env" \
+      "${ram_root}/opt/elektrine-monarch/monarch.env" \
+      "0600" "$owner_root" \
+      "$MONARCH_ENV_ALLOW_RE"
+  elif [[ -f "${secret_root}/opt/elektrine-mta/monarch.env" && ! -L "${secret_root}/opt/elektrine-mta/monarch.env" ]]; then
+    sanitize_env_file \
+      "${secret_root}/opt/elektrine-mta/monarch.env" \
+      "${ram_root}/opt/elektrine-monarch/monarch.env" \
+      "0600" "$owner_root" \
+      "$MONARCH_ENV_ALLOW_RE"
+  elif [[ -f "${secret_root}/opt/elektrine-mta/mta.env" && ! -L "${secret_root}/opt/elektrine-mta/mta.env" ]]; then
+    # Legacy migration fallback: split MONARCH_* keys out of mta.env into dedicated 0600 monarch.env
+    # so internet-facing mta-inbound never receives Monarch oracle/admin secrets.
+    if grep -Eq '^MONARCH_' "${secret_root}/opt/elektrine-mta/mta.env" 2>/dev/null; then
+      sanitize_env_file \
+        "${secret_root}/opt/elektrine-mta/mta.env" \
+        "${ram_root}/opt/elektrine-monarch/monarch.env" \
+        "0600" "$owner_root" \
+        "$MONARCH_ENV_ALLOW_RE"
+      if [[ ! -s "${ram_root}/opt/elektrine-monarch/monarch.env" ]]; then
+        rm -f "${ram_root}/opt/elektrine-monarch/monarch.env"
+      fi
+    fi
+  fi
 
   sanitize_env_file \
     "${secret_root}/etc/elektrine-kt-witness.env" \
@@ -414,6 +435,7 @@ stage_plaintext_secrets_for_seal() {
     run/elektrine/node.env \
     etc/wireguard/wg-mesh.conf \
     opt/elektrine-mta/mta.env \
+    opt/elektrine-mta/monarch.env \
     opt/elektrine-monarch/monarch.env; do
     src="${src_root}/${rel}"
     dst="${stage_root}/${rel}"
@@ -566,6 +588,38 @@ load_secrets_from_mounted_data() {
   return 0
 }
 
+restore_sealed_kt_witness_state() {
+  local status_file="$1"
+  local ram_root="${ELEKTRINE_RAM_ROOT:-}"
+  local kt_vault="${MOUNT_DIR}/elektrine-kt-witness-state.bin"
+
+  if [[ ! -f "$kt_vault" || -L "$kt_vault" ]]; then
+    return 0
+  fi
+  if ! is_sev_guest_present || [[ ! -x "$UKI_SEAL_BIN" ]]; then
+    return 0
+  fi
+
+  local kt_stage=""
+  kt_stage="$(mktemp -d "${TMPDIR:-/run}/elektrine-kt-unseal.XXXXXX")"
+  chmod 0700 "$kt_stage"
+  if "$UKI_SEAL_BIN" unseal --domain kt-witness-state --vault "$kt_vault" --dest-dir "$kt_stage" >/dev/null 2>&1 \
+    && [[ -f "${kt_stage}/var/lib/kt-witness/state.json" && ! -L "${kt_stage}/var/lib/kt-witness/state.json" ]]; then
+    local dest_dir="${ram_root}/var/lib/kt-witness"
+    local dest_file="${dest_dir}/state.json"
+    install -d -m 0750 "$dest_dir"
+    cp "${kt_stage}/var/lib/kt-witness/state.json" "$dest_file"
+    chmod 0600 "$dest_file"
+    if [[ -z "$ram_root" ]]; then
+      chown 10001:10001 "$dest_dir" "$dest_file" 2>/dev/null || true
+    fi
+    printf 'kt_witness_state=unsealed\n' >> "$status_file"
+  else
+    printf 'kt_witness_state=skipped-measurement-changed\n' >> "$status_file"
+  fi
+  rm -rf "$kt_stage" || true
+}
+
 main() {
   local mod="" attempt=0 mounted=0 status_file="/run/elektrine-uki-mount.status" secret_rc=0
   for mod in virtio_pci virtio_blk virtio_scsi sd_mod ahci nvme scsi_mod ext4 sr_mod cdrom isofs virtio_net e1000 e1000e wireguard; do
@@ -605,7 +659,7 @@ main() {
       local caddy_stage=""
       caddy_stage="$(mktemp -d /run/elektrine-caddy-unseal.XXXXXX)"
       chmod 0700 "$caddy_stage"
-      if "$UKI_SEAL_BIN" unseal --vault "$caddy_vault" --dest-dir "$caddy_stage" >/dev/null 2>&1 \
+      if "$UKI_SEAL_BIN" unseal --domain caddy-cache --vault "$caddy_vault" --dest-dir "$caddy_stage" >/dev/null 2>&1 \
         && [[ -d "${caddy_stage}/run/caddy" ]]; then
         install -d -m 0700 /run/caddy
         cp -a "${caddy_stage}/run/caddy/." /run/caddy/
@@ -616,6 +670,9 @@ main() {
       fi
       rm -rf "$caddy_stage" || true
     fi
+
+    # Optional SEV-SNP sealed KT witness tree-head state (prevents split-view amnesia across UKI reboots).
+    restore_sealed_kt_witness_state "$status_file"
   else
     echo "elektrine-uki-mount-data: WARNING no elektrine data partition found after 15 attempts" >&2
     printf 'data_dev=MISSING\n' >> "$status_file"

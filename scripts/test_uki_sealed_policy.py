@@ -88,6 +88,7 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             "EDGE_ENV_ALLOW_RE",
             "\n".join(
                 [
+                    "EDGE_SITE_ID=42",
                     "EDGE_SITE_NAME=edge-eu-1",
                     "EDGE_CONTROL_PLANE_URL=https://origin.elektrine.com",
                     "EDGE_ORIGIN_URL=https://100.64.0.10:8443",
@@ -113,6 +114,7 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
         self.assertEqual(
             parsed,
             {
+                "EDGE_SITE_ID": "42",
                 "EDGE_SITE_NAME": "edge-eu-1",
                 "EDGE_CONTROL_PLANE_URL": "https://origin.elektrine.com",
                 "EDGE_ORIGIN_URL": "https://100.64.0.10:8443",
@@ -143,6 +145,7 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                     "MONARCH_LISTEN=100.127.250.2:18081",
                     "MONARCH_NODE_ID=1",
                     "MONARCH_ADMIN_ALLOW_WG_MESH=1",
+                    "MONARCH_DISABLE_LOOPBACK_CONTROL=1",
                     "ELEKTRINE_HTTP_REQUIRE_HMAC=1",
                     # Legacy/disallowed keys:
                     "MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1",
@@ -161,59 +164,49 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                 "MONARCH_LISTEN": "100.127.250.2:18081",
                 "MONARCH_NODE_ID": "1",
                 "MONARCH_ADMIN_ALLOW_WG_MESH": "1",
+                "MONARCH_DISABLE_LOOPBACK_CONTROL": "1",
                 "ELEKTRINE_HTTP_REQUIRE_HMAC": "1",
             },
         )
 
-    def test_edge_env_allowlist_and_url_pinning(self) -> None:
+    def test_mta_env_strips_monarch_keys_and_install_splits_legacy_monarch_env(self) -> None:
         parsed = self.run_sanitize(
-            "EDGE_ENV_ALLOW_RE",
+            "MTA_ENV_ALLOW_RE",
             "\n".join(
                 [
-                    "EDGE_SITE_NAME=edge-eu-1",
-                    "EDGE_CONTROL_PLANE_URL=https://origin.elektrine.com",
-                    "EDGE_ORIGIN_URL=https://100.64.0.10:8443",
-                    "EDGE_SITE_TOKEN=ess_secret",
-                    "EDGE_ATOMINE_GATE_ENABLED=true",
-                    "EDGE_ATOMINE_DIFFICULTY=19",
-                    "EDGE_EXTRA_TLS_DOMAINS=site1.example,site2.example",
-                    "EDGE_MAX_CONNECTIONS=4096",
-                    "EDGE_STREAM_IDLE_TIMEOUT_SECS=90",
-                    "EDGE_CACHE_MAX_BYTES=33554432",
-                    "EDGE_CACHE_ENABLED=true",
-                    # Must be stripped:
-                    "EDGE_LISTEN_ADDR=0.0.0.0:1",
-                    "EDGE_SNI_LISTEN_ADDR=0.0.0.0:80",
-                    "EDGE_L7_TLS_BACKEND=198.51.100.1:443",
-                    "EDGE_ECH_CONFIG_FILE=/tmp/evil.b64",
-                    "LD_PRELOAD=/tmp/evil.so",
-                    "EDGE_SITE_NAME=$(id)",
+                    "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com",
+                    "MONARCH_ORACLE_API_KEY=oracle-secret",
+                    "MONARCH_ADMIN_API_KEY=admin-secret",
                 ]
             )
             + "\n",
         )
-        self.assertEqual(
-            parsed,
-            {
-                "EDGE_SITE_NAME": "edge-eu-1",
-                "EDGE_CONTROL_PLANE_URL": "https://origin.elektrine.com",
-                "EDGE_ORIGIN_URL": "https://100.64.0.10:8443",
-                "EDGE_SITE_TOKEN": "ess_secret",
-                "EDGE_ATOMINE_GATE_ENABLED": "true",
-                "EDGE_ATOMINE_DIFFICULTY": "19",
-                "EDGE_EXTRA_TLS_DOMAINS": "site1.example,site2.example",
-                "EDGE_MAX_CONNECTIONS": "4096",
-                "EDGE_STREAM_IDLE_TIMEOUT_SECS": "90",
-                "EDGE_CACHE_MAX_BYTES": "33554432",
-                "EDGE_CACHE_ENABLED": "true",
-            },
-        )
+        self.assertEqual(parsed, {"ELEKTRINE_MX_HOSTNAME": "mx.elektrine.com"})
 
-        untrusted = self.run_sanitize(
-            "EDGE_ENV_ALLOW_RE",
-            "EDGE_CONTROL_PLANE_URL=https://evil.example\nEDGE_ORIGIN_URL=http://127.0.0.1:80\n",
-        )
-        self.assertEqual(untrusted, {})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src = root / "src"
+            ram = root / "ram"
+            (src / "opt/elektrine-mta").mkdir(parents=True)
+            (src / "opt/elektrine-mta/mta.env").write_text(
+                "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com\n"
+                "MONARCH_ORACLE_API_KEY=oracle-legacy\n"
+                "MONARCH_ADMIN_API_KEY=admin-legacy\n",
+                encoding="utf-8",
+            )
+            status = root / "status"
+            status.write_text("", encoding="utf-8")
+            res = run_bash(
+                f'export ELEKTRINE_RAM_ROOT="{ram}"\n'
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'install_secrets_from_root "{src}" "{status}"\n'
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            mta_text = (ram / "opt/elektrine-mta/mta.env").read_text(encoding="utf-8")
+            monarch_text = (ram / "opt/elektrine-monarch/monarch.env").read_text(encoding="utf-8")
+            self.assertNotIn("MONARCH_", mta_text)
+            self.assertIn("MONARCH_ORACLE_API_KEY=oracle-legacy", monarch_text)
+            self.assertIn("MONARCH_ADMIN_API_KEY=admin-legacy", monarch_text)
 
     def test_maid_and_kt_witness_cannot_override_security_invariants(self) -> None:
         maid = self.run_sanitize(
@@ -239,56 +232,7 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             },
         )
 
-    def test_edge_env_allowlist_and_url_pinning(self) -> None:
-        parsed = self.run_sanitize(
-            "EDGE_ENV_ALLOW_RE",
-            "\n".join(
-                [
-                    "EDGE_SITE_NAME=edge-eu-1",
-                    "EDGE_CONTROL_PLANE_URL=https://origin.elektrine.com",
-                    "EDGE_ORIGIN_URL=https://100.64.0.10:8443",
-                    "EDGE_SITE_TOKEN=ess_secret",
-                    "EDGE_ATOMINE_GATE_ENABLED=true",
-                    "EDGE_ATOMINE_DIFFICULTY=19",
-                    "EDGE_EXTRA_TLS_DOMAINS=site1.example,site2.example",
-                    "EDGE_MAX_CONNECTIONS=4096",
-                    "EDGE_STREAM_IDLE_TIMEOUT_SECS=90",
-                    "EDGE_CACHE_MAX_BYTES=33554432",
-                    "EDGE_CACHE_ENABLED=true",
-                    # Must be stripped:
-                    "EDGE_LISTEN_ADDR=0.0.0.0:1",
-                    "EDGE_SNI_LISTEN_ADDR=0.0.0.0:80",
-                    "EDGE_L7_TLS_BACKEND=198.51.100.1:443",
-                    "EDGE_ECH_CONFIG_FILE=/tmp/evil.b64",
-                    "LD_PRELOAD=/tmp/evil.so",
-                    "EDGE_SITE_NAME=$(id)",
-                ]
-            )
-            + "\n",
-        )
-        self.assertEqual(
-            parsed,
-            {
-                "EDGE_SITE_NAME": "edge-eu-1",
-                "EDGE_CONTROL_PLANE_URL": "https://origin.elektrine.com",
-                "EDGE_ORIGIN_URL": "https://100.64.0.10:8443",
-                "EDGE_SITE_TOKEN": "ess_secret",
-                "EDGE_ATOMINE_GATE_ENABLED": "true",
-                "EDGE_ATOMINE_DIFFICULTY": "19",
-                "EDGE_EXTRA_TLS_DOMAINS": "site1.example,site2.example",
-                "EDGE_MAX_CONNECTIONS": "4096",
-                "EDGE_STREAM_IDLE_TIMEOUT_SECS": "90",
-                "EDGE_CACHE_MAX_BYTES": "33554432",
-                "EDGE_CACHE_ENABLED": "true",
-            },
-        )
-
-        untrusted = self.run_sanitize(
-            "EDGE_ENV_ALLOW_RE",
-            "EDGE_CONTROL_PLANE_URL=https://evil.example\nEDGE_ORIGIN_URL=http://127.0.0.1:80\n",
-        )
-        self.assertEqual(untrusted, {})
-
+    def test_kt_witness_env_allowlist_and_sealed_state_restore(self) -> None:
         kt = self.run_sanitize(
             "KT_WITNESS_ENV_ALLOW_RE",
             "\n".join(
@@ -317,55 +261,64 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             },
         )
 
-    def test_edge_env_allowlist_and_url_pinning(self) -> None:
-        parsed = self.run_sanitize(
-            "EDGE_ENV_ALLOW_RE",
-            "\n".join(
-                [
-                    "EDGE_SITE_NAME=edge-eu-1",
-                    "EDGE_CONTROL_PLANE_URL=https://origin.elektrine.com",
-                    "EDGE_ORIGIN_URL=https://100.64.0.10:8443",
-                    "EDGE_SITE_TOKEN=ess_secret",
-                    "EDGE_ATOMINE_GATE_ENABLED=true",
-                    "EDGE_ATOMINE_DIFFICULTY=19",
-                    "EDGE_EXTRA_TLS_DOMAINS=site1.example,site2.example",
-                    "EDGE_MAX_CONNECTIONS=4096",
-                    "EDGE_STREAM_IDLE_TIMEOUT_SECS=90",
-                    "EDGE_CACHE_MAX_BYTES=33554432",
-                    "EDGE_CACHE_ENABLED=true",
-                    # Must be stripped:
-                    "EDGE_LISTEN_ADDR=0.0.0.0:1",
-                    "EDGE_SNI_LISTEN_ADDR=0.0.0.0:80",
-                    "EDGE_L7_TLS_BACKEND=198.51.100.1:443",
-                    "EDGE_ECH_CONFIG_FILE=/tmp/evil.b64",
-                    "LD_PRELOAD=/tmp/evil.so",
-                    "EDGE_SITE_NAME=$(id)",
-                ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            mnt = root / "mnt"
+            ram = root / "ram"
+            mnt.mkdir()
+            ram.mkdir()
+            (mnt / "elektrine-kt-witness-state.bin").write_bytes(b"sealed-kt-state")
+            recorded_args = root / "kt-unseal.args"
+            fake_sealer = root / "fake-uki-seal"
+            fake_sealer.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'printf "%s\\n" "$@" > "{recorded_args}"\n'
+                'dst=""; while [[ $# -gt 0 ]]; do case "$1" in --dest-dir) dst="$2"; shift 2;; *) shift;; esac; done\n'
+                'mkdir -p "$dst/var/lib/kt-witness"\n'
+                'printf \'{"logs":{"elektrine.com/kt":{"size":42}}}\' > "$dst/var/lib/kt-witness/state.json"\n',
+                encoding="utf-8",
             )
-            + "\n",
-        )
-        self.assertEqual(
-            parsed,
-            {
-                "EDGE_SITE_NAME": "edge-eu-1",
-                "EDGE_CONTROL_PLANE_URL": "https://origin.elektrine.com",
-                "EDGE_ORIGIN_URL": "https://100.64.0.10:8443",
-                "EDGE_SITE_TOKEN": "ess_secret",
-                "EDGE_ATOMINE_GATE_ENABLED": "true",
-                "EDGE_ATOMINE_DIFFICULTY": "19",
-                "EDGE_EXTRA_TLS_DOMAINS": "site1.example,site2.example",
-                "EDGE_MAX_CONNECTIONS": "4096",
-                "EDGE_STREAM_IDLE_TIMEOUT_SECS": "90",
-                "EDGE_CACHE_MAX_BYTES": "33554432",
-                "EDGE_CACHE_ENABLED": "true",
-            },
-        )
+            fake_sealer.chmod(0o755)
+            status = root / "mount.status"
+            status.write_text("", encoding="utf-8")
+            res = run_bash(
+                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" UKI_SEAL_BIN="{fake_sealer}"\n'
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'is_sev_guest_present() {{ return 0; }}\n'
+                f'restore_sealed_kt_witness_state "{status}"\n'
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("kt_witness_state=unsealed", status.read_text(encoding="utf-8"))
+            self.assertIn("--domain\nkt-witness-state", recorded_args.read_text(encoding="utf-8"))
+            restored = (ram / "var/lib/kt-witness/state.json").read_text(encoding="utf-8")
+            self.assertIn('"size":42', restored)
 
+    def test_edge_ohttp_and_node_env_disallow_untrusted_urls_and_mlockall_override(self) -> None:
         untrusted = self.run_sanitize(
             "EDGE_ENV_ALLOW_RE",
-            "EDGE_CONTROL_PLANE_URL=https://evil.example\nEDGE_ORIGIN_URL=http://127.0.0.1:80\n",
+            "EDGE_CONTROL_PLANE_URL=https://evil.example\n"
+            "EDGE_ORIGIN_URL=http://127.0.0.1:80\n"
+            "EDGE_OHTTP_GATEWAY_URL=https://evil.example/ohttp\n",
         )
         self.assertEqual(untrusted, {})
+
+        node_parsed = self.run_sanitize(
+            "NODE_ENV_ALLOW_RE",
+            "NODE_PUBLIC_ID=nod_test123\n"
+            "NODE_MLOCKALL_ACTIVE=true\n"
+            "NODE_CONTROL_PLANE_URL=https://evil.example\n"
+            "MAID_SERVER_ID=42\n"
+            "EDGE_SITE_TOKEN=ess_tok\n",
+        )
+        self.assertEqual(
+            node_parsed,
+            {
+                "NODE_PUBLIC_ID": "nod_test123",
+                "MAID_SERVER_ID": "42",
+                "EDGE_SITE_TOKEN": "ess_tok",
+            },
+        )
 
     def test_url_pinning_accepts_only_elektrine_https_or_cgnat(self) -> None:
         allowed = [
@@ -764,6 +717,47 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             self.assertIn(node_token, build_src, msg=f"missing required node UKI token {node_token!r}")
 
         self.assertIn("elektrine-sealed-secrets.bin", mount_sh)
+        self.assertIn("elektrine-kt-witness-state.bin", mount_sh)
+
+        # Hardening invariants: noexec /mnt/uki, nosuid/nodev /run, no unrestricted GRE,
+        # Monarch loopback disabled, KT witness mlock/state sealing/nft guard, no journal+console on caddy/node-bootstrap.
+        for extra_token in [
+            "size=50%,mode=0700,noexec,nosuid,nodev tmpfs /mnt/uki",
+            "size=256m,mode=0755,nosuid,nodev tmpfs /newroot/run",
+            "Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1",
+            "Environment=ELEKTRINE_REQUIRE_SECRETMEM=1",
+            "Environment=EDGE_MASQUE_LISTEN_ADDR=0.0.0.0:8444",
+            "CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN",
+            "AmbientCapabilities=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN",
+            "set masque_udp_ports { type inet_service; }",
+            "DNS=9.9.9.9#dns.quad9.net 1.1.1.1#cloudflare-dns.com",
+            "DNSOverTLS=yes",
+            "DNSSEC=allow-downgrade",
+            "Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53",
+            "chain kt_witness_guard",
+            "elektrine-seal-kt-witness-state",
+            "--domain kt-witness-state",
+            "--domain caddy-cache",
+            "@internal_edge path /_edge/tls/allow /_edge/tls/allow/*",
+            "respond @internal_edge 403",
+        ]:
+            self.assertIn(extra_token, build_src, msg=f"missing hardening token {extra_token!r}")
+
+        verify_src = (SCRIPTS_DIR / "verify_uki_manifest.py").read_text(encoding="utf-8")
+        node_section = verify_src.split('elif manifest.get("profile") == "node":', 1)[1]
+        self.assertIn(
+            '"/usr/local/bin/monarch"',
+            node_section,
+            "verify_uki_manifest.py must verify /usr/local/bin/monarch for node profile",
+        )
+
+        self.assertNotIn("    ip protocol gre accept", build_src)
+        self.assertNotIn("    ip6 nexthdr gre accept", build_src)
+        self.assertEqual(
+            build_src.count("StandardOutput=journal+console"),
+            1,
+            "only elektrine-uki-boot-status.service should emit to serial console",
+        )
 
 
 if __name__ == "__main__":

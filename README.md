@@ -75,3 +75,30 @@ firmware, then cross-check against Elektrine's signed pin feed:
 - Pin list & signatures: `https://elektrine.com/api/attestations/uki-pins`
   (`.asc` and `.mldsa65.sig`)
 - Live attestation status: `https://elektrine.com/transparency`
+
+## Rolling fleet UKIs
+
+Once `.forgejo/workflows/uki.yml` publishes a new GitHub Release
+(`uki-mx-*` / `uki-edge-*`), roll the AMD SEV-SNP fleet sequentially from an
+operator workstation holding `pass` and `~/.elektrine-keys`:
+
+```sh
+# Check live UKI tags against latest GitHub Releases (no mutations):
+scripts/deploy/roll_uki.sh --status
+
+# Roll mx.elektrine.com, nl-edge-01, and ca-edge-01 sequentially, unseal
+# Monarch 3/3 in RAM, sync DKIM keys, and hybrid-sign uki_measurements.json:
+scripts/deploy/roll_uki.sh --all
+
+# Roll specific host(s) or also GPG-commit, push main, wait for deploy, and
+# verify live attestations + status.elektrine.com:
+scripts/deploy/roll_uki.sh --host mx --push
+scripts/deploy/roll_uki.sh --host edges --push
+```
+
+Because `uki-seal` binds disk secrets to `GUEST_POLICY | MEASUREMENT | TCB_VERSION`,
+`roll_uki.sh` streams secrets from `pass` over SSH stdin (never writing them to
+local disk or argv), preserves Monarch 2-of-3 quorum and active edge traffic by
+rolling one host at a time, and hybrid-signs only
+`apps/elektrine/priv/security/uki_measurements.json` via
+`scripts/release/sign_canary.sh --uki-only`.

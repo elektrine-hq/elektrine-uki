@@ -55,6 +55,7 @@ def main() -> int:
             "/usr/local/bin/elektrine-edge",
             "/usr/local/bin/mta-inbound",
             "/usr/local/bin/mta-outbound",
+            "/usr/local/bin/monarch",
             "/usr/local/bin/kt-witness",
             "/usr/bin/caddy",
             "/usr/local/sbin/elektrine-node-bootstrap",

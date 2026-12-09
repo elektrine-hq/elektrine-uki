@@ -111,10 +111,13 @@ PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
 
 MMDEBSTRAP_EXTRA_ARGS=()
 if [[ -n "$UKI_DEBIAN_SNAPSHOT" ]]; then
-  MMDEBSTRAP_EXTRA_ARGS+=(--aptopt='Acquire::Check-Valid-Until "false"')
+  MMDEBSTRAP_EXTRA_ARGS+=(
+    --aptopt='Acquire::Check-Valid-Until "false"'
+    --aptopt='Acquire::Retries "3"'
+  )
 fi
 
-mmdebstrap \
+if ! mmdebstrap \
   --mode=root \
   --variant=minbase \
   --arch=amd64 \
@@ -122,7 +125,25 @@ mmdebstrap \
   "${MMDEBSTRAP_EXTRA_ARGS[@]}" \
   trixie \
   "$ROOTFS" \
-  "$DEBIAN_MIRROR"
+  "$DEBIAN_MIRROR"; then
+  if [[ -n "$UKI_DEBIAN_SNAPSHOT" && "${UKI_DEBIAN_SNAPSHOT_STRICT:-0}" != "1" ]]; then
+    echo "WARN: snapshot.debian.org (${UKI_DEBIAN_SNAPSHOT}) unreachable; falling back to http://deb.debian.org/debian" >&2
+    rm -rf "$ROOTFS"
+    mkdir -p "$ROOTFS"
+    UKI_DEBIAN_SNAPSHOT=""
+    DEBIAN_MIRROR="http://deb.debian.org/debian"
+    mmdebstrap \
+      --mode=root \
+      --variant=minbase \
+      --arch=amd64 \
+      --include="$PKG_CSV" \
+      trixie \
+      "$ROOTFS" \
+      "$DEBIAN_MIRROR"
+  else
+    exit 1
+  fi
+fi
 
 # Base directories for measured config, overlays, and agents.
 install -d -m 0700 "${ROOTFS}/.uki"
@@ -218,6 +239,14 @@ table inet elektrine_guard {
     counter drop
   }
 
+  chain kt_witness_guard {
+    type filter hook input priority -9; policy accept;
+    tcp dport != 8090 return
+    iifname { "lo", "wg-mesh" } accept
+    ip saddr 95.173.206.45 accept
+    counter drop
+  }
+
   chain forward_guard {
     type filter hook forward priority -10; policy accept;
     iifname != "eth0" return
@@ -256,7 +285,17 @@ chmod 0644 "${ROOTFS}/etc/modules-load.d/elektrine-vpn.conf"
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/no-coredump-systemd.conf" "${ROOTFS}/etc/systemd/coredump.conf.d/90-elektrine-no-coredump.conf"
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/no-coredump-limits.conf" "${ROOTFS}/etc/security/limits.d/90-elektrine-no-coredump.conf"
 printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=32M\n' > "${ROOTFS}/etc/systemd/journald.conf.d/elektrine-maid-ram-only.conf"
-printf '[Resolve]\nLLMNR=no\nMulticastDNS=no\nFallbackDNS=1.1.1.1 9.9.9.9\n' > "${ROOTFS}/etc/systemd/resolved.conf.d/elektrine.conf"
+cat > "${ROOTFS}/etc/systemd/resolved.conf.d/elektrine-dot.conf" <<'EOF'
+[Resolve]
+DNS=9.9.9.9#dns.quad9.net 1.1.1.1#cloudflare-dns.com
+FallbackDNS=149.112.112.112#dns.quad9.net 1.0.0.1#cloudflare-dns.com
+Domains=~.
+DNSOverTLS=yes
+DNSSEC=allow-downgrade
+LLMNR=no
+MulticastDNS=no
+EOF
+chmod 0644 "${ROOTFS}/etc/systemd/resolved.conf.d/elektrine-dot.conf"
 ln -sf /run/systemd/resolve/stub-resolv.conf "${ROOTFS}/etc/resolv.conf"
 cat > "${ROOTFS}/etc/systemd/network/99-elektrine-dhcp.network" <<'EOF'
 [Match]
@@ -265,6 +304,12 @@ Name=eth* en*
 [Network]
 DHCP=yes
 IPv6AcceptRA=yes
+
+[DHCPv4]
+UseDNS=no
+
+[IPv6AcceptRA]
+UseDNS=no
 EOF
 chmod 0644 "${ROOTFS}/etc/systemd/network/99-elektrine-dhcp.network"
 printf 'elektrine-%s\n' "$PROFILE" > "${ROOTFS}/etc/hostname"
@@ -337,8 +382,18 @@ EOF
     shopt -u nullglob
   done
 
+  # Route rspamd DNS lookups through systemd-resolved's local DoT stub (127.0.0.53:53).
+  cat > "${ROOTFS}/etc/rspamd/override.d/options.inc" <<'EOF'
+dns {
+  nameserver = ["127.0.0.53:53"];
+}
+EOF
+  chmod 0644 "${ROOTFS}/etc/rspamd/override.d/options.inc"
+
   cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-mta.conf" <<'EOF'
 d /run/elektrine 0770 10001 10001 -
+d /run/elektrine/caddy 0750 10001 10001 -
+d /run/elektrine/tls 0750 10001 10001 -
 d /run/rspamd 0755 _rspamd _rspamd -
 d /var/lib/rspamd 0750 _rspamd elektrine -
 d /var/log/rspamd 0750 _rspamd elektrine -
@@ -353,8 +408,8 @@ EOF
   cat > "${ROOTFS}/etc/systemd/system/elektrine-rspamd.service" <<'EOF'
 [Unit]
 Description=Elektrine Rspamd scanner
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
-Wants=network-online.target
+After=network-online.target systemd-resolved.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
+Wants=network-online.target systemd-resolved.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -387,8 +442,8 @@ EOF
 [Unit]
 Description=Elektrine MTA Outbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
-After=network-online.target systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service
-Wants=network-online.target systemd-sysctl.service elektrine-rspamd.service
+After=network-online.target systemd-resolved.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service
+Wants=network-online.target systemd-resolved.service systemd-sysctl.service elektrine-rspamd.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -400,7 +455,7 @@ Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
 Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
 Environment=ELEKTRINE_DKIM_SELECTOR=default
 Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
-Environment=ELEKTRINE_DNS_SERVERS=1.1.1.1:53,9.9.9.9:53
+Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 EnvironmentFile=/opt/elektrine-mta/mta.env
@@ -446,6 +501,7 @@ Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
 Environment=ELEKTRINE_TLS_CERT=/opt/elektrine/certs/elektrine.com.fullchain.pem
 Environment=ELEKTRINE_TLS_KEY=/opt/elektrine/certs/elektrine.com.key.pem
 Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
+Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 EnvironmentFile=/opt/elektrine-mta/mta.env
 ExecStart=/usr/local/bin/mta-inbound
 Restart=always
@@ -480,6 +536,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 Environment=ELEKTRINE_ORACLE_ONLY=1
+Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
 Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
@@ -524,9 +581,12 @@ Environment=KT_WITNESS_STATE_FILE=/var/lib/kt-witness/state.json
 EnvironmentFile=/etc/elektrine-kt-witness.env
 ExecStartPre=+/bin/sh -c 'if [ -c /dev/sev-guest ]; then chgrp elektrine /dev/sev-guest && chmod 0660 /dev/sev-guest; fi'
 ExecStart=/usr/local/bin/kt-witness serve
+ExecStopPost=-+/usr/local/sbin/elektrine-seal-kt-witness-state
 Restart=always
 RestartSec=3
-CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_IPC_LOCK
+AmbientCapabilities=CAP_IPC_LOCK
+LimitMEMLOCK=infinity
 LimitCORE=0
 MemoryMax=128M
 NoNewPrivileges=true
@@ -596,12 +656,13 @@ elif [[ "$PROFILE" == "edge" || "$PROFILE" == "node" ]]; then
   install -m 0755 "$CADDY_BIN" "${ROOTFS}/usr/bin/caddy"
 
   if [[ "$PROFILE" == "edge" ]]; then
-    # Replace MX guard with confidential edge nftables policy (HTTP/HTTPS + optional L4 TCP forwards + WireGuard + GRE; no port 22).
+    # Replace MX guard with confidential edge nftables policy (HTTP/HTTPS + optional L4 TCP forwards + WireGuard; no port 22, no unrestricted GRE).
     cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
 # Elektrine Confidential Edge UKI public interface guard (sealed measured UKI).
 table inet elektrine_guard {
   set tcp_fwd_meter_v4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }
   set tcp_fwd_meter_v6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+  set masque_udp_ports { type inet_service; }
 
   chain tcp_sanity {
     tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0 counter drop
@@ -620,13 +681,12 @@ table inet elektrine_guard {
     ip protocol icmp icmp type echo-request limit rate over 20/second burst 40 packets counter drop
     ip6 nexthdr ipv6-icmp icmpv6 type echo-request limit rate over 20/second burst 40 packets counter drop
     meta l4proto { icmp, ipv6-icmp } accept
-    ip protocol gre accept
-    ip6 nexthdr gre accept
     # Kernel flood & connlimit meters for optional EDGE_TCP_FORWARDS ports (mail/chat/DoT/Git SSH).
     ip protocol tcp tcp dport { 465, 587, 853, 993, 995, 2222, 5222, 5269, 6697 } update @tcp_fwd_meter_v4 { ip saddr & 255.255.255.0 limit rate over 60/minute burst 90 packets } counter drop
     ip6 nexthdr tcp tcp dport { 465, 587, 853, 993, 995, 2222, 5222, 5269, 6697 } update @tcp_fwd_meter_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 60/minute burst 90 packets } counter drop
     tcp dport { 80, 443, 465, 587, 853, 993, 995, 2222, 5222, 5269, 6697 } accept
     udp dport { 443, 51820, 51822 } accept
+    udp dport @masque_udp_ports accept
     counter drop
   }
 }
@@ -654,7 +714,7 @@ EOF
   }
   auto_https disable_redirects
   servers {
-    max_header_size 32KiB
+    max_header_size 256KiB
     timeouts {
       read_header 5s
       read_body 2m
@@ -695,6 +755,8 @@ https://:18443 {
   log {
     output discard
   }
+  @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
+  respond @internal_edge 403
   reverse_proxy 127.0.0.1:18082 {
     header_up Host {host}
     header_up X-Forwarded-Proto https
@@ -708,13 +770,15 @@ https://:18443 {
 # Dynamically populated in RAM by elektrine-edge (/run/elektrine-edge/certs/platform-tls.caddy)
 # to serve elektrine.com & *.elektrine.com from the synced wildcard cert with zero ACME calls.
 import /run/elektrine-edge/certs/platform-tls*.caddy
+# Optional per-role dedicated node TLS endpoints (e.g. :8443 for mta_relay / kt_witness).
+import /run/elektrine/caddy/*.caddy
 EOF
   chmod 0644 "${ROOTFS}/etc/caddy/Caddyfile"
 
   # Validate Caddyfile against the installed Caddy binary at build time.
-  mkdir -p "${ROOTFS}/run/elektrine-edge/certs"
+  mkdir -p "${ROOTFS}/run/elektrine-edge/certs" "${ROOTFS}/run/elektrine/caddy"
   chroot "$ROOTFS" /usr/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-  rm -rf "${ROOTFS}/run/elektrine-edge"
+  rm -rf "${ROOTFS}/run/elektrine-edge" "${ROOTFS}/run/elektrine"
 
   cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-acme-dns" <<'EOF'
 #!/usr/bin/env bash
@@ -763,6 +827,11 @@ CONF="/etc/elektrine-edge/ingress.env"
 source "$CONF"
 TUN_NAME="${INGRESS_GRE_IFACE:-gre-edge0}"
 if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]; then
+  if [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    nft insert rule inet elektrine_guard public_input ip saddr "$INGRESS_REMOTE_PUBLIC_IP" ip protocol gre accept 2>/dev/null || true
+  elif [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9a-fA-F:]+$ ]]; then
+    nft insert rule inet elektrine_guard public_input ip6 saddr "$INGRESS_REMOTE_PUBLIC_IP" ip6 nexthdr gre accept 2>/dev/null || true
+  fi
   ip tunnel del "$TUN_NAME" 2>/dev/null || true
   ip tunnel add "$TUN_NAME" mode gre local "$INGRESS_LOCAL_PUBLIC_IP" remote "$INGRESS_REMOTE_PUBLIC_IP" ttl 255
   ip link set "$TUN_NAME" mtu "${INGRESS_GRE_MTU:-1476}" up
@@ -798,6 +867,48 @@ KERNEL=="sev-guest", GROUP="elektrine", MODE="0660"
 EOF
   chmod 0644 "${ROOTFS}/etc/udev/rules.d/90-elektrine-sev-guest.rules"
 
+  cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-masque-nft" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+# Opens UDP 8444 (or configured EDGE_MASQUE_LISTEN_ADDR port) in nftables ONLY
+# when MASQUE is explicitly enabled with auth token and allowed targets.
+command -v nft >/dev/null 2>&1 || exit 0
+nft list set inet elektrine_guard masque_udp_ports >/dev/null 2>&1 || exit 0
+nft flush set inet elektrine_guard masque_udp_ports 2>/dev/null || true
+
+has_token=0
+has_targets=0
+masque_port="8444"
+for envf in /run/elektrine/role-env/edge.env /etc/elektrine-edge/env; do
+  [[ -f "$envf" && ! -L "$envf" ]] || continue
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      EDGE_MASQUE_AUTH_TOKEN=*)
+        val="${line#EDGE_MASQUE_AUTH_TOKEN=}"
+        [[ -n "${val// /}" ]] && has_token=1
+        ;;
+      EDGE_MASQUE_ALLOWED_TARGETS=*)
+        val="${line#EDGE_MASQUE_ALLOWED_TARGETS=}"
+        [[ -n "${val// /}" ]] && has_targets=1
+        ;;
+      EDGE_MASQUE_LISTEN_ADDR=*)
+        val="${line#EDGE_MASQUE_LISTEN_ADDR=}"
+        port="${val##*:}"
+        if [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )); then
+          masque_port="$port"
+        fi
+        ;;
+    esac
+  done < "$envf"
+done
+
+if [[ "$has_token" -eq 1 && "$has_targets" -eq 1 ]]; then
+  nft add element inet elektrine_guard masque_udp_ports "{ ${masque_port} }" 2>/dev/null || true
+fi
+EOF
+  chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-masque-nft"
+
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge.service" <<'EOF'
 [Unit]
 Description=Elektrine Confidential SEV-SNP Edge Daemon
@@ -814,16 +925,18 @@ RuntimeDirectoryMode=0750
 Environment=EDGE_LISTEN_ADDR=127.0.0.1:18082
 Environment=EDGE_SNI_LISTEN_ADDR=0.0.0.0:443
 Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443
+Environment=EDGE_MASQUE_LISTEN_ADDR=0.0.0.0:8444
 Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64
 Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
 EnvironmentFile=-/run/elektrine/role-env/edge.env
 EnvironmentFile=-/etc/elektrine-edge/env
 ExecStartPre=+/bin/sh -c 'if [ -c /dev/sev-guest ]; then chgrp elektrine /dev/sev-guest && chmod 0660 /dev/sev-guest; fi'
+ExecStartPre=+/usr/local/sbin/elektrine-edge-masque-nft
 ExecStart=/usr/local/bin/elektrine-edge
 Restart=always
 RestartSec=3
-CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE
-AmbientCapabilities=CAP_IPC_LOCK CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN
+AmbientCapabilities=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN
 LimitMEMLOCK=infinity
 LimitCORE=0
 NoNewPrivileges=true
@@ -854,10 +967,11 @@ Environment=HOME=/run/caddy
 Environment=XDG_DATA_HOME=/run/caddy
 Environment=XDG_CONFIG_HOME=/run/caddy
 ReadWritePaths=/run/caddy
+LimitCORE=0
 Restart=on-failure
 RestartSec=2s
-StandardOutput=journal+console
-StandardError=journal+console
+StandardOutput=journal
+StandardError=journal
 EOF
   chmod 0644 "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf"
 
@@ -1039,7 +1153,7 @@ trap cleanup EXIT
 install -d -m 0700 "${stage_dir}/run"
 cp -a /run/caddy "${stage_dir}/run/caddy"
 
-/usr/local/bin/uki-seal seal --src-dir "$stage_dir" --out "$tmp_vault"
+/usr/local/bin/uki-seal seal --domain caddy-cache --src-dir "$stage_dir" --out "$tmp_vault"
 mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
 mounted_data=1
 if mv -f "$tmp_vault" "${mnt_dir}/elektrine-caddy-cache.bin"; then
@@ -1086,6 +1200,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 Environment=ELEKTRINE_ORACLE_ONLY=1
+Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
 Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
@@ -1130,9 +1245,12 @@ Environment=KT_WITNESS_STATE_FILE=/var/lib/kt-witness/state.json
 EnvironmentFile=/etc/elektrine-kt-witness.env
 ExecStartPre=+/bin/sh -c 'if [ -c /dev/sev-guest ]; then chgrp elektrine /dev/sev-guest && chmod 0660 /dev/sev-guest; fi'
 ExecStart=/usr/local/bin/kt-witness serve
+ExecStopPost=-+/usr/local/sbin/elektrine-seal-kt-witness-state
 Restart=always
 RestartSec=3
-CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_IPC_LOCK
+AmbientCapabilities=CAP_IPC_LOCK
+LimitMEMLOCK=infinity
 LimitCORE=0
 MemoryMax=128M
 NoNewPrivileges=true
@@ -1181,7 +1299,8 @@ EOF
       "${ROOTFS}/etc/rspamd/local.d" \
       "${ROOTFS}/etc/rspamd/override.d" \
       "${ROOTFS}/etc/elektrine-node" \
-      "${ROOTFS}/etc/systemd/system/elektrine-kt-witness.service.d"
+      "${ROOTFS}/etc/systemd/system/elektrine-kt-witness.service.d" \
+      "${ROOTFS}/etc/systemd/system/elektrine-monarch.service.d"
     install -d -m 0750 -o 10001 -g 10001 \
       "${ROOTFS}/etc/elektrine/legacy-dkim" \
       "${ROOTFS}/var/lib/elektrine/dkim"
@@ -1201,6 +1320,14 @@ EOF
       done
       shopt -u nullglob
     done
+
+    # Route rspamd DNS lookups through systemd-resolved's local DoT stub (127.0.0.53:53).
+    cat > "${ROOTFS}/etc/rspamd/override.d/options.inc" <<'EOF'
+dns {
+  nameserver = ["127.0.0.53:53"];
+}
+EOF
+    chmod 0644 "${ROOTFS}/etc/rspamd/override.d/options.inc"
 
     # Fail-closed pre-bootstrap nftables guard: drops unsolicited inbound, TCP 22,
     # and inbound/forwarded/outbound TCP 25 until elektrine-node-bootstrap.service
@@ -1231,6 +1358,8 @@ table inet elektrine_guard {
     type filter hook output priority 0; policy accept;
     oifname "lo" accept
     ct state invalid counter drop
+    # Allow encrypted DNS-over-TLS (TCP 853) for systemd-resolved.
+    tcp dport 853 accept
     tcp dport 25 counter drop
   }
 }
@@ -1239,6 +1368,8 @@ EOF
 
     cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-node.conf" <<'EOF'
 d /run/elektrine 0770 10001 10001 -
+d /run/elektrine/caddy 0750 10001 10001 -
+d /run/elektrine/tls 0750 10001 10001 -
 d /run/rspamd 0755 _rspamd _rspamd -
 d /run/caddy 0700 caddy caddy -
 d /run/elektrine-edge 0750 elektrine elektrine -
@@ -1260,8 +1391,8 @@ EOF
 [Unit]
 Description=Elektrine Rspamd scanner (Dedicated Node opt-in role)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
-Wants=network-online.target
+After=network-online.target systemd-resolved.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
+Wants=network-online.target systemd-resolved.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1294,8 +1425,8 @@ EOF
 [Unit]
 Description=Elektrine MTA Outbound Daemon (Dedicated Node mta_relay role)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service
-Wants=network-online.target systemd-sysctl.service
+After=network-online.target systemd-resolved.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service
+Wants=network-online.target systemd-resolved.service systemd-sysctl.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1305,7 +1436,7 @@ Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
 Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
 Environment=ELEKTRINE_DKIM_SELECTOR=default
 Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
-Environment=ELEKTRINE_DNS_SERVERS=1.1.1.1:53,9.9.9.9:53
+Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 EnvironmentFile=-/run/elektrine/role-env/mta.env
@@ -1347,6 +1478,7 @@ Environment=ELEKTRINE_SMTP_LISTEN_V4=0.0.0.0:25
 Environment=ELEKTRINE_SMTP_LISTEN_V6=[::]:25
 Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
 Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
+Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 EnvironmentFile=-/run/elektrine/role-env/mta.env
 EnvironmentFile=-/opt/elektrine-mta/mta.env
 ExecStart=/usr/local/bin/mta-inbound
@@ -1377,7 +1509,7 @@ ConditionPathExists=
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
 
 [Service]
-Environment=KT_WITNESS_LISTEN=0.0.0.0:8443
+Environment=KT_WITNESS_LISTEN=127.0.0.1:8090
 EnvironmentFile=
 EnvironmentFile=-/run/elektrine/role-env/kt-witness.env
 EnvironmentFile=-/etc/elektrine-kt-witness.env
@@ -1396,6 +1528,17 @@ EnvironmentFile=-/run/elektrine/role-env/maid.env
 EnvironmentFile=-/etc/elektrine-maid-agent.env
 EOF
 
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-monarch.service.d/20-node.conf" <<'EOF'
+[Unit]
+ConditionPathExists=
+ConditionPathExists=/run/elektrine/node-role-mask.sha256
+
+[Service]
+EnvironmentFile=
+EnvironmentFile=-/run/elektrine/role-env/monarch.env
+EnvironmentFile=-/opt/elektrine-monarch/monarch.env
+EOF
+
     cat > "${ROOTFS}/etc/systemd/system/elektrine-node-bootstrap.service" <<'EOF'
 [Unit]
 Description=Elektrine Dedicated Node Role-Mask Verifier, Firewall, and SEV-SNP Attestor
@@ -1406,8 +1549,8 @@ Before=elektrine-uki-boot-status.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-StandardOutput=journal+console
-StandardError=journal+console
+StandardOutput=journal
+StandardError=journal
 ExecStart=/usr/local/sbin/elektrine-node-bootstrap bootstrap
 LimitCORE=0
 PrivateTmp=true
@@ -1451,6 +1594,7 @@ EOF
       "${ROOTFS}/etc/systemd/system/elektrine-mta-inbound.service" \
       "${ROOTFS}/etc/systemd/system/elektrine-kt-witness.service.d/20-node.conf" \
       "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/20-node.conf" \
+      "${ROOTFS}/etc/systemd/system/elektrine-monarch.service.d/20-node.conf" \
       "${ROOTFS}/etc/systemd/system/elektrine-node-bootstrap.service" \
       "${ROOTFS}/etc/systemd/system/elektrine-node-heartbeat.service" \
       "${ROOTFS}/etc/systemd/system/elektrine-node-heartbeat.timer"
@@ -1458,6 +1602,94 @@ EOF
     # Enable ONLY elektrine-node-bootstrap.service; all role units stay disabled until
     # elektrine-node-bootstrap validates the sealed role mask and activates enabled roles.
     ln -sf /etc/systemd/system/elektrine-node-bootstrap.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-node-bootstrap.service"
+  fi
+fi
+
+if [[ "$PROFILE" == "mx" || "$PROFILE" == "edge" || "$PROFILE" == "node" ]]; then
+  cat > "${ROOTFS}/usr/local/sbin/elektrine-seal-kt-witness-state" <<'EOF'
+#!/usr/bin/env bash
+# Persists /var/lib/kt-witness/state.json encrypted via AMD SEV-SNP uki-seal
+# (domain-separated `kt-witness-state`) to elektrine-kt-witness-state.bin on the
+# Elektrine data partition so KT witness tree-head state survives UKI reboots
+# without split-view amnesia and zero plaintext state touches disk.
+set -euo pipefail
+
+[[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal && -f /var/lib/kt-witness/state.json ]] || exit 0
+
+status_file="/run/elektrine-uki-mount.status"
+data_dev=""
+if [[ -f "$status_file" ]]; then
+  data_dev="$(awk -F= '$1=="data_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
+fi
+[[ -n "$data_dev" && "$data_dev" != "MISSING" && -b "$data_dev" ]] || exit 0
+
+digest="$(sha256sum /var/lib/kt-witness/state.json 2>/dev/null | awk '{print $1}')"
+[[ -n "$digest" ]] || exit 0
+
+stamp="/run/elektrine-kt-witness-state.sha256"
+if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
+  exit 0
+fi
+
+stage_dir="$(mktemp -d /run/elektrine-kt-stage.XXXXXX)"
+mnt_dir="$(mktemp -d /run/elektrine-kt-mnt.XXXXXX)"
+tmp_vault="$(mktemp /run/elektrine-kt-state.XXXXXX)"
+mounted_data=0
+cleanup() {
+  if [[ "$mounted_data" -eq 1 ]] && mountpoint -q "$mnt_dir" 2>/dev/null; then
+    umount "$mnt_dir" || true
+  fi
+  rm -rf "$stage_dir" "$mnt_dir" "$tmp_vault" || true
+}
+trap cleanup EXIT
+
+install -d -m 0700 "${stage_dir}/var/lib/kt-witness"
+install -m 0600 /var/lib/kt-witness/state.json "${stage_dir}/var/lib/kt-witness/state.json"
+
+/usr/local/bin/uki-seal seal --domain kt-witness-state --src-dir "$stage_dir" --out "$tmp_vault"
+mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
+mounted_data=1
+if mv -f "$tmp_vault" "${mnt_dir}/elektrine-kt-witness-state.bin"; then
+  chmod 0600 "${mnt_dir}/elektrine-kt-witness-state.bin" || true
+  sync || true
+  printf '%s\n' "$digest" > "$stamp"
+fi
+umount "$mnt_dir"
+mounted_data=0
+EOF
+  chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-seal-kt-witness-state"
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-seal-kt-witness-state.service" <<'EOF'
+[Unit]
+Description=Seal KT witness state.json with AMD SEV-SNP uki-seal
+After=elektrine-kt-witness.service elektrine-uki-mount-data.service
+
+[Service]
+Type=oneshot
+LimitCORE=0
+ExecStart=/usr/local/sbin/elektrine-seal-kt-witness-state
+EOF
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-seal-kt-witness-state.timer" <<'EOF'
+[Unit]
+Description=Periodically seal KT witness state.json with AMD SEV-SNP uki-seal
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=5m
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  chmod 0644 \
+    "${ROOTFS}/etc/systemd/system/elektrine-seal-kt-witness-state.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-seal-kt-witness-state.timer"
+
+  if [[ "$PROFILE" == "mx" || "$PROFILE" == "edge" ]]; then
+    install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
+    ln -sf /etc/systemd/system/elektrine-seal-kt-witness-state.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-seal-kt-witness-state.timer"
   fi
 fi
 
@@ -1719,7 +1951,7 @@ if [ -r /lib/modules/load.order ]; then
   done < /lib/modules/load.order
 fi
 
-mount -t tmpfs -o size=50%,mode=0700 tmpfs /mnt/uki
+mount -t tmpfs -o size=50%,mode=0700,noexec,nosuid,nodev tmpfs /mnt/uki
 cp /rootfs.squashfs /mnt/uki/rootfs.squashfs
 rm -f /rootfs.squashfs
 chmod 0400 /mnt/uki/rootfs.squashfs
@@ -1744,6 +1976,7 @@ for dir in etc opt var; do
     "/newroot/${dir}"
 done
 mount -t tmpfs -o size=64m,mode=1777,noexec,nosuid,nodev tmpfs /newroot/tmp
+mount -t tmpfs -o size=256m,mode=0755,nosuid,nodev tmpfs /newroot/run
 
 mount --move /dev /newroot/dev
 mount --move /proc /newroot/proc

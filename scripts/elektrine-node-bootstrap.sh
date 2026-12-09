@@ -109,7 +109,7 @@ validate_roles() {
     norm="$(_trim_lower "$item")"
     [[ -z "$norm" ]] && continue
     case "$norm" in
-      maid_exit|mta_relay|edge_proxy|kt_witness|ohttp_relay)
+      maid_exit|mta_relay|edge_proxy|kt_witness|ohttp_relay|monarch_oracle)
         valid_roles+=("$norm")
         ;;
       *)
@@ -248,18 +248,19 @@ render_nftables_rules() {
     return 1
   fi
 
-  local has_maid=0 has_mta=0 has_edge=0 has_kt=0 has_ohttp=0
+  local has_maid=0 has_mta=0 has_edge=0 has_kt=0 has_ohttp=0 has_monarch=0
   role_enabled "$roles" "maid_exit" && has_maid=1
   role_enabled "$roles" "mta_relay" && has_mta=1
   role_enabled "$roles" "edge_proxy" && has_edge=1
   role_enabled "$roles" "kt_witness" && has_kt=1
   role_enabled "$roles" "ohttp_relay" && has_ohttp=1
+  role_enabled "$roles" "monarch_oracle" && has_monarch=1
 
   local -a tcp_ports=()
   local -a udp_ports=()
 
   if [[ "$has_mta" -eq 1 ]]; then
-    tcp_ports+=(25 465 587)
+    tcp_ports+=(25 465 587 8443)
   fi
 
   if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
@@ -274,7 +275,7 @@ render_nftables_rules() {
     fi
   fi
 
-  if [[ "$has_kt" -eq 1 ]]; then
+  if [[ "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
     tcp_ports+=(8443)
   fi
 
@@ -321,9 +322,9 @@ EOF
     iifname "lo" accept
 EOF
 
-  if [[ "$has_mta" -eq 1 ]]; then
+  if [[ "$has_mta" -eq 1 || "$has_monarch" -eq 1 ]]; then
     cat <<'EOF'
-    # mta_relay loopback admin sockets (127.0.0.1 only)
+    # mta_relay / monarch_oracle loopback admin sockets (127.0.0.1 only)
     iifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport { 18080, 18081 } accept
 EOF
   fi
@@ -399,6 +400,8 @@ EOF
     type filter hook output priority 0; policy accept;
     oifname "lo" accept
     ct state invalid counter drop
+    # Allow encrypted DNS-over-TLS (TCP 853) for systemd-resolved.
+    tcp dport 853 accept
 EOF
 
   if [[ "$has_mta" -eq 1 ]]; then
@@ -434,19 +437,29 @@ resolve_role_units() {
   rspamd_bool="$(normalize_bool "$rspamd_raw")"
 
   local -a units=()
-  local has_edge=0 has_ohttp=0
+  local has_edge=0 has_ohttp=0 has_mta=0 has_kt=0 has_monarch=0 need_caddy=0
   role_enabled "$roles" "edge_proxy" && has_edge=1
   role_enabled "$roles" "ohttp_relay" && has_ohttp=1
+  role_enabled "$roles" "mta_relay" && has_mta=1
+  role_enabled "$roles" "kt_witness" && has_kt=1
+  role_enabled "$roles" "monarch_oracle" && has_monarch=1
+  if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 || "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
+    need_caddy=1
+  fi
 
-  if role_enabled "$roles" "mta_relay"; then
+  if [[ "$has_mta" -eq 1 ]]; then
     if [[ "$rspamd_bool" == "true" ]]; then
       units+=(elektrine-rspamd.service)
     fi
     units+=(elektrine-mta-outbound.service elektrine-mta-inbound.service)
   fi
 
+  if [[ "$need_caddy" -eq 1 ]]; then
+    units+=(caddy.service)
+  fi
+
   if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
-    units+=(caddy.service elektrine-edge.service elektrine-edge-export-ech.timer)
+    units+=(elektrine-edge.service elektrine-edge-export-ech.timer)
     if [[ "$has_edge" -eq 1 ]]; then
       units+=(elektrine-edge-caddy-reload.path elektrine-edge-seal-caddy-cache.timer elektrine-edge-ingress.service)
     fi
@@ -456,14 +469,172 @@ resolve_role_units() {
     units+=(elektrine-maid-agent.service)
   fi
 
-  if role_enabled "$roles" "kt_witness"; then
-    units+=(elektrine-kt-witness.service)
+  if [[ "$has_kt" -eq 1 ]]; then
+    units+=(elektrine-kt-witness.service elektrine-seal-kt-witness-state.timer)
+  fi
+
+  if [[ "$has_monarch" -eq 1 ]]; then
+    units+=(elektrine-monarch.service)
   fi
 
   local u
   for u in ${units[@]+"${units[@]}"}; do
     printf '%s\n' "$u"
   done
+}
+
+# -- Real Process & Binary Inspection Helpers --------------------------------
+
+# Resolves the primary active role binary to hash for binary_sha256,
+# falling back to uki-seal (and finally this script in local unit tests)
+# only if no active role binary exists on disk.
+resolve_primary_role_binary() {
+  local norm_roles="${1:-}"
+  local bin_dir="${NODE_BIN_DIR:-/usr/local/bin}"
+  local candidate=""
+
+  if role_enabled "$norm_roles" "edge_proxy" || role_enabled "$norm_roles" "ohttp_relay"; then
+    candidate="${bin_dir}/elektrine-edge"
+    [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+  fi
+  if role_enabled "$norm_roles" "maid_exit"; then
+    candidate="${bin_dir}/maid-node"
+    [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+  fi
+  if role_enabled "$norm_roles" "mta_relay"; then
+    for candidate in "${bin_dir}/mta-inbound" "${bin_dir}/mta-outbound"; do
+      [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+    done
+  fi
+  if role_enabled "$norm_roles" "kt_witness"; then
+    candidate="${bin_dir}/kt-witness"
+    [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+  fi
+  if role_enabled "$norm_roles" "monarch_oracle"; then
+    candidate="${bin_dir}/monarch"
+    [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+  fi
+  if [[ -f "${bin_dir}/uki-seal" ]]; then
+    printf '%s\n' "${bin_dir}/uki-seal"
+    return 0
+  fi
+  printf '%s\n' "${BASH_SOURCE[0]}"
+}
+
+# Inspects /proc/[0-9]*/status for running Elektrine managed daemons
+# (mta-inbound, mta-outbound, elektrine-edge, maid-node, kt-witness).
+# Prints "true" ONLY if at least one managed daemon is found AND every found
+# managed daemon has VmLck > 0 kB. Fails closed ("false") otherwise.
+detect_managed_daemons_mlockall() {
+  local proc_root="${NODE_PROC_ROOT:-/proc}"
+  python3 - "$proc_root" <<'PY'
+import os
+import re
+import sys
+
+proc_root = sys.argv[1]
+managed = {"mta-inbound", "mta-outbound", "elektrine-edge", "maid-node", "kt-witness", "monarch"}
+found = 0
+all_locked = True
+
+if os.path.isdir(proc_root):
+    for entry in os.listdir(proc_root):
+        if not entry.isdigit():
+            continue
+        status_path = os.path.join(proc_root, entry, "status")
+        try:
+            with open(status_path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+        except OSError:
+            continue
+        name = ""
+        vmlck_kb = 0
+        for line in content.splitlines():
+            if line.startswith("Name:"):
+                name = line.split(":", 1)[1].strip()
+            elif line.startswith("VmLck:"):
+                m = re.search(r"(\d+)", line.split(":", 1)[1])
+                if m:
+                    vmlck_kb = int(m.group(1))
+        if name in managed:
+            found += 1
+            if vmlck_kb <= 0:
+                all_locked = False
+
+print("true" if (found > 0 and all_locked) else "false")
+PY
+}
+
+# Inspects /proc/[0-9]*/limits for running managed daemons (or /proc/self/limits
+# / unmodified ulimit -c if no managed daemons are present) without mutating ulimit.
+detect_rlimit_core_zero() {
+  local proc_root="${NODE_PROC_ROOT:-/proc}"
+  local checked
+  checked="$(
+    python3 - "$proc_root" <<'PY'
+import os
+import sys
+
+proc_root = sys.argv[1]
+managed = {"mta-inbound", "mta-outbound", "elektrine-edge", "maid-node", "kt-witness", "monarch"}
+
+
+def limits_core_is_zero(limits_path: str):
+    try:
+        with open(limits_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Max core file size"):
+                    parts = line[len("Max core file size") :].split()
+                    if len(parts) >= 2:
+                        return parts[0] == "0" and parts[1] == "0"
+    except OSError:
+        return None
+    return None
+
+
+found = 0
+all_zero = True
+if os.path.isdir(proc_root):
+    for entry in os.listdir(proc_root):
+        if not entry.isdigit():
+            continue
+        status_path = os.path.join(proc_root, entry, "status")
+        try:
+            with open(status_path, "r", encoding="utf-8", errors="replace") as fh:
+                name = ""
+                for line in fh:
+                    if line.startswith("Name:"):
+                        name = line.split(":", 1)[1].strip()
+                        break
+        except OSError:
+            continue
+        if name in managed:
+            found += 1
+            res = limits_core_is_zero(os.path.join(proc_root, entry, "limits"))
+            if res is not True:
+                all_zero = False
+
+if found > 0:
+    print("true" if all_zero else "false")
+else:
+    self_res = limits_core_is_zero(os.path.join(proc_root, "self", "limits"))
+    if self_res is True:
+        print("true")
+    elif self_res is False:
+        print("false")
+    else:
+        print("unknown")
+PY
+  )"
+  if [[ "$checked" == "true" || "$checked" == "false" ]]; then
+    printf '%s\n' "$checked"
+    return 0
+  fi
+  if [[ "$(ulimit -c 2>/dev/null || echo "")" == "0" ]]; then
+    printf 'true\n'
+  else
+    printf 'false\n'
+  fi
 }
 
 # -- Attestation & Heartbeat Payload Builders --------------------------------
@@ -531,18 +702,18 @@ build_attestation_metadata() {
 
   local binary_sha256="${NODE_BINARY_SHA256:-}"
   if [[ -z "$binary_sha256" ]]; then
-    local self_target="${BASH_SOURCE[0]}"
-    if [[ -f /usr/local/bin/uki-seal ]]; then
-      self_target="/usr/local/bin/uki-seal"
-    fi
+    local self_target
+    self_target="$(resolve_primary_role_binary "$norm_roles")"
     binary_sha256="$(_sha256_hex_stdin < "$self_target")"
   fi
 
+  local proc_root="${NODE_PROC_ROOT:-/proc}"
+  local proc_meminfo_file="${NODE_PROC_MEMINFO_FILE:-${proc_root}/meminfo}"
   local swap_bytes="${NODE_SWAP_BYTES:-}"
   if [[ -z "$swap_bytes" ]]; then
-    if [[ -r /proc/meminfo ]]; then
+    if [[ -r "$proc_meminfo_file" ]]; then
       local swap_kb
-      swap_kb="$(awk '/^SwapTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+      swap_kb="$(awk '/^SwapTotal:/ {print $2; exit}' "$proc_meminfo_file" 2>/dev/null || echo 0)"
       swap_bytes="$(( ${swap_kb:-0} * 1024 ))"
     else
       swap_bytes="0"
@@ -565,7 +736,7 @@ build_attestation_metadata() {
   local kt_pubkey="${NODE_KT_WITNESS_PUBLIC_KEY:-}"
   local sev_report="${NODE_SEV_SNP_REPORT_B64:-}"
 
-  local proc_mounts_file="${NODE_PROC_MOUNTS_FILE:-/proc/mounts}"
+  local proc_mounts_file="${NODE_PROC_MOUNTS_FILE:-${proc_root}/mounts}"
   local readonly_root="${NODE_READONLY_ROOT:-}"
   if [[ -z "$readonly_root" ]]; then
     readonly_root="false"
@@ -594,12 +765,7 @@ build_attestation_metadata() {
 
   local rlimit_core_zero="${NODE_RLIMIT_CORE_ZERO:-}"
   if [[ -z "$rlimit_core_zero" ]]; then
-    ulimit -c 0 2>/dev/null || true
-    if [[ "$(ulimit -c 2>/dev/null || echo "")" == "0" ]]; then
-      rlimit_core_zero="true"
-    else
-      rlimit_core_zero="false"
-    fi
+    rlimit_core_zero="$(detect_rlimit_core_zero)"
   fi
 
   local ram_only="${NODE_RAM_ONLY:-}"
@@ -628,18 +794,10 @@ build_attestation_metadata() {
     fi
   fi
 
-  # Managed UKI services (elektrine-edge, mta-*, maid-node, kt-witness) run with
-  # mlockall(MCL_CURRENT | MCL_FUTURE) in a zero-swap RAM-only rootfs. Honor an
-  # explicit NODE_MLOCKALL_ACTIVE override, otherwise report true on verified
-  # RAM-only UKI roots and false on writable-disk / swap-enabled hosts.
-  local mlockall_active=""
-  if [[ -n "${NODE_MLOCKALL_ACTIVE:-}" ]]; then
-    mlockall_active="$(normalize_bool "$NODE_MLOCKALL_ACTIVE")"
-  elif [[ "$ram_only" == "true" ]]; then
-    mlockall_active="true"
-  else
-    mlockall_active="false"
-  fi
+  # Actually inspect /proc/[0-9]*/status VmLck on running managed daemons.
+  # Never fabricate mlockall_active="true" or trust an env override.
+  local mlockall_active
+  mlockall_active="$(detect_managed_daemons_mlockall)"
 
   local json_out
   json_out="$(
@@ -664,6 +822,10 @@ build_attestation_metadata() {
     NODE_ATT_KT_PUBKEY="$kt_pubkey" \
     NODE_ATT_ECH_CFG="$ech_cfg" \
     NODE_ATT_OHTTP_CFG="$ohttp_cfg" \
+    NODE_ATT_PROC_MOUNTS_FILE="$proc_mounts_file" \
+    NODE_ATT_PROC_MEMINFO_FILE="$proc_meminfo_file" \
+    NODE_ATT_PROC_NET_DIR="${NODE_PROC_NET_DIR:-${proc_root}/net}" \
+    NODE_ATT_SHELL_ROOT="${NODE_SHELL_ROOT:-}" \
     NODE_ATT_REPORT_DATA_OUT="${NODE_ATT_WRITE_REPORT_DATA:-}" \
     python3 - <<'PY'
 import base64
@@ -833,6 +995,169 @@ if ohttp_cfg:
     measurements["ohttp_key_config_b64"] = ohttp_cfg
     measurements["ohttp_sha256"] = hashlib.sha256(ohttp_cfg.encode("utf-8")).hexdigest()
 
+
+def collect_runtime_invariants():
+    mounts_path = os.environ.get("NODE_ATT_PROC_MOUNTS_FILE", "/proc/mounts")
+    meminfo_path = os.environ.get("NODE_ATT_PROC_MEMINFO_FILE", "/proc/meminfo")
+    proc_net_dir = os.environ.get("NODE_ATT_PROC_NET_DIR", "/proc/net")
+    shell_root = os.environ.get("NODE_ATT_SHELL_ROOT", "")
+    if not os.path.isfile(mounts_path):
+        return None
+
+    try:
+        with open(mounts_path, "r", encoding="utf-8", errors="replace") as fh:
+            proc_mounts = fh.read()
+    except OSError:
+        return None
+
+    allowed_fs = {
+        "tmpfs", "ramfs", "rootfs", "proc", "sysfs", "devtmpfs", "devpts",
+        "securityfs", "efivarfs", "squashfs", "erofs", "pstore", "bpf",
+        "tracefs", "debugfs", "configfs", "fusectl", "mqueue", "hugetlbfs",
+        "autofs", "nsfs", "binfmt_misc", "selinuxfs",
+    }
+    persistent_prefixes = (
+        "/dev/sd", "/dev/vd", "/dev/nvme", "/dev/mmcblk", "/dev/xvd",
+        "/dev/mapper/", "/dev/dm-", "/dev/md",
+    )
+
+    entries = []
+    for line in proc_mounts.splitlines():
+        cols = line.split()
+        if len(cols) >= 4:
+            entries.append((cols[0], cols[1], cols[2], cols[3]))
+
+    def path_backed_by_volatile(path_str: str) -> bool:
+        best_len = 0
+        best_fs = None
+        for _dev, mp, fs, _opts in entries:
+            if fs == "overlay":
+                continue
+            matches = (
+                mp == "/"
+                or path_str == mp
+                or (path_str.startswith(mp) and len(path_str) > len(mp) and path_str[len(mp)] == "/")
+            )
+            if matches and len(mp) >= best_len:
+                best_len = len(mp)
+                best_fs = fs
+        return best_fs in ("tmpfs", "ramfs")
+
+    writable = []
+    for dev, mp, fs, opts in entries:
+        opt_list = opts.split(",")
+        if "ro" in opt_list:
+            continue
+        if any(dev.startswith(p) for p in persistent_prefixes):
+            writable.append(mp)
+        elif fs == "overlay":
+            upper = next((o[len("upperdir=") :] for o in opt_list if o.startswith("upperdir=") and len(o) > len("upperdir=")), "")
+            ok = False
+            if upper:
+                if path_backed_by_volatile(upper):
+                    ok = True
+                elif upper.startswith("/newroot/"):
+                    ok = path_backed_by_volatile(upper[len("/newroot") :])
+            if not ok:
+                writable.append(mp)
+        elif not (fs.startswith("cgroup") or fs in allowed_fs):
+            writable.append(mp)
+    writable = sorted(set(writable))
+    zero_writable = len(writable) == 0
+
+    swap_total_kb = max(0, int(os.environ.get("NODE_ATT_SWAP_BYTES", "0"))) // 1024
+    if os.path.isfile(meminfo_path):
+        try:
+            with open(meminfo_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.lstrip().startswith("SwapTotal:"):
+                        parts = line.split(":", 1)[1].split()
+                        swap_total_kb = int(parts[0]) if parts else (2**64 - 1)
+                        break
+        except Exception:
+            swap_total_kb = 2**64 - 1
+    zero_swap = swap_total_kb == 0
+
+    forbidden_shells = [
+        "/usr/sbin/sshd", "/sbin/sshd", "/usr/bin/ssh",
+        "/usr/sbin/dropbear", "/usr/bin/dropbear",
+        "/usr/sbin/telnetd", "/usr/sbin/in.telnetd",
+        "/usr/sbin/rshd", "/usr/sbin/in.rshd",
+        "/usr/bin/sudo", "/bin/su", "/usr/bin/su",
+        "/bin/login", "/usr/bin/login", "/sbin/agetty", "/usr/sbin/agetty",
+    ]
+    found_shells = []
+    for sp in forbidden_shells:
+        check_path = (shell_root.rstrip("/") + sp) if shell_root else sp
+        if os.path.exists(check_path):
+            found_shells.append(sp)
+    found_shells = sorted(set(found_shells))
+    zero_shells = len(found_shells) == 0
+
+    forbidden_ports = {514, 2003, 2004, 4317, 4318, 5044, 6514, 8125, 9090, 9200, 9300, 24224}
+    net_tables = []
+    for name in ("tcp", "tcp6", "udp", "udp6"):
+        p = os.path.join(proc_net_dir, name)
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                    net_tables.append(fh.read())
+            except OSError:
+                pass
+    if not net_tables:
+        found_ports = [514]
+    else:
+        ports_set = set()
+        for tbl in net_tables:
+            for line in tbl.splitlines():
+                cols = line.split()
+                if len(cols) < 4 or not cols[0].endswith(":"):
+                    continue
+                if ":" not in cols[2]:
+                    continue
+                try:
+                    rem_port = int(cols[2].rsplit(":", 1)[1], 16)
+                    st = int(cols[3], 16)
+                except ValueError:
+                    continue
+                if rem_port != 0 and st in (0x01, 0x02, 0x07) and rem_port in forbidden_ports:
+                    ports_set.add(rem_port)
+        found_ports = sorted(ports_set)
+    zero_outbound = len(found_ports) == 0
+
+    all_passed = zero_writable and zero_swap and zero_shells and zero_outbound
+    inv_canonical = (
+        "zero-log-invariants-v1\n"
+        f"all_passed={'true' if all_passed else 'false'}\n"
+        f"found_shell_paths={','.join(found_shells)}\n"
+        f"swap_total_kb={swap_total_kb}\n"
+        f"unauthorized_outbound_ports={','.join(str(p) for p in found_ports)}\n"
+        f"writable_non_tmpfs_mounts={','.join(writable)}\n"
+        f"zero_shell_or_ssh_binaries={'true' if zero_shells else 'false'}\n"
+        f"zero_swap={'true' if zero_swap else 'false'}\n"
+        f"zero_unauthorized_outbound_sockets={'true' if zero_outbound else 'false'}\n"
+        f"zero_writable_block_mounts={'true' if zero_writable else 'false'}\n"
+    )
+    digest_hex = hashlib.sha256(inv_canonical.encode("utf-8")).hexdigest()
+    return {
+        "version": "zero-log-invariants-v1",
+        "zero_writable_block_mounts": zero_writable,
+        "writable_non_tmpfs_mounts": writable,
+        "swap_total_kb": swap_total_kb,
+        "zero_swap": zero_swap,
+        "zero_shell_or_ssh_binaries": zero_shells,
+        "found_shell_paths": found_shells,
+        "zero_unauthorized_outbound_sockets": zero_outbound,
+        "unauthorized_outbound_ports": found_ports,
+        "all_passed": all_passed,
+        "invariants_digest_hex": digest_hex,
+    }
+
+
+runtime_invariants = collect_runtime_invariants()
+if runtime_invariants is not None:
+    measurements["runtime_invariants_digest"] = runtime_invariants["invariants_digest_hex"]
+
 lines = [
     f"{k}={canonical_value(measurements[k])}"
     for k in sorted(measurements.keys())
@@ -858,6 +1183,8 @@ payload = {
     "signature": base64.b64encode(sig_raw).decode("ascii"),
     "measurements": measurements,
 }
+if runtime_invariants is not None:
+    payload["runtime_invariants"] = runtime_invariants
 print(json.dumps(payload, sort_keys=True))
 PY
   )"
@@ -936,9 +1263,37 @@ PY
 
 # -- Sealed node.env Loader --------------------------------------------------
 
-# Fetches one-time node.env into RAM tmpfs using kernel cmdline parameters
-# (`elektrine.node_id`, `elektrine.bootstrap_token`, `elektrine.control_plane`)
-# when no pre-sealed node.env exists yet.
+# Computes the exact 64-byte AMD SEV-SNP REPORT_DATA (128 lowercase hex chars)
+# for attestation-gated node bootstrap:
+#   SHA-512("elektrine-node-bootstrap-v1:" || node_id || ":" || bootstrap_nonce || ":" || x25519_pub_b64)
+compute_bootstrap_report_data_hex() {
+  local node_id="${1:?missing node_id}"
+  local bootstrap_nonce="${2:?missing bootstrap_nonce}"
+  local x25519_pub_b64="${3:?missing x25519_pub_b64}"
+
+  python3 - "$node_id" "$bootstrap_nonce" "$x25519_pub_b64" <<'PY'
+import hashlib
+import sys
+
+node_id, nonce, pub_b64 = sys.argv[1:4]
+binding = f"elektrine-node-bootstrap-v1:{node_id.strip()}:{nonce.strip()}:{pub_b64.strip()}".encode("utf-8")
+print(hashlib.sha512(binding).hexdigest())
+PY
+}
+
+# Fetches one-time node.env into RAM tmpfs using kernel cmdline parameters.
+#
+# Preferred mode (AMD SEV-SNP attestation-gated encrypted bootstrap):
+#   `elektrine.node_id`, `elektrine.control_plane`, `elektrine.bootstrap_nonce`
+#   Generates an ephemeral X25519 keypair in RAM, binds it with node_id and
+#   bootstrap_nonce into 64-byte SEV-SNP REPORT_DATA, requests a hardware
+#   SEV-SNP attestation report, POSTs it to the control plane, and AES-256-GCM
+#   decrypts the returned `node-bootstrap-box-v1` envelope directly into 0600
+#   RAM tmpfs `node.env` before scrubbing the ephemeral private key.
+#
+# Legacy fallback mode (ONLY when /dev/sev-guest and NODE_SEV_SNP_REPORT_CMD
+# are unavailable OR elektrine.bootstrap_nonce is absent):
+#   `elektrine.node_id`, `elektrine.control_plane`, `elektrine.bootstrap_token`
 bootstrap_node_env_from_cmdline() {
   local env_file="${1:-${NODE_ENV_PATH:-$NODE_ENV_FILE}}"
   local cmdline_path="${2:-${NODE_CMDLINE_PATH:-/proc/cmdline}}"
@@ -953,6 +1308,7 @@ bootstrap_node_env_from_cmdline() {
   fi
 
   local node_id=""
+  local bootstrap_nonce=""
   local bootstrap_token=""
   local control_plane=""
   local token
@@ -961,6 +1317,9 @@ bootstrap_node_env_from_cmdline() {
     case "$token" in
       elektrine.node_id=*)
         node_id="${token#elektrine.node_id=}"
+        ;;
+      elektrine.bootstrap_nonce=*)
+        bootstrap_nonce="${token#elektrine.bootstrap_nonce=}"
         ;;
       elektrine.bootstrap_token=*)
         bootstrap_token="${token#elektrine.bootstrap_token=}"
@@ -977,18 +1336,43 @@ bootstrap_node_env_from_cmdline() {
     return 1
   fi
 
-  local token_re='^[A-Za-z0-9._~+/=-]{8,255}$'
-  if [[ -z "$bootstrap_token" || ! "$bootstrap_token" =~ $token_re ]]; then
-    echo "elektrine-node-bootstrap: ERROR missing or invalid elektrine.bootstrap_token in ${cmdline_path}" >&2
+  control_plane="${control_plane%/}"
+  local elektrine_https_re='^https://([A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.)?elektrine\.com(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+  local loopback_re='^http://127\.0\.0\.1:[0-9]{1,5}(/[A-Za-z0-9._~/-]*)?$'
+  if [[ -z "$control_plane" ]] || { [[ ! "$control_plane" =~ $elektrine_https_re ]] && [[ ! "$control_plane" =~ $loopback_re ]]; }; then
+    echo "elektrine-node-bootstrap: ERROR missing or disallowed elektrine.control_plane: ${control_plane}" >&2
     return 1
   fi
 
-  control_plane="${control_plane%/}"
-  local https_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
-  local loopback_re='^http://127\.0\.0\.1(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
-  if [[ -z "$control_plane" ]] || { [[ ! "$control_plane" =~ $https_re ]] && [[ ! "$control_plane" =~ $loopback_re ]]; }; then
-    echo "elektrine-node-bootstrap: ERROR missing or disallowed elektrine.control_plane: ${control_plane}" >&2
-    return 1
+  local token_re='^[A-Za-z0-9._~+/=-]{8,255}$'
+  local sev_dev="${NODE_SEV_GUEST_DEV:-/dev/sev-guest}"
+  local sev_report_cmd="${NODE_SEV_SNP_REPORT_CMD:-}"
+  local sev_available=0
+  if [[ -c "$sev_dev" || -n "$sev_report_cmd" ]]; then
+    sev_available=1
+  fi
+
+  local boot_mode=""
+  if [[ -n "$bootstrap_nonce" ]]; then
+    if [[ ! "$bootstrap_nonce" =~ $token_re ]]; then
+      echo "elektrine-node-bootstrap: ERROR invalid elektrine.bootstrap_nonce in ${cmdline_path}" >&2
+      return 1
+    fi
+    if [[ "$sev_available" -eq 1 ]]; then
+      boot_mode="attested"
+    elif [[ -n "$bootstrap_token" && "$bootstrap_token" =~ $token_re ]]; then
+      echo "elektrine-node-bootstrap: notice SEV-SNP device unavailable; falling back to legacy bootstrap_token" >&2
+      boot_mode="legacy"
+    else
+      echo "elektrine-node-bootstrap: ERROR elektrine.bootstrap_nonce requires ${sev_dev} or NODE_SEV_SNP_REPORT_CMD" >&2
+      return 1
+    fi
+  else
+    if [[ -z "$bootstrap_token" || ! "$bootstrap_token" =~ $token_re ]]; then
+      echo "elektrine-node-bootstrap: ERROR missing or invalid elektrine.bootstrap_token in ${cmdline_path}" >&2
+      return 1
+    fi
+    boot_mode="legacy"
   fi
 
   local endpoint="${control_plane}/api/compute/nodes/${node_id}/bootstrap"
@@ -1000,10 +1384,393 @@ bootstrap_node_env_from_cmdline() {
 
   while [[ "$attempt" -le "$max_attempts" ]]; do
     rc=0
-    node_env="$(
-      NODE_BOOT_ENDPOINT="$endpoint" \
-      NODE_BOOT_TOKEN="$bootstrap_token" \
-      python3 - <<'PY'
+    if [[ "$boot_mode" == "attested" ]]; then
+      node_env="$(
+        NODE_BOOT_ENDPOINT="$endpoint" \
+        NODE_BOOT_NODE_ID="$node_id" \
+        NODE_BOOT_NONCE="$bootstrap_nonce" \
+        NODE_BOOT_SEV_DEV="$sev_dev" \
+        NODE_BOOT_SEV_CMD="$sev_report_cmd" \
+        python3 - <<'PY'
+import base64
+import ctypes
+import ctypes.util
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import shlex
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+SNP_GET_REPORT = 0xC0205300
+SEV_SNP_REPORT_BYTES = 1184
+SEV_SNP_RESP_HEADER_BYTES = 32
+X25519_SPKI_PREFIX = bytes.fromhex("302a300506032b656e032100")
+EVP_CTRL_GCM_SET_IVLEN = 0x9
+EVP_CTRL_GCM_SET_TAG = 0x11
+
+
+class SnpReportReq(ctypes.Structure):
+    _fields_ = [
+        ("user_data", ctypes.c_ubyte * 64),
+        ("vmpl", ctypes.c_uint32),
+        ("rsvd", ctypes.c_ubyte * 28),
+    ]
+
+
+class SnpReportResp(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_ubyte * 4000)]
+
+
+class SnpGuestRequestIoctl(ctypes.Structure):
+    _fields_ = [
+        ("msg_version", ctypes.c_uint8),
+        ("req_data", ctypes.c_uint64),
+        ("resp_data", ctypes.c_uint64),
+        ("exitinfo2", ctypes.c_uint64),
+    ]
+
+
+def fetch_sev_snp_report(dev_path: str, report_data: bytes):
+    if len(report_data) != 64:
+        return None
+    try:
+        st = os.stat(dev_path)
+    except OSError:
+        return None
+    if not stat.S_ISCHR(st.st_mode):
+        return None
+
+    req = SnpReportReq()
+    for idx, b in enumerate(report_data):
+        req.user_data[idx] = b
+    req.vmpl = 0
+    resp = SnpReportResp()
+    ioctl_arg = SnpGuestRequestIoctl(
+        msg_version=1,
+        req_data=ctypes.addressof(req),
+        resp_data=ctypes.addressof(resp),
+        exitinfo2=0,
+    )
+
+    try:
+        with open(dev_path, "rb+", buffering=0) as fh:
+            fcntl.ioctl(fh.fileno(), SNP_GET_REPORT, ioctl_arg, True)
+    except OSError:
+        return None
+
+    raw_resp = bytes(resp.data)
+    status, report_size = struct.unpack_from("<II", raw_resp, 0)
+    if status != 0 or report_size != SEV_SNP_REPORT_BYTES:
+        return None
+    report = raw_resp[SEV_SNP_RESP_HEADER_BYTES : SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES]
+    return base64.b64encode(report).decode("ascii")
+
+
+def obtain_sev_snp_report(dev_path: str, report_cmd: str, report_data: bytes) -> str:
+    if report_cmd:
+        env = dict(os.environ)
+        env["SEV_SNP_REPORT_DATA_HEX"] = report_data.hex()
+        argv = shlex.split(report_cmd) + [report_data.hex()]
+        raw = subprocess.check_output(argv, env=env, stderr=subprocess.PIPE).decode("utf-8").strip()
+        if not raw:
+            raise ValueError("empty SEV-SNP report from NODE_SEV_SNP_REPORT_CMD")
+        base64.b64decode(raw, validate=True)
+        return raw
+    hw = fetch_sev_snp_report(dev_path, report_data)
+    if not hw:
+        raise RuntimeError(f"failed to obtain hardware SEV-SNP report from {dev_path}")
+    return hw
+
+
+def load_libcrypto():
+    candidates = [
+        "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+        "/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
+        "/lib/x86_64-linux-gnu/libcrypto.so.3",
+        "libcrypto.so.3",
+        "libcrypto.so.1.1",
+    ]
+    openssl_bin = shutil.which("openssl")
+    if openssl_bin:
+        real_bin = os.path.realpath(openssl_bin)
+        prefix_lib = os.path.join(os.path.dirname(os.path.dirname(real_bin)), "lib")
+        for name in ("libcrypto.so.3", "libcrypto.dylib", "libcrypto.4.dylib", "libcrypto.3.dylib"):
+            p = os.path.join(prefix_lib, name)
+            if os.path.exists(p):
+                candidates.insert(0, p)
+    candidates.extend([
+        "/opt/homebrew/lib/libcrypto.dylib",
+        "/usr/local/lib/libcrypto.dylib",
+    ])
+    found = ctypes.util.find_library("crypto")
+    if found and not (sys.platform == "darwin" and found == "/usr/lib/libcrypto.dylib"):
+        candidates.append(found)
+
+    for cand in candidates:
+        try:
+            lib = ctypes.CDLL(cand)
+            if hasattr(lib, "EVP_aes_256_gcm") and hasattr(lib, "EVP_DecryptInit_ex"):
+                return lib
+        except OSError:
+            continue
+    raise RuntimeError("unable to load OpenSSL libcrypto for AES-256-GCM decryption")
+
+
+def aes_256_gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes, tag: bytes, aad: bytes) -> bytes:
+    if len(key) != 32 or len(nonce) != 12 or len(tag) != 16:
+        raise ValueError("invalid AES-256-GCM parameter lengths")
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        return AESGCM(key).decrypt(nonce, ciphertext + tag, aad)
+    except ImportError:
+        pass
+
+    lib = load_libcrypto()
+    lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+    lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_aes_256_gcm.restype = ctypes.c_void_p
+    lib.EVP_DecryptInit_ex.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.EVP_DecryptUpdate.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    lib.EVP_DecryptFinal_ex.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.EVP_CIPHER_CTX_ctrl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+
+    key_buf = ctypes.create_string_buffer(key, 32)
+    nonce_buf = ctypes.create_string_buffer(nonce, 12)
+    aad_buf = ctypes.create_string_buffer(aad, len(aad))
+    ct_buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
+    tag_buf = ctypes.create_string_buffer(tag, 16)
+    pt_buf = ctypes.create_string_buffer(len(ciphertext) + 16)
+    fin_buf = ctypes.create_string_buffer(16)
+
+    ctx = lib.EVP_CIPHER_CTX_new()
+    if not ctx:
+        raise RuntimeError("EVP_CIPHER_CTX_new failed")
+    try:
+        if lib.EVP_DecryptInit_ex(ctx, lib.EVP_aes_256_gcm(), None, None, None) != 1:
+            raise RuntimeError("EVP_DecryptInit_ex cipher init failed")
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, None) != 1:
+            raise RuntimeError("EVP_CTRL_GCM_SET_IVLEN failed")
+        if lib.EVP_DecryptInit_ex(ctx, None, None, ctypes.byref(key_buf), ctypes.byref(nonce_buf)) != 1:
+            raise RuntimeError("EVP_DecryptInit_ex key/iv init failed")
+
+        outlen = ctypes.c_int(0)
+        if aad and lib.EVP_DecryptUpdate(ctx, None, ctypes.byref(outlen), ctypes.byref(aad_buf), len(aad)) != 1:
+            raise RuntimeError("EVP_DecryptUpdate AAD failed")
+        if lib.EVP_DecryptUpdate(ctx, ctypes.byref(pt_buf), ctypes.byref(outlen), ctypes.byref(ct_buf), len(ciphertext)) != 1:
+            raise RuntimeError("EVP_DecryptUpdate ciphertext failed")
+        n1 = outlen.value
+        if lib.EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, ctypes.byref(tag_buf)) != 1:
+            raise RuntimeError("EVP_CTRL_GCM_SET_TAG failed")
+        fin_len = ctypes.c_int(0)
+        if lib.EVP_DecryptFinal_ex(ctx, ctypes.byref(fin_buf), ctypes.byref(fin_len)) != 1:
+            raise ValueError("AES-256-GCM authentication tag verification failed")
+        return pt_buf.raw[:n1] + fin_buf.raw[:fin_len.value]
+    finally:
+        lib.EVP_CIPHER_CTX_free(ctx)
+        ctypes.memset(key_buf, 0, 32)
+        ctypes.memset(pt_buf, 0, len(ciphertext) + 16)
+        ctypes.memset(fin_buf, 0, 16)
+
+
+def scrub_file(path: str) -> None:
+    try:
+        if os.path.isfile(path) and not os.path.islink(path):
+            size = os.path.getsize(path)
+            with open(path, "r+b") as fh:
+                fh.seek(0)
+                fh.write(b"\x00" * max(size, 64))
+                fh.flush()
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+endpoint = os.environ["NODE_BOOT_ENDPOINT"]
+node_id = os.environ["NODE_BOOT_NODE_ID"]
+bootstrap_nonce = os.environ["NODE_BOOT_NONCE"]
+sev_dev = os.environ["NODE_BOOT_SEV_DEV"]
+sev_cmd = os.environ["NODE_BOOT_SEV_CMD"]
+
+tmp_base = "/run" if (os.path.isdir("/run") and os.access("/run", os.W_OK)) else None
+work_dir = tempfile.mkdtemp(prefix="elektrine-boot-x25519-", dir=tmp_base)
+os.chmod(work_dir, 0o700)
+priv_pem = os.path.join(work_dir, "guest-x25519.pem")
+peer_pem = os.path.join(work_dir, "server-x25519.pem")
+
+try:
+    os.umask(0o077)
+    subprocess.check_call(
+        ["openssl", "genpkey", "-algorithm", "X25519", "-out", priv_pem],
+        stderr=subprocess.DEVNULL,
+    )
+    os.chmod(priv_pem, 0o600)
+
+    pub_der = subprocess.check_output(
+        ["openssl", "pkey", "-in", priv_pem, "-pubout", "-outform", "DER"],
+        stderr=subprocess.DEVNULL,
+    )
+    if len(pub_der) != 44 or pub_der[:12] != X25519_SPKI_PREFIX:
+        sys.stderr.write("invalid ephemeral X25519 public key DER\n")
+        sys.exit(2)
+    guest_pub_b64 = base64.b64encode(pub_der[12:44]).decode("ascii")
+
+    report_binding = f"elektrine-node-bootstrap-v1:{node_id}:{bootstrap_nonce}:{guest_pub_b64}".encode("utf-8")
+    report_data = hashlib.sha512(report_binding).digest()
+
+    try:
+        sev_report_b64 = obtain_sev_snp_report(sev_dev, sev_cmd, report_data)
+    except Exception as exc:
+        sys.stderr.write(f"SEV-SNP bootstrap report error: {exc}\n")
+        sys.exit(2)
+
+    req_body = json.dumps({
+        "bootstrap_nonce": bootstrap_nonce,
+        "x25519_public_key": guest_pub_b64,
+        "sev_snp_report": sev_report_b64,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        endpoint,
+        data=req_body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "elektrine-node-bootstrap/1",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        sys.stderr.write(f"attested bootstrap HTTP {exc.code}\n")
+        sys.exit(2 if 400 <= exc.code < 500 else 1)
+    except Exception as exc:
+        sys.stderr.write(f"attested bootstrap request failed: {exc}\n")
+        sys.exit(1)
+
+    if not (200 <= status < 300):
+        sys.stderr.write(f"attested bootstrap unexpected status {status}\n")
+        sys.exit(1)
+
+    try:
+        data = json.loads(body)
+    except Exception as exc:
+        sys.stderr.write(f"attested bootstrap invalid JSON: {exc}\n")
+        sys.exit(2)
+
+    if not isinstance(data, dict) or data.get("ok") is False:
+        sys.stderr.write("attested bootstrap response rejected\n")
+        sys.exit(2)
+
+    box = data
+    if box.get("version") != "node-bootstrap-box-v1":
+        for nested_key in ("encrypted_node_env", "bootstrap_box", "box", "envelope"):
+            cand = data.get(nested_key)
+            if isinstance(cand, dict) and cand.get("version") == "node-bootstrap-box-v1":
+                box = cand
+                break
+
+    if box.get("version") != "node-bootstrap-box-v1":
+        sys.stderr.write("attested bootstrap response missing node-bootstrap-box-v1 envelope\n")
+        sys.exit(2)
+
+    try:
+        server_pub = base64.b64decode(box["server_x25519_public_key"], validate=True)
+        nonce = base64.b64decode(box["nonce"], validate=True)
+        ciphertext = base64.b64decode(box["ciphertext"], validate=True)
+        tag = base64.b64decode(box["tag"], validate=True)
+    except Exception as exc:
+        sys.stderr.write(f"attested bootstrap malformed box fields: {exc}\n")
+        sys.exit(2)
+
+    if len(server_pub) != 32 or server_pub == (b"\x00" * 32):
+        sys.stderr.write("attested bootstrap invalid server X25519 public key\n")
+        sys.exit(2)
+    if len(nonce) != 12 or len(tag) != 16 or not ciphertext:
+        sys.stderr.write("attested bootstrap invalid AES-GCM nonce/tag/ciphertext\n")
+        sys.exit(2)
+
+    peer_b64 = base64.b64encode(X25519_SPKI_PREFIX + server_pub).decode("ascii")
+    with open(peer_pem, "w", encoding="utf-8") as fh:
+        fh.write(f"-----BEGIN PUBLIC KEY-----\n{peer_b64}\n-----END PUBLIC KEY-----\n")
+    os.chmod(peer_pem, 0o600)
+
+    shared = subprocess.check_output(
+        ["openssl", "pkeyutl", "-derive", "-inkey", priv_pem, "-peerkey", peer_pem],
+        stderr=subprocess.DEVNULL,
+    )
+    if len(shared) != 32 or shared == (b"\x00" * 32):
+        sys.stderr.write("attested bootstrap rejected low-order X25519 shared secret\n")
+        sys.exit(2)
+
+    aad = f"elektrine-node-bootstrap-v1:{node_id}:{bootstrap_nonce}".encode("utf-8")
+    salt = hashlib.sha256(aad).digest()
+    info = b"elektrine-node-bootstrap-env-v1"
+    prk = hmac.new(salt, shared, hashlib.sha256).digest()
+    aes_key = hmac.new(prk, info + b"\x01", hashlib.sha256).digest()
+
+    try:
+        plaintext = aes_256_gcm_decrypt(aes_key, nonce, ciphertext, tag, aad)
+    except Exception as exc:
+        sys.stderr.write(f"attested bootstrap decryption failed: {exc}\n")
+        sys.exit(2)
+
+    try:
+        node_env = plaintext.decode("utf-8")
+    except UnicodeDecodeError:
+        sys.stderr.write("attested bootstrap decrypted payload is not valid UTF-8\n")
+        sys.exit(2)
+
+    if not node_env.strip() or "\x00" in node_env:
+        sys.stderr.write("attested bootstrap decrypted empty or NUL node_env\n")
+        sys.exit(2)
+
+    sys.stdout.write(node_env.rstrip("\r\n"))
+finally:
+    scrub_file(priv_pem)
+    scrub_file(peer_pem)
+    shutil.rmtree(work_dir, ignore_errors=True)
+PY
+      )" || rc=$?
+    else
+      node_env="$(
+        NODE_BOOT_ENDPOINT="$endpoint" \
+        NODE_BOOT_TOKEN="$bootstrap_token" \
+        python3 - <<'PY'
 import json
 import os
 import sys
@@ -1057,16 +1824,17 @@ if not isinstance(node_env, str) or not node_env.strip() or "\x00" in node_env:
 
 sys.stdout.write(node_env.rstrip("\r\n"))
 PY
-    )" || rc=$?
+      )" || rc=$?
+    fi
 
     if [[ "$rc" -eq 0 && -n "$node_env" ]]; then
       _write_atomic "$env_file" 0600 "$node_env"
-      echo "elektrine-node-bootstrap: bootstrapped ${env_file} from ${control_plane} for ${node_id}"
+      echo "elektrine-node-bootstrap: bootstrapped ${env_file} from ${control_plane} for ${node_id} (mode=${boot_mode})"
       return 0
     fi
 
     if [[ "$rc" -eq 2 || "$attempt" -ge "$max_attempts" ]]; then
-      echo "elektrine-node-bootstrap: ERROR cmdline bootstrap failed for ${node_id} (attempt ${attempt}/${max_attempts})" >&2
+      echo "elektrine-node-bootstrap: ERROR cmdline bootstrap failed for ${node_id} (mode=${boot_mode}, attempt ${attempt}/${max_attempts})" >&2
       return 1
     fi
 
@@ -1104,10 +1872,14 @@ load_node_env() {
   NODE_CUSTOM_DOMAIN=""
   NODE_PUBLIC_IFACE="eth0"
   NODE_HEARTBEAT_INTERVAL_SECS="60"
-  NODE_MLOCKALL_ACTIVE=""
+  NODE_KT_WITNESS_PUBLIC_KEY=""
+  NODE_WG_PUBLIC_KEY=""
+  NODE_ONION_ADDRESS=""
+  EDGE_SITE_TOKEN=""
   EDGE_SITE_HMAC_SECRET=""
   EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=""
   EDGE_OHTTP_GATEWAY_URL=""
+  MAID_SERVER_ID=""
   MAID_FLEET_REGISTRATION_KEY=""
   KT_WITNESS_LOG_ORIGIN=""
   KT_WITNESS_LOG_PUBKEY=""
@@ -1161,10 +1933,14 @@ load_node_env() {
       NODE_CUSTOM_DOMAIN) NODE_CUSTOM_DOMAIN="$val" ;;
       NODE_PUBLIC_IFACE) NODE_PUBLIC_IFACE="$val" ;;
       NODE_HEARTBEAT_INTERVAL_SECS) NODE_HEARTBEAT_INTERVAL_SECS="$val" ;;
-      NODE_MLOCKALL_ACTIVE) NODE_MLOCKALL_ACTIVE="$val" ;;
+      NODE_KT_WITNESS_PUBLIC_KEY) NODE_KT_WITNESS_PUBLIC_KEY="$val" ;;
+      NODE_WG_PUBLIC_KEY) NODE_WG_PUBLIC_KEY="$val" ;;
+      NODE_ONION_ADDRESS) NODE_ONION_ADDRESS="$val" ;;
+      EDGE_SITE_TOKEN) EDGE_SITE_TOKEN="$val" ;;
       EDGE_SITE_HMAC_SECRET) EDGE_SITE_HMAC_SECRET="$val" ;;
       EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX) EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX="$val" ;;
       EDGE_OHTTP_GATEWAY_URL) EDGE_OHTTP_GATEWAY_URL="$val" ;;
+      MAID_SERVER_ID) MAID_SERVER_ID="$val" ;;
       MAID_FLEET_REGISTRATION_KEY) MAID_FLEET_REGISTRATION_KEY="$val" ;;
       KT_WITNESS_LOG_ORIGIN) KT_WITNESS_LOG_ORIGIN="$val" ;;
       KT_WITNESS_LOG_PUBKEY) KT_WITNESS_LOG_PUBKEY="$val" ;;
@@ -1174,6 +1950,19 @@ load_node_env() {
         ;;
     esac
   done < "$env_file"
+
+  if [[ -n "$MAID_SERVER_ID" && ! "$MAID_SERVER_ID" =~ ^[1-9][0-9]*$ ]]; then
+    echo "elektrine-node-bootstrap: ERROR invalid MAID_SERVER_ID: ${MAID_SERVER_ID}" >&2
+    return 1
+  fi
+
+  if [[ -n "$NODE_ONION_ADDRESS" ]]; then
+    NODE_ONION_ADDRESS="$(_trim_lower "$NODE_ONION_ADDRESS")"
+    if [[ ! "$NODE_ONION_ADDRESS" =~ ^[a-z2-7]{56}\.onion$ ]]; then
+      echo "elektrine-node-bootstrap: ERROR invalid NODE_ONION_ADDRESS" >&2
+      return 1
+    fi
+  fi
 
   if [[ -n "$NODE_CONTROL_PLANE_URL" ]] && ! is_allowed_api_url "$NODE_CONTROL_PLANE_URL"; then
     echo "elektrine-node-bootstrap: ERROR untrusted NODE_CONTROL_PLANE_URL: ${NODE_CONTROL_PLANE_URL}" >&2
@@ -1247,12 +2036,58 @@ _write_atomic() {
   mv -f "$tmp" "$dest"
 }
 
+ensure_ephemeral_node_tls_cert() {
+  local tls_dir="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}"
+  local cert_path="${tls_dir}/fullchain.pem"
+  local key_path="${tls_dir}/privkey.pem"
+  if [[ -s "$cert_path" && -s "$key_path" ]]; then
+    return 0
+  fi
+  mkdir -p "$tls_dir"
+  chmod 0750 "$tls_dir"
+  chown 0:10001 "$tls_dir" 2>/dev/null || true
+  local cn="${NODE_HOSTNAME:-node.elektrine.com}"
+  local san="DNS:${cn}"
+  if [[ -n "${NODE_CUSTOM_DOMAIN:-}" && "${NODE_CUSTOM_DOMAIN}" != "$cn" ]]; then
+    san="${san},DNS:${NODE_CUSTOM_DOMAIN}"
+  fi
+  umask 077
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -nodes -days 30 \
+    -subj "/CN=${cn}" \
+    -addext "subjectAltName=${san}" \
+    -keyout "$key_path" \
+    -out "$cert_path" >/dev/null 2>&1
+  chmod 0640 "$cert_path" "$key_path"
+  chown 0:10001 "$cert_path" "$key_path" 2>/dev/null || true
+}
+
 configure_role_runtime_env() {
   mkdir -p "$NODE_ROLE_ENV_DIR"
   chmod 0750 "$NODE_ROLE_ENV_DIR"
   chown 0:10001 "$NODE_ROLE_ENV_DIR" 2>/dev/null || true
 
-  if role_enabled "$NODE_ROLES" "mta_relay"; then
+  local has_mta=0 has_kt=0 has_monarch=0
+  role_enabled "$NODE_ROLES" "mta_relay" && has_mta=1
+  role_enabled "$NODE_ROLES" "kt_witness" && has_kt=1
+  role_enabled "$NODE_ROLES" "monarch_oracle" && has_monarch=1
+
+  local tls_cert="" tls_key=""
+  if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
+    local synced_cert="${NODE_SYNCED_TLS_CERT:-/opt/elektrine/certs/elektrine.com.fullchain.pem}"
+    local synced_key="${NODE_SYNCED_TLS_KEY:-/opt/elektrine/certs/elektrine.com.key.pem}"
+    if [[ -s "$synced_cert" && -s "$synced_key" && ! -L "$synced_cert" && ! -L "$synced_key" ]]; then
+      tls_cert="$synced_cert"
+      tls_key="$synced_key"
+    else
+      ensure_ephemeral_node_tls_cert
+      local tls_dir="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}"
+      tls_cert="${tls_dir}/fullchain.pem"
+      tls_key="${tls_dir}/privkey.pem"
+    fi
+  fi
+
+  if [[ "$has_mta" -eq 1 ]]; then
     local mta_env="${NODE_ROLE_ENV_DIR}/mta.env"
     local mta_body
     mta_body="PHOENIX_BASE_URL=${ELEKTRINE_API_BASE_URL%/}
@@ -1262,17 +2097,20 @@ MTA_INBOUND_API_KEY=${NODE_API_KEY}
 MTA_OUTBOUND_API_KEY=${NODE_API_KEY}
 ELEKTRINE_MX_HOSTNAME=${NODE_HOSTNAME}
 ELEKTRINE_MX_ROLE=dedicated
-ELEKTRINE_PRIMARY_DOMAIN=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}"
+ELEKTRINE_PRIMARY_DOMAIN=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}
+ELEKTRINE_TLS_CERT=${tls_cert}
+ELEKTRINE_TLS_KEY=${tls_key}"
     _write_atomic "$mta_env" 0600 "$mta_body"
   fi
 
   if role_enabled "$NODE_ROLES" "edge_proxy" || role_enabled "$NODE_ROLES" "ohttp_relay"; then
     local edge_env="${NODE_ROLE_ENV_DIR}/edge.env"
     local edge_ohttp_gw="${EDGE_OHTTP_GATEWAY_URL:-https://${NODE_CONTROL_PLANE_HOST:-elektrine.com}/api/ohttp}"
+    local edge_token="${EDGE_SITE_TOKEN:-$NODE_API_KEY}"
     local edge_body
     edge_body="EDGE_SITE_NAME=${NODE_HOSTNAME}
 EDGE_CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
-EDGE_SITE_TOKEN=${NODE_API_KEY}
+EDGE_SITE_TOKEN=${edge_token}
 EDGE_OHTTP_GATEWAY_URL=${edge_ohttp_gw}
 EDGE_PRODUCTION=1"
     if [[ -n "${EDGE_SITE_HMAC_SECRET:-}" ]]; then
@@ -1295,6 +2133,10 @@ NODE_NAME=${NODE_HOSTNAME}
 ENDPOINT_HOST=${NODE_HOSTNAME}
 LISTEN_PORT=51820
 API_KEY=${NODE_API_KEY}"
+    if [[ -n "${MAID_SERVER_ID:-}" ]]; then
+      maid_body="${maid_body}
+SERVER_ID=${MAID_SERVER_ID}"
+    fi
     if [[ -n "${MAID_FLEET_REGISTRATION_KEY:-}" ]]; then
       maid_body="${maid_body}
 MAID_FLEET_REGISTRATION_KEY=${MAID_FLEET_REGISTRATION_KEY}"
@@ -1302,11 +2144,11 @@ MAID_FLEET_REGISTRATION_KEY=${MAID_FLEET_REGISTRATION_KEY}"
     _write_atomic "$maid_env" 0600 "$maid_body"
   fi
 
-  if role_enabled "$NODE_ROLES" "kt_witness"; then
+  if [[ "$has_kt" -eq 1 ]]; then
     local kt_env="${NODE_ROLE_ENV_DIR}/kt-witness.env"
     local kt_body
     kt_body="KT_WITNESS_NAME=${NODE_HOSTNAME}
-KT_WITNESS_LISTEN=0.0.0.0:8443"
+KT_WITNESS_LISTEN=127.0.0.1:8090"
     if [[ -n "${KT_WITNESS_LOG_ORIGIN:-}" ]]; then
       kt_body="${kt_body}
 KT_WITNESS_LOG_ORIGIN=${KT_WITNESS_LOG_ORIGIN}"
@@ -1321,6 +2163,112 @@ KT_WITNESS_LOGS=${KT_WITNESS_LOGS}"
     fi
     _write_atomic "$kt_env" 0640 "$kt_body"
     chown 0:10001 "$kt_env" 2>/dev/null || true
+  fi
+
+  if [[ "$has_monarch" -eq 1 ]]; then
+    local monarch_env="${NODE_ROLE_ENV_DIR}/monarch.env"
+    local monarch_body
+    monarch_body="ELEKTRINE_ORACLE_ONLY=1
+MONARCH_LISTEN=127.0.0.1:18081
+MONARCH_ORACLE_API_KEY=${NODE_API_KEY}
+MONARCH_ADMIN_API_KEY=${NODE_WEBHOOK_SECRET:-$NODE_API_KEY}
+ELEKTRINE_HTTP_REQUIRE_HMAC=1"
+    _write_atomic "$monarch_env" 0600 "$monarch_body"
+  fi
+
+  if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
+    local caddy_dir="${NODE_CADDY_SNIPPET_DIR:-${NODE_RUN_DIR}/caddy}"
+    mkdir -p "$caddy_dir"
+    chmod 0750 "$caddy_dir"
+    chown 0:10001 "$caddy_dir" 2>/dev/null || true
+    local caddy_snippet=""
+    if [[ "$has_mta" -eq 1 && "$has_kt" -eq 1 && "$has_monarch" -eq 1 ]]; then
+      caddy_snippet="https://:8443 {
+  tls ${tls_cert} ${tls_key}
+  log {
+    output discard
+  }
+  @kt_paths path /add-checkpoint /pubkey /attestation
+  handle @kt_paths {
+    reverse_proxy 127.0.0.1:8090
+  }
+  @monarch_paths path /oracle /oracle/* /v1/oracle/*
+  handle @monarch_paths {
+    reverse_proxy 127.0.0.1:18081
+  }
+  handle {
+    reverse_proxy 127.0.0.1:18080
+  }
+}"
+    elif [[ "$has_mta" -eq 1 && "$has_kt" -eq 1 ]]; then
+      caddy_snippet="https://:8443 {
+  tls ${tls_cert} ${tls_key}
+  log {
+    output discard
+  }
+  @kt_paths path /add-checkpoint /pubkey /attestation
+  handle @kt_paths {
+    reverse_proxy 127.0.0.1:8090
+  }
+  handle {
+    reverse_proxy 127.0.0.1:18080
+  }
+}"
+    elif [[ "$has_mta" -eq 1 && "$has_monarch" -eq 1 ]]; then
+      caddy_snippet="https://:8443 {
+  tls ${tls_cert} ${tls_key}
+  log {
+    output discard
+  }
+  @monarch_paths path /oracle /oracle/* /v1/oracle/*
+  handle @monarch_paths {
+    reverse_proxy 127.0.0.1:18081
+  }
+  handle {
+    reverse_proxy 127.0.0.1:18080
+  }
+}"
+    elif [[ "$has_kt" -eq 1 && "$has_monarch" -eq 1 ]]; then
+      caddy_snippet="https://:8443 {
+  tls ${tls_cert} ${tls_key}
+  log {
+    output discard
+  }
+  @kt_paths path /add-checkpoint /pubkey /attestation
+  handle @kt_paths {
+    reverse_proxy 127.0.0.1:8090
+  }
+  handle {
+    reverse_proxy 127.0.0.1:18081
+  }
+}"
+    elif [[ "$has_mta" -eq 1 ]]; then
+      caddy_snippet="https://:8443 {
+  tls ${tls_cert} ${tls_key}
+  log {
+    output discard
+  }
+  reverse_proxy 127.0.0.1:18080
+}"
+    elif [[ "$has_kt" -eq 1 ]]; then
+      caddy_snippet="https://:8443 {
+  tls ${tls_cert} ${tls_key}
+  log {
+    output discard
+  }
+  reverse_proxy 127.0.0.1:8090
+}"
+    else
+      caddy_snippet="https://:8443 {
+  tls ${tls_cert} ${tls_key}
+  log {
+    output discard
+  }
+  reverse_proxy 127.0.0.1:18081
+}"
+    fi
+    _write_atomic "${caddy_dir}/node-8443.caddy" 0640 "$caddy_snippet"
+    chown 0:10001 "${caddy_dir}/node-8443.caddy" 2>/dev/null || true
   fi
 }
 
@@ -1339,6 +2287,67 @@ start_enabled_role_units() {
     echo "elektrine-node-bootstrap: starting role unit ${unit}"
     systemctl start --no-block "$unit"
   done < <(resolve_role_units "$NODE_ROLES" "$NODE_RSPAMD_ENABLED")
+}
+
+wait_for_role_units() {
+  local timeout_secs="${NODE_UNIT_WAIT_SECS:-15}"
+  local -a service_units=()
+  local unit
+  while IFS= read -r unit; do
+    [[ -z "$unit" ]] && continue
+    case "$unit" in
+      *.service) service_units+=("$unit") ;;
+    esac
+  done < <(resolve_role_units "$NODE_ROLES" "$NODE_RSPAMD_ENABLED")
+
+  [[ "${#service_units[@]}" -eq 0 ]] && return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+
+  local elapsed=0 all_active=0
+  while [[ "$elapsed" -lt "$timeout_secs" ]]; do
+    all_active=1
+    for unit in "${service_units[@]}"; do
+      if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+        all_active=0
+        break
+      fi
+    done
+    if [[ "$all_active" -eq 1 ]]; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$(( elapsed + 1 ))
+  done
+  echo "elektrine-node-bootstrap: notice continuing after ${timeout_secs}s wait for role units" >&2
+  return 0
+}
+
+collect_live_role_keys() {
+  if role_enabled "$NODE_ROLES" "kt_witness" && [[ -z "${NODE_KT_WITNESS_PUBLIC_KEY:-}" ]]; then
+    local kt_url="${NODE_KT_WITNESS_LOCAL_URL:-http://127.0.0.1:8090/pubkey}"
+    local kt_json=""
+    kt_json="$(curl -fsS --max-time 3 "$kt_url" 2>/dev/null || true)"
+    if [[ -n "$kt_json" ]]; then
+      local parsed_kt=""
+      parsed_kt="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print((d.get("public_key_b64") or "").strip())' "$kt_json" 2>/dev/null || true)"
+      if [[ -n "$parsed_kt" ]]; then
+        NODE_KT_WITNESS_PUBLIC_KEY="$parsed_kt"
+      fi
+    fi
+  fi
+
+  if role_enabled "$NODE_ROLES" "maid_exit" && [[ -z "${NODE_WG_PUBLIC_KEY:-}" ]]; then
+    local wg_pub=""
+    if command -v wg >/dev/null 2>&1; then
+      wg_pub="$(wg show wg0 public-key 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ -z "$wg_pub" && -r /run/elektrine-maid/wg-private.key ]]; then
+        wg_pub="$(wg pubkey < /run/elektrine-maid/wg-private.key 2>/dev/null | tr -d '[:space:]' || true)"
+      fi
+    fi
+    if [[ -n "$wg_pub" ]]; then
+      NODE_WG_PUBLIC_KEY="$wg_pub"
+    fi
+  fi
 }
 
 post_node_attestation() {
@@ -1404,6 +2413,8 @@ main() {
       apply_node_firewall
       configure_role_runtime_env
       start_enabled_role_units
+      wait_for_role_units
+      collect_live_role_keys
       post_node_attestation
 
       if command -v systemctl >/dev/null 2>&1; then
@@ -1413,6 +2424,7 @@ main() {
     attest)
       load_node_env "${NODE_ENV_PATH:-$NODE_ENV_FILE}"
       _write_atomic "$NODE_ROLE_MASK_FILE" 0644 "$NODE_COMPUTED_ROLE_MASK_DIGEST"
+      collect_live_role_keys
       post_node_attestation
       ;;
     heartbeat)

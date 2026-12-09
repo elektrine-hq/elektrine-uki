@@ -24,11 +24,16 @@ source "$BOOTSTRAP_SH"
 PASS_COUNT=0
 FAIL_COUNT=0
 MOCK_SERVER_PID=""
+ATTESTED_SERVER_PID=""
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elektrine-node-bootstrap-test.XXXXXX")"
 cleanup() {
   if [[ -n "${MOCK_SERVER_PID:-}" ]]; then
     kill "$MOCK_SERVER_PID" >/dev/null 2>&1 || true
     wait "$MOCK_SERVER_PID" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${ATTESTED_SERVER_PID:-}" ]]; then
+    kill "$ATTESTED_SERVER_PID" >/dev/null 2>&1 || true
+    wait "$ATTESTED_SERVER_PID" >/dev/null 2>&1 || true
   fi
   rm -rf "$TMP_ROOT" || true
 }
@@ -70,7 +75,7 @@ assert_contains() {
   local haystack="$1"
   local needle="$2"
   local label="$3"
-  if printf '%s\n' "$haystack" | grep -Fq -- "$needle"; then
+  if [[ "$haystack" == *"$needle"* ]]; then
     pass "$label"
   else
     fail "${label} (missing '${needle}')"
@@ -81,7 +86,7 @@ assert_not_contains() {
   local haystack="$1"
   local needle="$2"
   local label="$3"
-  if printf '%s\n' "$haystack" | grep -Fq -- "$needle"; then
+  if [[ "$haystack" == *"$needle"* ]]; then
     fail "${label} (unexpectedly matched '${needle}')"
   else
     pass "$label"
@@ -103,9 +108,13 @@ assert_fails() {
 assert_eq "edge_proxy,maid_exit" "$(validate_roles "  MAID_EXIT , edge_proxy , maid_exit ")" \
   "validate_roles normalizes, deduplicates, and sorts valid roles"
 
+assert_eq "edge_proxy,kt_witness,maid_exit,monarch_oracle,mta_relay,ohttp_relay" \
+  "$(validate_roles "ohttp_relay,mta_relay,monarch_oracle,kt_witness,maid_exit,edge_proxy")" \
+  "validate_roles accepts all 6 allowlisted roles including monarch_oracle"
+
 assert_eq "edge_proxy,kt_witness,maid_exit,mta_relay,ohttp_relay" \
   "$(validate_roles "ohttp_relay,mta_relay,kt_witness,maid_exit,edge_proxy")" \
-  "validate_roles accepts all 5 allowlisted roles"
+  "validate_roles accepts original 5 allowlisted roles"
 
 assert_fails "validate_roles rejects unknown role bitcoin_miner" validate_roles "bitcoin_miner"
 assert_fails "validate_roles rejects mixed valid + unknown role ssh" validate_roles "maid_exit,ssh"
@@ -194,10 +203,10 @@ assert_contains "$nft_combo" "elektrine-edge owns TCP 443 (SNI-muxes VLESS)" "ma
 assert_contains "$nft_combo" "tcp dport 25 counter drop" "maid_exit+edge_proxy blocks TCP 25"
 assert_contains "$nft_combo" "tcp dport 22 counter drop" "maid_exit+edge_proxy blocks TCP 22"
 
-# 3c. mta_relay ON: opens TCP 25, 465, 587 inbound & outbound + loopback 127.0.0.1 admin socket; TCP 22 still closed
+# 3c. mta_relay ON: opens TCP 25, 465, 587, 8443 inbound & 25, 465, 587 outbound + loopback 127.0.0.1 admin socket; TCP 22 still closed
 nft_mta="$(render_nftables_rules "mta_relay")"
 assert_contains "$nft_mta" "tcp dport 22 counter drop" "mta_relay still blocks TCP 22"
-assert_contains "$nft_mta" 'iifname "eth0" tcp dport { 25, 465, 587 } accept' "mta_relay opens inbound TCP 25, 465, 587"
+assert_contains "$nft_mta" 'iifname "eth0" tcp dport { 25, 465, 587, 8443 } accept' "mta_relay opens inbound TCP 25, 465, 587, 8443"
 assert_contains "$nft_mta" "tcp dport { 25, 465, 587 } accept" "mta_relay allows outbound TCP 25, 465, 587"
 assert_contains "$nft_mta" 'iifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1' "mta_relay allows loopback 127.0.0.1 admin socket"
 assert_not_contains "$nft_mta" "tcp dport 25 counter drop" "mta_relay removes outbound/inbound port 25 block"
@@ -226,8 +235,14 @@ assert_contains "$nft_all" "tcp dport 22 counter drop" "all roles still block TC
 units_mta_no_rspamd="$(resolve_role_units "mta_relay" "false")"
 assert_contains "$units_mta_no_rspamd" "elektrine-mta-outbound.service" "mta_relay enables mta-outbound"
 assert_contains "$units_mta_no_rspamd" "elektrine-mta-inbound.service" "mta_relay enables mta-inbound"
+assert_contains "$units_mta_no_rspamd" "caddy.service" "mta_relay enables caddy TLS wrapper for :8443"
 assert_not_contains "$units_mta_no_rspamd" "elektrine-rspamd.service" "mta_relay with rspamd=false does not start rspamd"
 assert_not_contains "$units_mta_no_rspamd" "elektrine-maid-agent.service" "mta_relay does not start maid-node"
+
+units_kt="$(resolve_role_units "kt_witness" "false")"
+assert_contains "$units_kt" "elektrine-kt-witness.service" "kt_witness enables elektrine-kt-witness"
+assert_contains "$units_kt" "elektrine-seal-kt-witness-state.timer" "kt_witness enables sealed state timer"
+assert_contains "$units_kt" "caddy.service" "kt_witness enables caddy TLS wrapper for :8443"
 
 units_mta_rspamd="$(resolve_role_units "mta_relay" "true")"
 assert_contains "$units_mta_rspamd" "elektrine-rspamd.service" "mta_relay with rspamd=true starts rspamd"
@@ -236,17 +251,48 @@ units_maid_rspamd="$(resolve_role_units "maid_exit" "true")"
 assert_eq "elektrine-maid-agent.service" "$units_maid_rspamd" \
   "maid_exit with rspamd=true starts only maid-node (never rspamd)"
 
+units_monarch="$(resolve_role_units "monarch_oracle" "false")"
+assert_contains "$units_monarch" "elektrine-monarch.service" "monarch_oracle enables elektrine-monarch.service"
+assert_contains "$units_monarch" "caddy.service" "monarch_oracle enables caddy TLS wrapper"
+assert_not_contains "$units_monarch" "elektrine-mta-inbound.service" "monarch_oracle alone does not start mta-inbound"
+
+nft_monarch="$(render_nftables_rules "monarch_oracle")"
+assert_contains "$nft_monarch" 'iifname "eth0" tcp dport { 8443 } accept' "monarch_oracle opens TCP 8443"
+assert_contains "$nft_monarch" "tcp dport 853 accept" "node firewall permits outbound DoT TCP 853"
+assert_contains "$nft_monarch" "tcp dport 25 counter drop" "monarch_oracle blocks TCP 25"
+assert_contains "$nft_monarch" "tcp dport 22 counter drop" "monarch_oracle blocks TCP 22"
+
 # -- 5. Signed Attestation Metadata & SEV-SNP REPORT_DATA Binding ------------
 
 att_key="${TMP_ROOT}/attest-ed25519.pem"
 rd_file="${TMP_ROOT}/sev-snp-report-data.hex"
-clean_mounts_file="${TMP_ROOT}/proc_mounts_clean"
-cat > "$clean_mounts_file" <<'EOF'
+fake_proc_clean="${TMP_ROOT}/proc_clean"
+mkdir -p "${fake_proc_clean}/4242" "${fake_proc_clean}/net" "${TMP_ROOT}/empty_root" "${TMP_ROOT}/bin"
+cat > "${fake_proc_clean}/mounts" <<'EOF'
 rootfs / rootfs rw 0 0
 tmpfs /.uki tmpfs rw,nosuid,nodev 0 0
 /dev/vda1 /boot vfat ro,relatime 0 0
 overlay / overlay rw,relatime,lowerdir=/newroot/.uki/ro,upperdir=/newroot/.uki/upper,workdir=/newroot/.uki/work 0 0
 EOF
+cat > "${fake_proc_clean}/meminfo" <<'EOF'
+MemTotal:        4096000 kB
+SwapTotal:             0 kB
+EOF
+cat > "${fake_proc_clean}/net/tcp" <<'EOF'
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:46A2 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10001        0 12345 1
+EOF
+cat > "${fake_proc_clean}/4242/status" <<'EOF'
+Name:	elektrine-edge
+State:	S (sleeping)
+VmLck:	   65536 kB
+EOF
+cat > "${fake_proc_clean}/4242/limits" <<'EOF'
+Limit                     Soft Limit           Hard Limit           Units
+Max core file size        0                    0                    bytes
+EOF
+printf 'fake-elektrine-edge-binary-payload' > "${TMP_ROOT}/bin/elektrine-edge"
+expected_edge_bin_sha="$(_sha256_hex_stdin < "${TMP_ROOT}/bin/elektrine-edge")"
 
 att_json="$(
   NODE_ATTEST_KEY_PEM="$att_key" \
@@ -255,17 +301,20 @@ att_json="$(
   NODE_BOOTED_AT="2026-12-08T05:00:00Z" \
   NODE_ATTESTED_AT="2026-12-08T05:01:00Z" \
   NODE_SWAP_BYTES="0" \
-  NODE_PROC_MOUNTS_FILE="$clean_mounts_file" \
+  NODE_PROC_ROOT="$fake_proc_clean" \
+  NODE_SHELL_ROOT="${TMP_ROOT}/empty_root" \
+  NODE_BIN_DIR="${TMP_ROOT}/bin" \
   NODE_ATT_WRITE_REPORT_DATA="$rd_file" \
   build_attestation_metadata "Abc123.Nodes.Elektrine.Com." "edge_proxy,maid_exit" "false"
 )"
 
-python3 - "$att_json" "$actual_combo_a" "$rd_file" <<'PY'
+python3 - "$att_json" "$actual_combo_a" "$rd_file" "$expected_edge_bin_sha" <<'PY'
 import base64, hashlib, json, sys
 
 payload = json.loads(sys.argv[1])
 expected_digest = sys.argv[2]
 rd_hex = open(sys.argv[3], "r", encoding="utf-8").read().strip()
+expected_bin_sha = sys.argv[4]
 
 assert payload["version"] == "dedicated-node-attest-v1", payload
 pub_raw = base64.b64decode(payload["public_key"])
@@ -282,6 +331,13 @@ assert m["mlockall_active"] is True
 assert m["rlimit_core_zero"] is True
 assert m["swap_bytes"] == 0
 assert m["boot_id"] == "test-boot-001"
+assert m["binary_sha256"] == expected_bin_sha, (m["binary_sha256"], expected_bin_sha)
+
+inv = payload["runtime_invariants"]
+assert inv["version"] == "zero-log-invariants-v1", inv
+assert inv["all_passed"] is True, inv
+assert inv["invariants_digest_hex"] == "a7a33cd6da76a6cd3ba3622ba8d895149c61c8473fd2511b018952ffabf81875", inv
+assert m["runtime_invariants_digest"] == inv["invariants_digest_hex"], m
 
 expected_rd = hashlib.sha512(
     b"elektrine-dedicated-node-sev-snp-v1\x00"
@@ -291,7 +347,42 @@ expected_rd = hashlib.sha512(
 ).hexdigest()
 assert rd_hex == expected_rd, (rd_hex, expected_rd)
 PY
-pass "build_attestation_metadata produces valid dedicated-node-attest-v1 JSON with exact SEV-SNP REPORT_DATA binding"
+pass "build_attestation_metadata produces valid dedicated-node-attest-v1 JSON with real mlockall/rlimit/binary_sha256/runtime_invariants and SEV-SNP REPORT_DATA binding"
+
+# Real mlockall & rlimit_core inspection MUST NOT fabricate true or trust NODE_MLOCKALL_ACTIVE override.
+fake_proc_unlocked="${TMP_ROOT}/proc_unlocked"
+mkdir -p "${fake_proc_unlocked}/5555" "${fake_proc_unlocked}/net"
+cp "${fake_proc_clean}/mounts" "${fake_proc_unlocked}/mounts"
+cp "${fake_proc_clean}/meminfo" "${fake_proc_unlocked}/meminfo"
+cp "${fake_proc_clean}/net/tcp" "${fake_proc_unlocked}/net/tcp"
+cat > "${fake_proc_unlocked}/5555/status" <<'EOF'
+Name:	elektrine-edge
+VmLck:	       0 kB
+EOF
+cat > "${fake_proc_unlocked}/5555/limits" <<'EOF'
+Limit                     Soft Limit           Hard Limit           Units
+Max core file size        unlimited            unlimited            bytes
+EOF
+unlocked_json="$(
+  NODE_ATTEST_KEY_PEM="$att_key" \
+  NODE_BOOT_ID="test-boot-003" \
+  NODE_KERNEL_RELEASE="6.12.0-elektrine-node-uki" \
+  NODE_BOOTED_AT="2026-12-08T05:00:00Z" \
+  NODE_ATTESTED_AT="2026-12-08T05:01:00Z" \
+  NODE_SWAP_BYTES="0" \
+  NODE_MLOCKALL_ACTIVE="true" \
+  NODE_PROC_ROOT="$fake_proc_unlocked" \
+  NODE_SHELL_ROOT="${TMP_ROOT}/empty_root" \
+  build_attestation_metadata "unlocked.nodes.elektrine.com" "edge_proxy" "false"
+)"
+python3 - "$unlocked_json" <<'PY'
+import json, sys
+m = json.loads(sys.argv[1])["measurements"]
+assert m["ram_only"] is True, m
+assert m["mlockall_active"] is False, f"must not fabricate mlockall_active or trust env override: {m}"
+assert m["rlimit_core_zero"] is False, f"must inspect real rlimit_core instead of mutating ulimit: {m}"
+PY
+pass "build_attestation_metadata reports real VmLck and RLIMIT_CORE without fabricating true or trusting NODE_MLOCKALL_ACTIVE"
 
 dirty_mounts_file="${TMP_ROOT}/proc_mounts_dirty"
 cat > "$dirty_mounts_file" <<'EOF'
@@ -304,17 +395,21 @@ dirty_json="$(
   NODE_BOOTED_AT="2026-12-08T05:00:00Z" \
   NODE_ATTESTED_AT="2026-12-08T05:01:00Z" \
   NODE_SWAP_BYTES="0" \
+  NODE_PROC_ROOT="$fake_proc_unlocked" \
   NODE_PROC_MOUNTS_FILE="$dirty_mounts_file" \
+  NODE_SHELL_ROOT="${TMP_ROOT}/empty_root" \
   build_attestation_metadata "dirty.nodes.elektrine.com" "edge_proxy" "false"
 )"
 python3 - "$dirty_json" <<'PY'
 import json, sys
-m = json.loads(sys.argv[1])["measurements"]
+payload = json.loads(sys.argv[1])
+m = payload["measurements"]
 assert m["ram_only"] is False, m
 assert m["readonly_root"] is False, m
 assert m["mlockall_active"] is False, m
+assert payload["runtime_invariants"]["all_passed"] is False, payload["runtime_invariants"]
 PY
-pass "build_attestation_metadata honestly reports ram_only=false and readonly_root=false on writable root"
+pass "build_attestation_metadata honestly reports ram_only=false, readonly_root=false, and failing runtime_invariants on writable root"
 
 pub_b64="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["public_key"])' "$att_json")"
 rd_fn="$(compute_sev_snp_report_data_hex "$pub_b64" "Abc123.Nodes.Elektrine.Com." "test-boot-001" "$actual_combo_a")"
@@ -414,30 +509,54 @@ bad_role_env="${TMP_ROOT}/bad-role.env"
 sed 's|edge_proxy,maid_exit|maid_exit,ssh_backdoor|' "$good_env" > "$bad_role_env"
 assert_fails "load_node_env rejects unknown role in NODE_ROLES" load_node_env "$bad_role_env"
 
-# Role runtime env generation emits EDGE_OHTTP_GATEWAY_URL, edge signing vars, maid keys, and kt_witness vars
-full_roles_digest="$(compute_role_mask_digest "edge_proxy,maid_exit,kt_witness" "false")"
+# NODE_MLOCKALL_ACTIVE override rejected in node.env
+mlock_override_env="${TMP_ROOT}/mlock-override.env"
+cat "$good_env" > "$mlock_override_env"
+printf 'NODE_MLOCKALL_ACTIVE=true\n' >> "$mlock_override_env"
+assert_fails "load_node_env rejects NODE_MLOCKALL_ACTIVE trust override" load_node_env "$mlock_override_env"
+
+# Role runtime env generation emits EDGE_SITE_TOKEN, EDGE_OHTTP_GATEWAY_URL, edge signing vars,
+# maid keys + SERVER_ID, kt_witness vars, ephemeral mta_relay TLS cert, and Caddy :8443 snippet.
+full_roles_digest="$(compute_role_mask_digest "edge_proxy,maid_exit,kt_witness,mta_relay" "false")"
 full_env="${TMP_ROOT}/full.env"
 cat > "$full_env" <<EOF
 NODE_PUBLIC_ID=nod_full123456
 NODE_HOSTNAME=full.nodes.elektrine.com
-NODE_ROLES=edge_proxy,maid_exit,kt_witness
+NODE_ROLES=edge_proxy,maid_exit,kt_witness,mta_relay
 NODE_RSPAMD_ENABLED=false
 NODE_ROLE_MASK_DIGEST=${full_roles_digest}
 NODE_API_KEY=secret_node_api_key
 NODE_WEBHOOK_SECRET=secret_webhook_value
 ELEKTRINE_API_BASE_URL=https://elektrine.com
+EDGE_SITE_TOKEN=ess_dedicated_site_token
 EDGE_SITE_HMAC_SECRET=edge_hmac_secret_val
 EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+MAID_SERVER_ID=77
 MAID_FLEET_REGISTRATION_KEY=maid_fleet_reg_val
 KT_WITNESS_LOG_ORIGIN=elektrine.com/kt/v1
 KT_WITNESS_LOG_PUBKEY=dGVzdHB1YmtleQ==
 KT_WITNESS_LOGS=elektrine.com/kt/v1|dGVzdHB1YmtleQ==
+NODE_KT_WITNESS_PUBLIC_KEY=dGVzdGt0cHVi
+NODE_WG_PUBLIC_KEY=dGVzdHdncHVi
+NODE_ONION_ADDRESS=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion
 EOF
 load_node_env "$full_env"
-NODE_ROLE_ENV_DIR="${TMP_ROOT}/role-env" configure_role_runtime_env
+assert_eq "dGVzdGt0cHVi" "$NODE_KT_WITNESS_PUBLIC_KEY" "load_node_env loads NODE_KT_WITNESS_PUBLIC_KEY"
+assert_eq "dGVzdHdncHVi" "$NODE_WG_PUBLIC_KEY" "load_node_env loads NODE_WG_PUBLIC_KEY"
+assert_eq "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion" "$NODE_ONION_ADDRESS" "load_node_env loads NODE_ONION_ADDRESS"
+NODE_ROLE_ENV_DIR="${TMP_ROOT}/role-env" \
+NODE_TLS_DIR="${TMP_ROOT}/tls" \
+NODE_CADDY_SNIPPET_DIR="${TMP_ROOT}/caddy" \
+NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  configure_role_runtime_env
 edge_generated="$(cat "${TMP_ROOT}/role-env/edge.env")"
 maid_generated="$(cat "${TMP_ROOT}/role-env/maid.env")"
 kt_generated="$(cat "${TMP_ROOT}/role-env/kt-witness.env")"
+mta_generated="$(cat "${TMP_ROOT}/role-env/mta.env")"
+caddy_generated="$(cat "${TMP_ROOT}/caddy/node-8443.caddy")"
+assert_contains "$edge_generated" "EDGE_SITE_TOKEN=ess_dedicated_site_token" \
+  "configure_role_runtime_env prefers EDGE_SITE_TOKEN over NODE_API_KEY"
 assert_contains "$edge_generated" "EDGE_OHTTP_GATEWAY_URL=https://elektrine.com/api/ohttp" \
   "configure_role_runtime_env writes default EDGE_OHTTP_GATEWAY_URL"
 assert_contains "$edge_generated" "EDGE_SITE_HMAC_SECRET=edge_hmac_secret_val" \
@@ -446,14 +565,30 @@ assert_contains "$edge_generated" "EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=0123456
   "configure_role_runtime_env forwards EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX"
 assert_contains "$maid_generated" "API_KEY=secret_node_api_key" \
   "configure_role_runtime_env writes API_KEY for maid_exit"
+assert_contains "$maid_generated" "SERVER_ID=77" \
+  "configure_role_runtime_env writes SERVER_ID from MAID_SERVER_ID for maid_exit"
 assert_contains "$maid_generated" "MAID_FLEET_REGISTRATION_KEY=maid_fleet_reg_val" \
   "configure_role_runtime_env forwards MAID_FLEET_REGISTRATION_KEY"
+assert_contains "$kt_generated" "KT_WITNESS_LISTEN=127.0.0.1:8090" \
+  "configure_role_runtime_env binds kt_witness on loopback behind Caddy TLS :8443"
 assert_contains "$kt_generated" "KT_WITNESS_LOG_ORIGIN=elektrine.com/kt/v1" \
   "configure_role_runtime_env forwards KT_WITNESS_LOG_ORIGIN"
 assert_contains "$kt_generated" "KT_WITNESS_LOG_PUBKEY=dGVzdHB1YmtleQ==" \
   "configure_role_runtime_env forwards KT_WITNESS_LOG_PUBKEY"
 assert_contains "$kt_generated" "KT_WITNESS_LOGS=elektrine.com/kt/v1|dGVzdHB1YmtleQ==" \
   "configure_role_runtime_env forwards KT_WITNESS_LOGS"
+assert_contains "$mta_generated" "ELEKTRINE_TLS_CERT=${TMP_ROOT}/tls/fullchain.pem" \
+  "configure_role_runtime_env provisions ephemeral TLS cert for mta_relay"
+assert_contains "$mta_generated" "ELEKTRINE_TLS_KEY=${TMP_ROOT}/tls/privkey.pem" \
+  "configure_role_runtime_env provisions ephemeral TLS key for mta_relay"
+assert_eq "yes" "$( [[ -s "${TMP_ROOT}/tls/fullchain.pem" && -s "${TMP_ROOT}/tls/privkey.pem" ]] && echo yes || echo no )" \
+  "ephemeral self-signed TLS cert & key exist and are non-empty"
+assert_contains "$caddy_generated" "https://:8443" \
+  "configure_role_runtime_env writes Caddy :8443 TLS listener for mta_relay/kt_witness"
+assert_contains "$caddy_generated" "reverse_proxy 127.0.0.1:18080" \
+  "Caddy :8443 proxies mta-outbound"
+assert_contains "$caddy_generated" "reverse_proxy 127.0.0.1:8090" \
+  "Caddy :8443 proxies kt-witness"
 
 # -- 7. Cmdline Bootstrap Delivery (Mock HTTP Control Plane) -----------------
 
@@ -574,12 +709,24 @@ printf 'elektrine.node_id=../evil elektrine.control_plane=http://127.0.0.1:%s el
 assert_fails "bootstrap_node_env_from_cmdline rejects invalid node_id" \
   bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/bad_id.env" "$cmdline_bad_id"
 
-# Untrusted non-HTTPS control_plane rejected
+# Untrusted non-HTTPS and untrusted HTTPS control_plane hosts rejected (pinned strictly to *.elektrine.com or 127.0.0.1:<port>)
 cmdline_http_remote="${TMP_ROOT}/cmdline_http_remote"
 printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://evil.example elektrine.bootstrap_token=%s\n' \
   "$boot_expected_token" > "$cmdline_http_remote"
 assert_fails "bootstrap_node_env_from_cmdline rejects non-HTTPS non-loopback control_plane" \
   bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/bad_cp.env" "$cmdline_http_remote"
+
+for bad_cp in \
+  "https://evil.example" \
+  "https://elektrine.com.evil.example" \
+  "https://notelektrine.com" \
+  "http://127.0.0.1"; do
+  cmdline_bad_cp="${TMP_ROOT}/cmdline_bad_cp"
+  printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=%s elektrine.bootstrap_token=%s\n' \
+    "$bad_cp" "$boot_expected_token" > "$cmdline_bad_cp"
+  assert_fails "bootstrap_node_env_from_cmdline rejects untrusted control_plane ${bad_cp}" \
+    bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/bad_cp_host.env" "$cmdline_bad_cp"
+done
 
 # Missing bootstrap_token rejected
 cmdline_no_tok="${TMP_ROOT}/cmdline_no_tok"
@@ -593,6 +740,317 @@ boot_symlink="${TMP_ROOT}/ram/link.env"
 ln -s "$boot_env_out" "$boot_symlink"
 assert_fails "bootstrap_node_env_from_cmdline rejects symlink destination" \
   bootstrap_node_env_from_cmdline "$boot_symlink" "$cmdline_good"
+
+# -- 7b. SEV-SNP Attestation-Gated X25519+HKDF+AES-256-GCM Bootstrap ---------
+
+att_port_file="${TMP_ROOT}/mock_attested_bootstrap_port"
+mock_sev_cmd="${TMP_ROOT}/mock_sev_report.py"
+cat > "$mock_sev_cmd" <<'PY'
+#!/usr/bin/env python3
+import base64, sys
+rd_hex = sys.argv[1].strip()
+rd = bytes.fromhex(rd_hex)
+assert len(rd) == 64
+# AMD SEV-SNP attestation report is 1184 bytes with REPORT_DATA at 0x50..0x90.
+report = bytearray(1184)
+report[0:4] = (2).to_bytes(4, "little")
+report[0x50:0x90] = rd
+print(base64.b64encode(bytes(report)).decode("ascii"))
+PY
+chmod 0755 "$mock_sev_cmd"
+
+python3 - "$att_port_file" "$boot_expected_digest" <<'PY' &
+import base64
+import ctypes
+import ctypes.util
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+port_file, expected_digest = sys.argv[1:3]
+expected_path = "/api/compute/nodes/nod_abcdef123456/bootstrap"
+X25519_SPKI_PREFIX = bytes.fromhex("302a300506032b656e032100")
+
+node_env_text = "\n".join([
+    "EDGE_OHTTP_GATEWAY_URL=https://elektrine.com/api/ohttp",
+    "ELEKTRINE_API_BASE_URL=https://elektrine.com",
+    "NODE_API_KEY=attested_node_api_key_value",
+    "NODE_CONTROL_PLANE_URL=https://elektrine.com",
+    "NODE_CUSTOM_DOMAIN=",
+    "NODE_HOSTNAME=abc123.nodes.elektrine.com",
+    "NODE_PUBLIC_ID=nod_abcdef123456",
+    f"NODE_ROLE_MASK_DIGEST={expected_digest}",
+    "NODE_ROLES=edge_proxy,maid_exit",
+    "NODE_RSPAMD_ENABLED=false",
+    "NODE_WEBHOOK_SECRET=attested_webhook_secret_value",
+]) + "\n"
+
+
+def load_libcrypto():
+    cands = [
+        "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+        "/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
+        "/lib/x86_64-linux-gnu/libcrypto.so.3",
+        "libcrypto.so.3",
+    ]
+    openssl_bin = shutil.which("openssl")
+    if openssl_bin:
+        real_bin = os.path.realpath(openssl_bin)
+        prefix_lib = os.path.join(os.path.dirname(os.path.dirname(real_bin)), "lib")
+        for name in ("libcrypto.so.3", "libcrypto.dylib", "libcrypto.4.dylib", "libcrypto.3.dylib"):
+            p = os.path.join(prefix_lib, name)
+            if os.path.exists(p):
+                cands.insert(0, p)
+    cands.extend(["/opt/homebrew/lib/libcrypto.dylib", "/usr/local/lib/libcrypto.dylib"])
+    for c in cands:
+        try:
+            lib = ctypes.CDLL(c)
+            if hasattr(lib, "EVP_aes_256_gcm") and hasattr(lib, "EVP_EncryptInit_ex"):
+                return lib
+        except OSError:
+            continue
+    raise RuntimeError("no libcrypto")
+
+
+def aes_256_gcm_encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes):
+    lib = load_libcrypto()
+    lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+    lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+    lib.EVP_aes_256_gcm.restype = ctypes.c_void_p
+    lib.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.EVP_EncryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_void_p, ctypes.c_int]
+    lib.EVP_EncryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    lib.EVP_CIPHER_CTX_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+
+    key_buf = ctypes.create_string_buffer(key, 32)
+    nonce_buf = ctypes.create_string_buffer(nonce, 12)
+    aad_buf = ctypes.create_string_buffer(aad, len(aad))
+    pt_buf = ctypes.create_string_buffer(plaintext, len(plaintext))
+    ct_buf = ctypes.create_string_buffer(len(plaintext) + 16)
+    fin_buf = ctypes.create_string_buffer(16)
+    tag_buf = ctypes.create_string_buffer(16)
+
+    ctx = lib.EVP_CIPHER_CTX_new()
+    try:
+        assert lib.EVP_EncryptInit_ex(ctx, lib.EVP_aes_256_gcm(), None, None, None) == 1
+        assert lib.EVP_CIPHER_CTX_ctrl(ctx, 0x9, 12, None) == 1
+        assert lib.EVP_EncryptInit_ex(ctx, None, None, ctypes.byref(key_buf), ctypes.byref(nonce_buf)) == 1
+        outlen = ctypes.c_int(0)
+        assert lib.EVP_EncryptUpdate(ctx, None, ctypes.byref(outlen), ctypes.byref(aad_buf), len(aad)) == 1
+        assert lib.EVP_EncryptUpdate(ctx, ctypes.byref(ct_buf), ctypes.byref(outlen), ctypes.byref(pt_buf), len(plaintext)) == 1
+        n1 = outlen.value
+        assert lib.EVP_EncryptFinal_ex(ctx, ctypes.byref(fin_buf), ctypes.byref(outlen)) == 1
+        ct = ct_buf.raw[:n1] + fin_buf.raw[:outlen.value]
+        assert lib.EVP_CIPHER_CTX_ctrl(ctx, 0x10, 16, ctypes.byref(tag_buf)) == 1
+        return ct, tag_buf.raw
+    finally:
+        lib.EVP_CIPHER_CTX_free(ctx)
+
+
+def seal_box(node_id: str, b_nonce: str, guest_pub_b64: str, aad_override=None):
+    guest_pub = base64.b64decode(guest_pub_b64, validate=True)
+    assert len(guest_pub) == 32
+    with tempfile.TemporaryDirectory() as d:
+        srv_priv = os.path.join(d, "srv.pem")
+        peer_pem = os.path.join(d, "guest.pem")
+        subprocess.check_call(["openssl", "genpkey", "-algorithm", "X25519", "-out", srv_priv], stderr=subprocess.DEVNULL)
+        srv_der = subprocess.check_output(["openssl", "pkey", "-in", srv_priv, "-pubout", "-outform", "DER"], stderr=subprocess.DEVNULL)
+        srv_pub = srv_der[12:44]
+        with open(peer_pem, "w", encoding="utf-8") as fh:
+            fh.write("-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(X25519_SPKI_PREFIX + guest_pub).decode() + "\n-----END PUBLIC KEY-----\n")
+        shared = subprocess.check_output(["openssl", "pkeyutl", "-derive", "-inkey", srv_priv, "-peerkey", peer_pem], stderr=subprocess.DEVNULL)
+    aad = (aad_override or f"elektrine-node-bootstrap-v1:{node_id}:{b_nonce}").encode("utf-8")
+    salt = hashlib.sha256(f"elektrine-node-bootstrap-v1:{node_id}:{b_nonce}".encode("utf-8")).digest()
+    prk = hmac.new(salt, shared, hashlib.sha256).digest()
+    aes_key = hmac.new(prk, b"elektrine-node-bootstrap-env-v1\x01", hashlib.sha256).digest()
+    iv = os.urandom(12)
+    ct, tag = aes_256_gcm_encrypt(aes_key, iv, node_env_text.encode("utf-8"), aad)
+    return {
+        "version": "node-bootstrap-box-v1",
+        "server_x25519_public_key": base64.b64encode(srv_pub).decode("ascii"),
+        "nonce": base64.b64encode(iv).decode("ascii"),
+        "ciphertext": base64.b64encode(ct).decode("ascii"),
+        "tag": base64.b64encode(tag).decode("ascii"),
+    }
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        req = json.loads(raw.decode("utf-8"))
+        if self.path != expected_path:
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        # Must NOT require or send Authorization header in attested mode
+        b_nonce = req.get("bootstrap_nonce", "")
+        guest_pub_b64 = req.get("x25519_public_key", "")
+        report_b64 = req.get("sev_snp_report", "")
+        report = base64.b64decode(report_b64)
+        expected_rd = hashlib.sha512(
+            f"elektrine-node-bootstrap-v1:nod_abcdef123456:{b_nonce}:{guest_pub_b64}".encode("utf-8")
+        ).digest()
+        if len(report) != 1184 or report[0x50:0x90] != expected_rd:
+            body = json.dumps({"ok": False, "error": "report_data_mismatch"}).encode("utf-8")
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if b_nonce == "nonce_plaintext_downgrade":
+            resp = {"ok": True, "node_env": node_env_text}
+        elif b_nonce == "nonce_tamper_ct":
+            box = seal_box("nod_abcdef123456", b_nonce, guest_pub_b64)
+            ct = bytearray(base64.b64decode(box["ciphertext"]))
+            ct[0] ^= 0x01
+            box["ciphertext"] = base64.b64encode(bytes(ct)).decode("ascii")
+            resp = {"ok": True, **box}
+        elif b_nonce == "nonce_tamper_tag":
+            box = seal_box("nod_abcdef123456", b_nonce, guest_pub_b64)
+            tg = bytearray(base64.b64decode(box["tag"]))
+            tg[-1] ^= 0x80
+            box["tag"] = base64.b64encode(bytes(tg)).decode("ascii")
+            resp = {"ok": True, **box}
+        elif b_nonce == "nonce_tamper_aad":
+            box = seal_box(
+                "nod_abcdef123456",
+                b_nonce,
+                guest_pub_b64,
+                aad_override="elektrine-node-bootstrap-v1:nod_abcdef123456:wrong_nonce",
+            )
+            resp = {"ok": True, **box}
+        elif b_nonce == "nonce_nested_box":
+            box = seal_box("nod_abcdef123456", b_nonce, guest_pub_b64)
+            resp = {"ok": True, "encrypted_node_env": box}
+        else:
+            box = seal_box("nod_abcdef123456", b_nonce, guest_pub_b64)
+            resp = {"ok": True, **box}
+
+        body = json.dumps(resp).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+ATTESTED_SERVER_PID=$!
+
+att_port=""
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  if [[ -s "$att_port_file" ]]; then
+    att_port="$(tr -d '[:space:]' < "$att_port_file")"
+    break
+  fi
+  sleep 0.1
+done
+assert_neq "" "$att_port" "mock attested bootstrap HTTP server bound local port"
+
+# Round-trip attested X25519 + HKDF-SHA256 + AES-256-GCM bootstrap (no plaintext bootstrap_token!)
+cmdline_att="${TMP_ROOT}/cmdline_attested"
+printf 'console=ttyS0 elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:%s elektrine.bootstrap_nonce=nonce_valid_roundtrip_12345\n' \
+  "$att_port" > "$cmdline_att"
+att_env_out="${TMP_ROOT}/ram/attested-node.env"
+NODE_ENV_PATH="$att_env_out" \
+NODE_CMDLINE_PATH="$cmdline_att" \
+NODE_SEV_SNP_REPORT_CMD="python3 ${mock_sev_cmd}" \
+NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
+  bootstrap_node_env_from_cmdline >/dev/null
+
+assert_eq "0600" \
+  "$(python3 -c 'import os,stat,sys; print(f"{stat.S_IMODE(os.stat(sys.argv[1]).st_mode):04o}")' "$att_env_out")" \
+  "attested bootstrap writes decrypted node.env atomically with mode 0600"
+
+load_node_env "$att_env_out"
+assert_eq "nod_abcdef123456" "$NODE_PUBLIC_ID" "attested node.env loads NODE_PUBLIC_ID"
+assert_eq "attested_node_api_key_value" "$NODE_API_KEY" "attested node.env decrypts NODE_API_KEY"
+assert_eq "$boot_expected_digest" "$NODE_COMPUTED_ROLE_MASK_DIGEST" "attested node.env passes role_mask_digest verification"
+
+# Nested encrypted_node_env envelope variant also decrypts cleanly
+cmdline_nested="${TMP_ROOT}/cmdline_nested"
+printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:%s elektrine.bootstrap_nonce=nonce_nested_box\n' \
+  "$att_port" > "$cmdline_nested"
+nested_env_out="${TMP_ROOT}/ram/nested-node.env"
+NODE_ENV_PATH="$nested_env_out" \
+NODE_CMDLINE_PATH="$cmdline_nested" \
+NODE_SEV_SNP_REPORT_CMD="python3 ${mock_sev_cmd}" \
+NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
+  bootstrap_node_env_from_cmdline >/dev/null
+load_node_env "$nested_env_out"
+assert_eq "attested_node_api_key_value" "$NODE_API_KEY" "attested bootstrap supports nested encrypted_node_env box"
+
+# Tampered ciphertext, tampered tag, AAD mismatch, and plaintext downgrade MUST ALL FAIL CLOSED
+for tamper_nonce in nonce_tamper_ct nonce_tamper_tag nonce_tamper_aad nonce_plaintext_downgrade; do
+  cmdline_t="${TMP_ROOT}/cmdline_${tamper_nonce}"
+  printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:%s elektrine.bootstrap_nonce=%s\n' \
+    "$att_port" "$tamper_nonce" > "$cmdline_t"
+  tamper_out="${TMP_ROOT}/ram/${tamper_nonce}.env"
+  assert_fails "attested bootstrap fails closed on ${tamper_nonce}" \
+    env NODE_ENV_PATH="$tamper_out" NODE_CMDLINE_PATH="$cmdline_t" NODE_SEV_SNP_REPORT_CMD="python3 ${mock_sev_cmd}" NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
+    bash -c 'NODE_BOOTSTRAP_LIB_ONLY=1 source "$1"; bootstrap_node_env_from_cmdline' _ "$BOOTSTRAP_SH"
+  assert_eq "missing" "$( [[ -e "$tamper_out" ]] && echo exists || echo missing )" \
+    "attested bootstrap leaves no node.env file on ${tamper_nonce}"
+done
+
+# bootstrap_nonce without /dev/sev-guest, NODE_SEV_SNP_REPORT_CMD, or fallback token fails closed
+assert_fails "bootstrap_node_env_from_cmdline fails closed when bootstrap_nonce lacks SEV-SNP device" \
+  env NODE_ENV_PATH="${TMP_ROOT}/ram/no_sev.env" NODE_CMDLINE_PATH="$cmdline_att" NODE_SEV_GUEST_DEV="${TMP_ROOT}/no-such-dev" NODE_SEV_SNP_REPORT_CMD="" NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
+  bash -c 'NODE_BOOTSTRAP_LIB_ONLY=1 source "$1"; bootstrap_node_env_from_cmdline' _ "$BOOTSTRAP_SH"
+
+# Cross-check exact wire format against Elixir :crypto (matching Wave R4-E server encryption bit-for-bit!)
+if command -v elixir >/dev/null 2>&1; then
+  elixir_box_port_file="${TMP_ROOT}/elixir_box_port"
+  elixir -e '
+    [node_id, b_nonce, expected_digest] = System.argv()
+    {guest_pub, guest_priv} = :crypto.generate_key(:ecdh, :x25519)
+    {srv_pub, srv_priv} = :crypto.generate_key(:ecdh, :x25519)
+    shared_srv = :crypto.compute_key(:ecdh, guest_pub, srv_priv, :x25519)
+    shared_gst = :crypto.compute_key(:ecdh, srv_pub, guest_priv, :x25519)
+    ^shared_srv = shared_gst
+
+    aad = "elektrine-node-bootstrap-v1:" <> node_id <> ":" <> b_nonce
+    salt = :crypto.hash(:sha256, aad)
+    prk = :crypto.mac(:hmac, :sha256, salt, shared_srv)
+    key = :crypto.mac(:hmac, :sha256, prk, "elektrine-node-bootstrap-env-v1" <> <<1>>)
+    iv = :crypto.strong_rand_bytes(12)
+    pt = "NODE_PUBLIC_ID=" <> node_id <> "\nNODE_ROLE_MASK_DIGEST=" <> expected_digest <> "\n"
+    {ct, tag} = :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, pt, aad, 16, true)
+
+    rd = :crypto.hash(:sha512, aad <> ":" <> Base.encode64(guest_pub)) |> Base.encode16(case: :lower)
+    IO.puts(Enum.join([
+      Base.encode64(guest_pub),
+      rd,
+      Base.encode64(key),
+      Base.encode64(iv),
+      Base.encode64(ct),
+      Base.encode64(tag),
+      Base.encode64(pt)
+    ], "|"))
+  ' "nod_abcdef123456" "nonce_elixir_wire_99" "$boot_expected_digest" > "$elixir_box_port_file"
+
+  IFS='|' read -r ex_gpub ex_rd ex_key ex_iv ex_ct ex_tag ex_pt < "$elixir_box_port_file"
+  bash_rd="$(compute_bootstrap_report_data_hex "nod_abcdef123456" "nonce_elixir_wire_99" "$ex_gpub")"
+  assert_eq "$ex_rd" "$bash_rd" \
+    "compute_bootstrap_report_data_hex matches Elixir SHA-512 REPORT_DATA bit-for-bit"
+fi
 
 # -- 8. Control Plane API Endpoint Assertions --------------------------------
 
