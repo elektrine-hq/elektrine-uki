@@ -719,18 +719,19 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         self.assertIn("elektrine-sealed-secrets.bin", mount_sh)
         self.assertIn("elektrine-kt-witness-state.bin", mount_sh)
 
-        # Hardening invariants: noexec /mnt/uki, nosuid/nodev /run, no unrestricted GRE,
+        # Hardening invariants: noexec /mnt/uki and /run, no unrestricted GRE,
         # Monarch loopback disabled, KT witness mlock/state sealing/nft guard, no journal+console on caddy/node-bootstrap.
         for extra_token in [
             "size=50%,mode=0700,noexec,nosuid,nodev tmpfs /mnt/uki",
-            "size=256m,mode=0755,nosuid,nodev tmpfs /newroot/run",
+            "size=256m,mode=0755,noexec,nosuid,nodev tmpfs /newroot/run",
             "Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1",
             "Environment=ELEKTRINE_REQUIRE_SECRETMEM=1",
             "Environment=EDGE_MASQUE_LISTEN_ADDR=0.0.0.0:8444",
             "CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN",
             "AmbientCapabilities=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN",
             "set masque_udp_ports { type inet_service; }",
-            "DNS=9.9.9.9#dns.quad9.net 1.1.1.1#cloudflare-dns.com",
+            "DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net",
+            "FallbackDNS=2620:fe::fe#dns.quad9.net 194.242.2.2#dns.mullvad.net",
             "DNSOverTLS=yes",
             "DNSSEC=allow-downgrade",
             "Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53",
@@ -742,6 +743,19 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "respond @internal_edge 403",
         ]:
             self.assertIn(extra_token, build_src, msg=f"missing hardening token {extra_token!r}")
+
+        for forbidden_runtime in [
+            "cloudflare-dns.com",
+            "1.1.1.1",
+            "1.0.0.1",
+            'source "$ENV_FILE"',
+            'source "$CONF"',
+        ]:
+            self.assertNotIn(
+                forbidden_runtime,
+                build_src,
+                msg=f"forbidden token {forbidden_runtime!r} found in build-rootfs.sh",
+            )
 
         verify_src = (SCRIPTS_DIR / "verify_uki_manifest.py").read_text(encoding="utf-8")
         node_section = verify_src.split('elif manifest.get("profile") == "node":', 1)[1]

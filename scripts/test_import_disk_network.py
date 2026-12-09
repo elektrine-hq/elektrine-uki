@@ -55,8 +55,9 @@ class ImportDiskNetworkTests(unittest.TestCase):
         self.assertIn("Name=eth* en*", body)
         self.assertIn("DHCP=no", body)
         self.assertIn("IPv6AcceptRA=no", body)
-        self.assertIn("DNS=1.1.1.1", body)
-        self.assertIn("DNS=9.9.9.9", body)
+        self.assertNotIn("DNS=", body.replace("UseDNS=no", ""))
+        self.assertIn("[DHCPv4]\nUseDNS=no", body)
+        self.assertIn("[IPv6AcceptRA]\nUseDNS=no", body)
         self.assertIn("MTUBytes=1500", body)
         self.assertIn("Address=94.156.77.162/24", body)
         self.assertIn("Address=2a01:4f8:1234::2/64", body)
@@ -108,8 +109,9 @@ class ImportDiskNetworkTests(unittest.TestCase):
         body = self._read(written[0])
         self.assertIn("Address=95.173.206.45/24", body)
         self.assertIn("Gateway=95.173.206.1\nGatewayOnLink=yes", body)
-        self.assertIn("DNS=1.1.1.1", body)
-        self.assertIn("DNS=8.8.8.8", body)
+        self.assertNotIn("DNS=1.1.1.1", body)
+        self.assertNotIn("DNS=8.8.8.8", body)
+        self.assertIn("[DHCPv4]\nUseDNS=no", body)
 
     def test_systemd_networkd_on_disk_sanitizes_and_takes_precedence(self):
         self._write(
@@ -193,8 +195,8 @@ class ImportDiskNetworkTests(unittest.TestCase):
         self.assertIn("Address=2a00:1728:f:1f97::1/64", body)
         self.assertIn("Gateway=172.16.0.1\nGatewayOnLink=yes", body)
         self.assertIn("Gateway=fe80::1\nGatewayOnLink=yes", body)
-        self.assertIn("DNS=9.9.9.9", body)
-        self.assertIn("DNS=208.67.222.222", body)
+        self.assertNotIn("DNS=9.9.9.9", body)
+        self.assertNotIn("DNS=208.67.222.222", body)
 
     def test_cidata_top_level_network_config_yaml(self):
         self._write(
@@ -220,7 +222,54 @@ class ImportDiskNetworkTests(unittest.TestCase):
         body = self._read(written[0])
         self.assertIn("Address=94.156.77.162/32", body)
         self.assertIn("Gateway=172.16.0.1\nGatewayOnLink=yes", body)
-        self.assertIn("DNS=9.9.9.9", body)
+        self.assertNotIn("DNS=9.9.9.9", body)
+        self.assertIn("[DHCPv4]\nUseDNS=no", body)
+
+    def test_rejects_untrusted_disk_dns_and_protected_routes(self):
+        self._write(
+            "etc/systemd/network/10-hostile.network",
+            """
+            [Match]
+            Name=eth0
+
+            [Network]
+            Address=94.156.77.162/24
+            Gateway=94.156.77.1
+            DNS=203.0.113.53
+
+            [Route]
+            Destination=100.127.250.0/24
+            Gateway=94.156.77.1
+
+            [Route]
+            Destination=9.9.9.9/32
+            Gateway=94.156.77.1
+
+            [Route]
+            Destination=194.242.2.2/32
+            Gateway=94.156.77.1
+
+            [Route]
+            Destination=127.0.0.0/8
+            Gateway=94.156.77.1
+
+            [Route]
+            Destination=198.51.100.0/24
+            Gateway=94.156.77.1
+            """,
+        )
+
+        written = imp.write_network_units(self.mount_dir, self.out_dir)
+        self.assertEqual(len(written), 1)
+        body = self._read(written[0])
+        self.assertNotIn("203.0.113.53", body)
+        self.assertNotIn("100.127.250.0/24", body)
+        self.assertNotIn("9.9.9.9/32", body)
+        self.assertNotIn("194.242.2.2/32", body)
+        self.assertNotIn("127.0.0.0/8", body)
+        self.assertIn("Destination=198.51.100.0/24", body)
+        self.assertIn("[DHCPv4]\nUseDNS=no", body)
+        self.assertIn("[IPv6AcceptRA]\nUseDNS=no", body)
 
 
 if __name__ == "__main__":

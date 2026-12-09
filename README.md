@@ -97,8 +97,11 @@ scripts/deploy/roll_uki.sh --host edges --push
 ```
 
 Because `uki-seal` binds disk secrets to `GUEST_POLICY | MEASUREMENT | TCB_VERSION`,
-`roll_uki.sh` streams secrets from `pass` over SSH stdin (never writing them to
-local disk or argv), preserves Monarch 2-of-3 quorum and active edge traffic by
-rolling one host at a time, and hybrid-signs only
+`roll_uki.sh` streams secrets from `pass` over SSH stdin (using pinned staging
+SSH host keys from `pass` at `elektrine/hosts/<host>/ssh-host-key` when
+present, never writing secrets to local disk or argv), signs short-lived
+`node_id`-bound bootstrap manifests, preserves Monarch 2-of-3 quorum and active
+edge traffic by rolling one host at a time, prunes superseded pins for the
+rolled profile(s), and hybrid-signs only
 `apps/elektrine/priv/security/uki_measurements.json` via
 `scripts/release/sign_canary.sh --uki-only`.

@@ -13,6 +13,22 @@ IFACE_NAME_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,15}$")
 MAC_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 VIRTUAL_PREFIXES = ("wg", "wt", "docker", "br-", "veth", "virbr", "tun", "tap")
 IGNORED_IFUPDOWN_KEYS = frozenset({"pre-up", "up", "post-up", "pre-down", "down", "post-down"})
+PROTECTED_ROUTE_NETWORKS = (
+    # WireGuard CGNAT mesh — unmeasured disk routes must never hijack mesh traffic.
+    ipaddress.ip_network("100.64.0.0/10"),
+    # Loopback and link-local ranges.
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+    # Baked measured DoT resolvers (Quad9 + Mullvad) — disk routes must not redirect DoT.
+    ipaddress.ip_network("9.9.9.9/32"),
+    ipaddress.ip_network("149.112.112.112/32"),
+    ipaddress.ip_network("2620:fe::fe/128"),
+    ipaddress.ip_network("2620:fe::9/128"),
+    ipaddress.ip_network("194.242.2.2/32"),
+    ipaddress.ip_network("2a07:e340::2/128"),
+)
 
 
 @dataclass
@@ -186,6 +202,19 @@ def add_gateway(cfg: InterfaceConfig, gw: str, on_link: bool = False) -> None:
     cfg.gateways.append((ip, on_link))
 
 
+def is_protected_route_destination(net_str: str) -> bool:
+    try:
+        target = ipaddress.ip_network(net_str, strict=False)
+    except ValueError:
+        return True
+    if target.prefixlen == 0:
+        return False
+    return any(
+        target.version == protected.version and target.overlaps(protected)
+        for protected in PROTECTED_ROUTE_NETWORKS
+    )
+
+
 def add_route(cfg: InterfaceConfig, dest: str | None, gw: str, on_link: bool = False) -> None:
     gw_ip = validate_ip(gw)
     if not gw_ip:
@@ -194,19 +223,17 @@ def add_route(cfg: InterfaceConfig, dest: str | None, gw: str, on_link: bool = F
         add_gateway(cfg, gw_ip, on_link=on_link)
         return
     net = validate_network(dest)
-    if not net:
+    if not net or is_protected_route_destination(net):
         return
     route = RouteSpec(gateway=gw_ip, destination=net, on_link=on_link)
     if route not in cfg.routes:
         cfg.routes.append(route)
 
 
-def add_dns(cfg: InterfaceConfig, values: list[str] | str) -> None:
-    items = values.split() if isinstance(values, str) else values
-    for raw in items:
-        ip = validate_ip(str(raw))
-        if ip and ip not in cfg.dns:
-            cfg.dns.append(ip)
+def add_dns(_cfg: InterfaceConfig, _values: list[str] | str) -> None:
+    # Unmeasured host disks must never inject DNS resolvers; systemd-resolved uses
+    # the measured DoT config in /etc/systemd/resolved.conf.d/elektrine-dot.conf.
+    return None
 
 
 def parse_systemd_network_files(mount_dir: str) -> list[InterfaceConfig]:
@@ -675,10 +702,10 @@ def render_network_unit(cfg: InterfaceConfig, single_iface: bool) -> str:
     elif not cfg.dhcp6 and any(ipaddress.ip_interface(a).version == 6 for a in cfg.addresses):
         lines.append("IPv6AcceptRA=no")
 
-    for dns in cfg.dns:
-        lines.append(f"DNS={dns}")
     if cfg.mtu is not None:
         lines.append(f"MTUBytes={cfg.mtu}")
+
+    lines.extend(["", "[DHCPv4]", "UseDNS=no", "", "[IPv6AcceptRA]", "UseDNS=no"])
 
     for addr in cfg.addresses:
         lines.append("")

@@ -287,8 +287,8 @@ install -m 0644 "${REPO_SRC}/deploy/infra/templates/no-coredump-limits.conf" "${
 printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=32M\n' > "${ROOTFS}/etc/systemd/journald.conf.d/elektrine-maid-ram-only.conf"
 cat > "${ROOTFS}/etc/systemd/resolved.conf.d/elektrine-dot.conf" <<'EOF'
 [Resolve]
-DNS=9.9.9.9#dns.quad9.net 1.1.1.1#cloudflare-dns.com
-FallbackDNS=149.112.112.112#dns.quad9.net 1.0.0.1#cloudflare-dns.com
+DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net
+FallbackDNS=2620:fe::fe#dns.quad9.net 194.242.2.2#dns.mullvad.net
 Domains=~.
 DNSOverTLS=yes
 DNSSEC=allow-downgrade
@@ -788,9 +788,27 @@ ACTION="${1:?missing action (add|remove)}"
 FQDN="${2:?missing fqdn}"
 VALUE="${3:?missing value}"
 ENV_FILE="${EDGE_ENV_FILE:-/etc/elektrine-edge/env}"
-[[ -f "$ENV_FILE" ]] || { echo "missing ${ENV_FILE}" >&2; exit 1; }
-# shellcheck source=/dev/null
-source "$ENV_FILE"
+[[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]] || { echo "missing ${ENV_FILE}" >&2; exit 1; }
+
+EDGE_CONTROL_PLANE_URL=""
+EDGE_SITE_TOKEN=""
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%$'\r'}"
+  case "$line" in
+    EDGE_CONTROL_PLANE_URL=*)
+      val="${line#EDGE_CONTROL_PLANE_URL=}"
+      val="${val#\"}" ; val="${val%\"}"
+      val="${val#\'}" ; val="${val%\'}"
+      EDGE_CONTROL_PLANE_URL="$val"
+      ;;
+    EDGE_SITE_TOKEN=*)
+      val="${line#EDGE_SITE_TOKEN=}"
+      val="${val#\"}" ; val="${val%\"}"
+      val="${val#\'}" ; val="${val%\'}"
+      EDGE_SITE_TOKEN="$val"
+      ;;
+  esac
+done < "$ENV_FILE"
 : "${EDGE_CONTROL_PLANE_URL:?EDGE_CONTROL_PLANE_URL missing}"
 : "${EDGE_SITE_TOKEN:?EDGE_SITE_TOKEN missing}"
 
@@ -822,11 +840,46 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 CONF="/etc/elektrine-edge/ingress.env"
-[[ -f "$CONF" ]] || exit 0
-# shellcheck source=/dev/null
-source "$CONF"
+[[ -f "$CONF" && ! -L "$CONF" ]] || exit 0
+
+INGRESS_GRE_IFACE=""
+INGRESS_LOCAL_PUBLIC_IP=""
+INGRESS_REMOTE_PUBLIC_IP=""
+INGRESS_GRE_MTU=""
+INGRESS_TUNNEL_CIDR=""
+INGRESS_PEER_TUNNEL_IP=""
+INGRESS_LOCAL_TUNNEL_IP=""
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%$'\r'}"
+  case "$line" in
+    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_TUNNEL_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*)
+      key="${line%%=*}"
+      val="${line#*=}"
+      val="${val#\"}" ; val="${val%\"}"
+      val="${val#\'}" ; val="${val%\'}"
+      case "$key" in
+        INGRESS_GRE_IFACE) INGRESS_GRE_IFACE="$val" ;;
+        INGRESS_LOCAL_PUBLIC_IP) INGRESS_LOCAL_PUBLIC_IP="$val" ;;
+        INGRESS_REMOTE_PUBLIC_IP) INGRESS_REMOTE_PUBLIC_IP="$val" ;;
+        INGRESS_GRE_MTU) INGRESS_GRE_MTU="$val" ;;
+        INGRESS_TUNNEL_CIDR) INGRESS_TUNNEL_CIDR="$val" ;;
+        INGRESS_PEER_TUNNEL_IP) INGRESS_PEER_TUNNEL_IP="$val" ;;
+        INGRESS_LOCAL_TUNNEL_IP) INGRESS_LOCAL_TUNNEL_IP="$val" ;;
+      esac
+      ;;
+  esac
+done < "$CONF"
+
 TUN_NAME="${INGRESS_GRE_IFACE:-gre-edge0}"
+[[ "$TUN_NAME" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || { echo "invalid INGRESS_GRE_IFACE" >&2; exit 1; }
+MTU="${INGRESS_GRE_MTU:-1476}"
+[[ "$MTU" =~ ^[0-9]{3,4}$ ]] && (( MTU >= 576 && MTU <= 9000 )) || { echo "invalid INGRESS_GRE_MTU" >&2; exit 1; }
+ip_re='^([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)$'
+cidr_re='^([0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}|[0-9a-fA-F:]+/[0-9]{1,3})$'
+
 if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]; then
+  [[ "$INGRESS_LOCAL_PUBLIC_IP" =~ $ip_re ]] || { echo "invalid INGRESS_LOCAL_PUBLIC_IP" >&2; exit 1; }
+  [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ $ip_re ]] || { echo "invalid INGRESS_REMOTE_PUBLIC_IP" >&2; exit 1; }
   if [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
     nft insert rule inet elektrine_guard public_input ip saddr "$INGRESS_REMOTE_PUBLIC_IP" ip protocol gre accept 2>/dev/null || true
   elif [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9a-fA-F:]+$ ]]; then
@@ -834,13 +887,18 @@ if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]
   fi
   ip tunnel del "$TUN_NAME" 2>/dev/null || true
   ip tunnel add "$TUN_NAME" mode gre local "$INGRESS_LOCAL_PUBLIC_IP" remote "$INGRESS_REMOTE_PUBLIC_IP" ttl 255
-  ip link set "$TUN_NAME" mtu "${INGRESS_GRE_MTU:-1476}" up
+  ip link set "$TUN_NAME" mtu "$MTU" up
   if [[ -n "${INGRESS_TUNNEL_CIDR:-}" ]]; then
+    [[ "$INGRESS_TUNNEL_CIDR" =~ $cidr_re ]] || { echo "invalid INGRESS_TUNNEL_CIDR" >&2; exit 1; }
     ip addr add "$INGRESS_TUNNEL_CIDR" dev "$TUN_NAME"
   fi
   if [[ -n "${INGRESS_PEER_TUNNEL_IP:-}" ]]; then
+    [[ "$INGRESS_PEER_TUNNEL_IP" =~ $ip_re ]] || { echo "invalid INGRESS_PEER_TUNNEL_IP" >&2; exit 1; }
     ip route replace default via "$INGRESS_PEER_TUNNEL_IP" dev "$TUN_NAME" table 200
-    ip rule add from "${INGRESS_LOCAL_TUNNEL_IP:-}" table 200 priority 100 2>/dev/null || true
+    if [[ -n "${INGRESS_LOCAL_TUNNEL_IP:-}" ]]; then
+      [[ "$INGRESS_LOCAL_TUNNEL_IP" =~ $ip_re ]] || { echo "invalid INGRESS_LOCAL_TUNNEL_IP" >&2; exit 1; }
+      ip rule add from "$INGRESS_LOCAL_TUNNEL_IP" table 200 priority 100 2>/dev/null || true
+    fi
   fi
 fi
 EOF
@@ -1976,7 +2034,7 @@ for dir in etc opt var; do
     "/newroot/${dir}"
 done
 mount -t tmpfs -o size=64m,mode=1777,noexec,nosuid,nodev tmpfs /newroot/tmp
-mount -t tmpfs -o size=256m,mode=0755,nosuid,nodev tmpfs /newroot/run
+mount -t tmpfs -o size=256m,mode=0755,noexec,nosuid,nodev tmpfs /newroot/run
 
 mount --move /dev /newroot/dev
 mount --move /proc /newroot/proc
