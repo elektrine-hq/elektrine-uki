@@ -1259,6 +1259,21 @@ assert_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "/api/v1/blind/*
 assert_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "/status" \
   "monarch_oracle+mta_relay proxies /status to 127.0.0.1:18081"
 
+# 9h. build_heartbeat_payload reports external NIC rx_bytes/tx_bytes and excludes virtual interfaces
+fake_net_dir="${TMP_ROOT}/fake_sys_net"
+mkdir -p "${fake_net_dir}/ens18/statistics" "${fake_net_dir}/lo/statistics" "${fake_net_dir}/wg0/statistics"
+printf '123456789\n' > "${fake_net_dir}/ens18/statistics/rx_bytes"
+printf '987654321\n' > "${fake_net_dir}/ens18/statistics/tx_bytes"
+printf '999999999\n' > "${fake_net_dir}/lo/statistics/rx_bytes"
+printf '999999999\n' > "${fake_net_dir}/lo/statistics/tx_bytes"
+printf '555555555\n' > "${fake_net_dir}/wg0/statistics/rx_bytes"
+printf '555555555\n' > "${fake_net_dir}/wg0/statistics/tx_bytes"
+hb_bw_json="$(NODE_SYS_CLASS_NET="$fake_net_dir" build_heartbeat_payload "maid_exit")"
+assert_contains "$hb_bw_json" '"rx_bytes": 123456789' \
+  "build_heartbeat_payload includes external NIC rx_bytes and skips lo/wg0"
+assert_contains "$hb_bw_json" '"tx_bytes": 987654321' \
+  "build_heartbeat_payload includes external NIC tx_bytes and skips lo/wg0"
+
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
   exit 1

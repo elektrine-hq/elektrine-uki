@@ -1338,15 +1338,46 @@ build_heartbeat_payload() {
   NODE_HB_ONION="$onion_address" \
   NODE_HB_ECH="$ech_cfg" \
   NODE_HB_OHTTP="$ohttp_cfg" \
+  NODE_HB_NET_DIR="${NODE_SYS_CLASS_NET:-/sys/class/net}" \
   python3 - <<'PY'
 import json
 import os
 import re
 
+def read_external_nic_bytes(net_dir):
+    rx_total = 0
+    tx_total = 0
+    found = False
+    skip_prefixes = ("lo", "wg", "tun", "tap", "veth", "docker", "br-", "virbr", "tailscale", "wt", "sit", "gre")
+    if not os.path.isdir(net_dir):
+        return None, None
+    for iface in sorted(os.listdir(net_dir)):
+        if iface == "lo" or iface.startswith(skip_prefixes):
+            continue
+        stats_dir = os.path.join(net_dir, iface, "statistics")
+        rx_path = os.path.join(stats_dir, "rx_bytes")
+        tx_path = os.path.join(stats_dir, "tx_bytes")
+        try:
+            with open(rx_path, "r", encoding="utf-8") as f:
+                rx = int(f.read().strip())
+            with open(tx_path, "r", encoding="utf-8") as f:
+                tx = int(f.read().strip())
+            if rx >= 0 and tx >= 0:
+                rx_total += rx
+                tx_total += tx
+                found = True
+        except Exception:
+            continue
+    return (rx_total, tx_total) if found else (None, None)
+
 metrics = {
     "roles": os.environ["NODE_HB_ROLES"],
     "uptime_secs": int(os.environ.get("NODE_HB_UPTIME") or 0),
 }
+rx_bytes, tx_bytes = read_external_nic_bytes(os.environ.get("NODE_HB_NET_DIR", "/sys/class/net"))
+if rx_bytes is not None and tx_bytes is not None:
+    metrics["rx_bytes"] = rx_bytes
+    metrics["tx_bytes"] = tx_bytes
 digest = os.environ.get("NODE_HB_DIGEST", "").strip().lower()
 if re.fullmatch(r"[0-9a-f]{64}", digest):
     metrics["role_mask_digest"] = digest
