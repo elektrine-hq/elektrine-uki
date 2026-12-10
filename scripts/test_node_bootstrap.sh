@@ -1256,8 +1256,10 @@ NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
   configure_role_runtime_env
 assert_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "/api/v1/blind/*" \
   "monarch_oracle+mta_relay proxies /api/v1/blind/* to 127.0.0.1:18081"
-assert_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "/status" \
-  "monarch_oracle+mta_relay proxies /status to 127.0.0.1:18081"
+assert_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "/monarch/status" \
+  "monarch_oracle+mta_relay exposes Monarch status at /monarch/status without shadowing MTA /status"
+assert_not_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "@monarch_paths path /oracle /oracle/* /v1/oracle/* /status" \
+  "monarch_oracle+mta_relay preserves /status for mta-outbound"
 
 # 9h. build_heartbeat_payload reports external NIC rx_bytes/tx_bytes and excludes virtual interfaces
 fake_net_dir="${TMP_ROOT}/fake_sys_net"

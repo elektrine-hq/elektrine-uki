@@ -2451,8 +2451,12 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
-  @monarch_paths path /oracle /oracle/* /v1/oracle/* /status /api/v1/blind/*
+  @monarch_paths path /oracle /oracle/* /v1/oracle/* /api/v1/blind/*
   handle @monarch_paths {
+    reverse_proxy 127.0.0.1:18081
+  }
+  handle /monarch/status {
+    rewrite * /status
     reverse_proxy 127.0.0.1:18081
   }
   handle {
@@ -2479,8 +2483,12 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
-  @monarch_paths path /oracle /oracle/* /v1/oracle/* /status /api/v1/blind/*
+  @monarch_paths path /oracle /oracle/* /v1/oracle/* /api/v1/blind/*
   handle @monarch_paths {
+    reverse_proxy 127.0.0.1:18081
+  }
+  handle /monarch/status {
+    rewrite * /status
     reverse_proxy 127.0.0.1:18081
   }
   handle {
