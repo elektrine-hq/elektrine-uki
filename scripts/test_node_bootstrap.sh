@@ -270,6 +270,23 @@ assert_contains "$nft_monarch" "tcp dport 853 accept" "node firewall permits out
 assert_contains "$nft_monarch" "tcp dport 25 counter drop" "monarch_oracle blocks TCP 25"
 assert_contains "$nft_monarch" "tcp dport 22 counter drop" "monarch_oracle blocks TCP 22"
 
+units_dns="$(resolve_role_units "dns_secondary" "false")"
+assert_contains "$units_dns" "elektrine-dns-mirror.service" "dns_secondary enables elektrine-dns-mirror.service"
+assert_not_contains "$units_dns" "elektrine-mta-inbound.service" "dns_secondary alone does not start mta-inbound"
+
+nft_dns="$(render_nftables_rules "dns_secondary")"
+assert_contains "$nft_dns" 'iifname "eth0" tcp dport { 53 } accept' "dns_secondary opens TCP 53"
+assert_contains "$nft_dns" 'iifname "eth0" udp dport { 53 } accept' "dns_secondary opens UDP 53"
+assert_contains "$nft_dns" "tcp dport 25 counter drop" "dns_secondary blocks TCP 25"
+
+units_entry="$(resolve_role_units "maid_entry" "false")"
+assert_contains "$units_entry" "elektrine-maid-agent.service" "maid_entry enables elektrine-maid-agent.service"
+
+nft_entry="$(render_nftables_rules "maid_entry")"
+assert_contains "$nft_entry" 'iifname "eth0" udp dport { 51820 } accept' "maid_entry opens UDP 51820"
+assert_contains "$nft_entry" 'iifname "wg*" oifname "wgt*" accept' "maid_entry forwards client wg* strictly into wgt* exit trunks"
+assert_not_contains "$nft_entry" 'iifname "wg*" oifname "eth0" accept' "maid_entry forbids direct open-web egress out eth0"
+
 # -- 5. Signed Attestation Metadata & SEV-SNP REPORT_DATA Binding ------------
 
 att_key="${TMP_ROOT}/attest-ed25519.pem"

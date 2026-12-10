@@ -97,7 +97,7 @@ COPY elektrine-mta/Cargo.toml elektrine-mta/Cargo.lock ./
 COPY elektrine-mta/crates/ ./crates/
 
 RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
- && cargo build --locked --release --bin elektrine-edge --bin monarch
+ && cargo build --locked --release --bin elektrine-edge --bin monarch --bin elektrine-dns-mirror
 
 FROM ${DEBIAN_IMAGE} AS uki-builder-base
 ARG SOURCE_DATE_EPOCH=0
@@ -139,6 +139,7 @@ COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness 
 FROM uki-builder-base AS uki-builder-edge
 COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
 COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch
+COPY --from=edge-builder /build/target/release/elektrine-dns-mirror /usr/local/bin/elektrine-dns-mirror
 COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness /usr/local/bin/kt-witness
 COPY --from=caddy-builder /out/caddy-v2 /usr/local/bin/caddy-v2
 
@@ -147,6 +148,7 @@ COPY --from=mta-builder /build/target/release/mta-inbound /usr/local/bin/mta-inb
 COPY --from=mta-builder /build/target/release/mta-outbound /usr/local/bin/mta-outbound
 COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
 COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch
+COPY --from=edge-builder /build/target/release/elektrine-dns-mirror /usr/local/bin/elektrine-dns-mirror
 COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness /usr/local/bin/kt-witness
 COPY --from=caddy-builder /out/caddy-v2 /usr/local/bin/caddy-v2
 COPY deploy/uki/scripts/elektrine-node-bootstrap.sh /usr/local/sbin/elektrine-node-bootstrap

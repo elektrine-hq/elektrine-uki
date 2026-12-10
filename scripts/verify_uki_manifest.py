@@ -53,6 +53,7 @@ def main() -> int:
     elif manifest.get("profile") == "node":
         for required in (
             "/usr/local/bin/elektrine-edge",
+            "/usr/local/bin/elektrine-dns-mirror",
             "/usr/local/bin/mta-inbound",
             "/usr/local/bin/mta-outbound",
             "/usr/local/bin/monarch",

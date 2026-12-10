@@ -9,6 +9,7 @@ WORK_DIR="${UKI_WORK_DIR:-/tmp/uki-build}"
 REPO_SRC="${UKI_REPO_SRC:-/src}"
 MAID_BIN="${UKI_MAID_BIN:-/usr/local/bin/maid-node}"
 EDGE_BIN="${UKI_EDGE_BIN:-/usr/local/bin/elektrine-edge}"
+DNS_MIRROR_BIN="${UKI_DNS_MIRROR_BIN:-/usr/local/bin/elektrine-dns-mirror}"
 CADDY_BIN="${UKI_CADDY_BIN:-/usr/local/bin/caddy-v2}"
 MTA_INBOUND_BIN="${UKI_MTA_INBOUND_BIN:-/usr/local/bin/mta-inbound}"
 MTA_OUTBOUND_BIN="${UKI_MTA_OUTBOUND_BIN:-/usr/local/bin/mta-outbound}"
@@ -1399,6 +1400,7 @@ EOF
 
     install -m 0755 "$MTA_INBOUND_BIN" "${ROOTFS}/usr/local/bin/mta-inbound"
     install -m 0755 "$MTA_OUTBOUND_BIN" "${ROOTFS}/usr/local/bin/mta-outbound"
+    install -m 0755 "$DNS_MIRROR_BIN" "${ROOTFS}/usr/local/bin/elektrine-dns-mirror"
     install -m 0755 "${REPO_SRC}/deploy/uki/scripts/elektrine-node-bootstrap.sh" "${ROOTFS}/usr/local/sbin/elektrine-node-bootstrap"
 
     for cfg_sub in local.d override.d; do
@@ -1675,6 +1677,47 @@ EnvironmentFile=-/run/elektrine/role-env/monarch.env
 EnvironmentFile=-/opt/elektrine-monarch/monarch.env
 EOF
 
+    mkdir -p "${ROOTFS}/etc/systemd/system/elektrine-edge.service.d"
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-edge.service.d/20-node.conf" <<'EOF'
+[Service]
+# Dedicated/co-op node UKIs must never pull Elektrine's platform wildcard TLS key.
+UnsetEnvironment=EDGE_PLATFORM_CERT_DIR
+EOF
+
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-dns-mirror.service" <<'EOF'
+[Unit]
+Description=Elektrine Grid Authoritative DNSSEC Mirror (RAM-only UKI)
+ConditionPathExists=/run/elektrine/node-role-mask.sha256
+After=network-online.target elektrine-node-bootstrap.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=10001
+Group=10001
+EnvironmentFile=-/run/elektrine/role-env/dns-mirror.env
+ExecStart=/usr/local/bin/elektrine-dns-mirror
+Restart=always
+RestartSec=3s
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_IPC_LOCK
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_IPC_LOCK
+NoNewPrivileges=true
+LimitMEMLOCK=infinity
+LimitCORE=0
+MemoryMax=128M
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
     cat > "${ROOTFS}/etc/systemd/system/elektrine-node-bootstrap.service" <<'EOF'
 [Unit]
 Description=Elektrine Dedicated Node Role-Mask Verifier, Firewall, and SEV-SNP Attestor
@@ -1731,6 +1774,8 @@ EOF
       "${ROOTFS}/etc/systemd/system/elektrine-kt-witness.service.d/20-node.conf" \
       "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/20-node.conf" \
       "${ROOTFS}/etc/systemd/system/elektrine-monarch.service.d/20-node.conf" \
+      "${ROOTFS}/etc/systemd/system/elektrine-edge.service.d/20-node.conf" \
+      "${ROOTFS}/etc/systemd/system/elektrine-dns-mirror.service" \
       "${ROOTFS}/etc/systemd/system/elektrine-node-bootstrap.service" \
       "${ROOTFS}/etc/systemd/system/elektrine-node-heartbeat.service" \
       "${ROOTFS}/etc/systemd/system/elektrine-node-heartbeat.timer"
@@ -1855,7 +1900,7 @@ set -uo pipefail
     wg show wg-mesh latest-handshakes 2>/dev/null || true
   fi
   echo "--- units ---"
-  for u in systemd-networkd elektrine-node-bootstrap elektrine-node-control-tls elektrine-rspamd elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-maid-agent elektrine-edge elektrine-kt-witness caddy; do
+  for u in systemd-networkd elektrine-node-bootstrap elektrine-node-control-tls elektrine-rspamd elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-dns-mirror elektrine-maid-agent elektrine-edge elektrine-kt-witness caddy; do
     state="$(systemctl is-active "$u" 2>/dev/null || true)"
     printf '%s=%s ' "$u" "${state:-unknown}"
   done
@@ -2191,6 +2236,7 @@ for rel in [
     "usr/local/bin/maid-node",
     "usr/local/bin/uki-seal",
     "usr/local/bin/elektrine-edge",
+    "usr/local/bin/elektrine-dns-mirror",
     "usr/local/bin/mta-inbound",
     "usr/local/bin/mta-outbound",
     "usr/local/bin/monarch",

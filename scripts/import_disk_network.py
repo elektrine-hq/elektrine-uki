@@ -14,14 +14,14 @@ MAC_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 VIRTUAL_PREFIXES = ("wg", "wt", "docker", "br-", "veth", "virbr", "tun", "tap")
 IGNORED_IFUPDOWN_KEYS = frozenset({"pre-up", "up", "post-up", "pre-down", "down", "post-down"})
 PROTECTED_ROUTE_NETWORKS = (
-    # WireGuard CGNAT mesh — unmeasured disk routes must never hijack mesh traffic.
+    # WireGuard CGNAT mesh - unmeasured disk routes must never hijack mesh traffic.
     ipaddress.ip_network("100.64.0.0/10"),
     # Loopback and link-local ranges.
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("fe80::/10"),
-    # Baked measured DoT resolvers (Quad9 + Mullvad) — disk routes must not redirect DoT.
+    # Baked measured DoT resolvers (Quad9 + Mullvad) - disk routes must not redirect DoT.
     ipaddress.ip_network("9.9.9.9/32"),
     ipaddress.ip_network("149.112.112.112/32"),
     ipaddress.ip_network("2620:fe::fe/128"),

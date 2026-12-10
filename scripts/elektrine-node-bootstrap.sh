@@ -143,7 +143,7 @@ validate_roles() {
     norm="$(_trim_lower "$item")"
     [[ -z "$norm" ]] && continue
     case "$norm" in
-      maid_exit|mta_relay|edge_proxy|kt_witness|ohttp_relay|monarch_oracle)
+      maid_exit|maid_entry|mta_relay|edge_proxy|kt_witness|ohttp_relay|monarch_oracle|dns_secondary)
         valid_roles+=("$norm")
         ;;
       *)
@@ -282,13 +282,15 @@ render_nftables_rules() {
     return 1
   fi
 
-  local has_maid=0 has_mta=0 has_edge=0 has_kt=0 has_ohttp=0 has_monarch=0
+  local has_maid=0 has_maid_entry=0 has_mta=0 has_edge=0 has_kt=0 has_ohttp=0 has_monarch=0 has_dns=0
   role_enabled "$roles" "maid_exit" && has_maid=1
+  role_enabled "$roles" "maid_entry" && has_maid_entry=1
   role_enabled "$roles" "mta_relay" && has_mta=1
   role_enabled "$roles" "edge_proxy" && has_edge=1
   role_enabled "$roles" "kt_witness" && has_kt=1
   role_enabled "$roles" "ohttp_relay" && has_ohttp=1
   role_enabled "$roles" "monarch_oracle" && has_monarch=1
+  role_enabled "$roles" "dns_secondary" && has_dns=1
 
   local -a tcp_ports=()
   local -a udp_ports=()
@@ -302,8 +304,13 @@ render_nftables_rules() {
     udp_ports+=(443)
   fi
 
-  if [[ "$has_maid" -eq 1 ]]; then
+  if [[ "$has_maid" -eq 1 || "$has_maid_entry" -eq 1 ]]; then
     udp_ports+=(51820)
+  fi
+
+  if [[ "$has_dns" -eq 1 ]]; then
+    tcp_ports+=(53)
+    udp_ports+=(53)
   fi
 
   if [[ "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
@@ -402,9 +409,9 @@ EOF
     printf '    iifname "%s" udp dport { %s } accept\n' "$iface" "$udp_set"
   fi
 
-  if [[ "$has_maid" -eq 1 ]]; then
+  if [[ "$has_maid" -eq 1 || "$has_maid_entry" -eq 1 ]]; then
     cat <<'EOF'
-    # maid_exit tunnel clients: allow local filtering DNS relay (:53) and PQ PSK (:51821)
+    # maid tunnel clients: allow local filtering DNS relay (:53) and PQ PSK (:51821)
     # on wg* (maid-node's iptables INPUT rules still strictly isolate wg0 to gw_ip only).
     iifname "wg*" udp dport 53 accept
     iifname "wg*" tcp dport { 53, 51821 } accept
@@ -430,6 +437,13 @@ EOF
 
   if [[ "$has_maid" -eq 1 ]]; then
     printf '    iifname "wg*" oifname "%s" accept\n' "$iface"
+  fi
+  if [[ "$has_maid_entry" -eq 1 ]]; then
+    cat <<'EOF'
+    # maid_entry zero-egress invariant: forward client WireGuard traffic ONLY into
+    # encrypted exit trunks (wgt*), never directly out the public interface.
+    iifname "wg*" oifname "wgt*" accept
+EOF
   fi
 
   cat <<'EOF'
@@ -477,12 +491,15 @@ resolve_role_units() {
   rspamd_bool="$(normalize_bool "$rspamd_raw")"
 
   local -a units=()
-  local has_edge=0 has_ohttp=0 has_mta=0 has_kt=0 has_monarch=0 need_control_tls=0 need_edge_caddy=0
+  local has_edge=0 has_ohttp=0 has_mta=0 has_kt=0 has_monarch=0 has_dns=0 has_maid=0 has_maid_entry=0 need_control_tls=0 need_edge_caddy=0
   role_enabled "$roles" "edge_proxy" && has_edge=1
   role_enabled "$roles" "ohttp_relay" && has_ohttp=1
   role_enabled "$roles" "mta_relay" && has_mta=1
   role_enabled "$roles" "kt_witness" && has_kt=1
   role_enabled "$roles" "monarch_oracle" && has_monarch=1
+  role_enabled "$roles" "dns_secondary" && has_dns=1
+  role_enabled "$roles" "maid_exit" && has_maid=1
+  role_enabled "$roles" "maid_entry" && has_maid_entry=1
   if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
     need_control_tls=1
   fi
@@ -512,8 +529,12 @@ resolve_role_units() {
     fi
   fi
 
-  if role_enabled "$roles" "maid_exit"; then
+  if [[ "$has_maid" -eq 1 || "$has_maid_entry" -eq 1 ]]; then
     units+=(elektrine-maid-agent.service)
+  fi
+
+  if [[ "$has_dns" -eq 1 ]]; then
+    units+=(elektrine-dns-mirror.service)
   fi
 
   if [[ "$has_kt" -eq 1 ]]; then
@@ -544,8 +565,12 @@ resolve_primary_role_binary() {
     candidate="${bin_dir}/elektrine-edge"
     [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
   fi
-  if role_enabled "$norm_roles" "maid_exit"; then
+  if role_enabled "$norm_roles" "maid_exit" || role_enabled "$norm_roles" "maid_entry"; then
     candidate="${bin_dir}/maid-node"
+    [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+  fi
+  if role_enabled "$norm_roles" "dns_secondary"; then
+    candidate="${bin_dir}/elektrine-dns-mirror"
     [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
   fi
   if role_enabled "$norm_roles" "mta_relay"; then
@@ -580,7 +605,7 @@ import re
 import sys
 
 proc_root = sys.argv[1]
-managed = {"mta-inbound", "mta-outbound", "elektrine-edge", "maid-node", "kt-witness", "monarch"}
+managed = {"mta-inbound", "mta-outbound", "elektrine-edge", "maid-node", "kt-witness", "monarch", "elektrine-dns-mirror", "elektrine-dns-m"}
 found = 0
 all_locked = True
 
@@ -623,7 +648,7 @@ import os
 import sys
 
 proc_root = sys.argv[1]
-managed = {"mta-inbound", "mta-outbound", "elektrine-edge", "maid-node", "kt-witness", "monarch"}
+managed = {"mta-inbound", "mta-outbound", "elektrine-edge", "maid-node", "kt-witness", "monarch", "elektrine-dns-mirror", "elektrine-dns-m"}
 
 
 def limits_core_is_zero(limits_path: str):
@@ -781,6 +806,7 @@ build_attestation_metadata() {
 
   local wg_pubkey="${NODE_WG_PUBLIC_KEY:-}"
   local kt_pubkey="${NODE_KT_WITNESS_PUBLIC_KEY:-}"
+  local monarch_r255_pubkey="${NODE_MONARCH_R255_PUBKEY_HEX:-}"
   local sev_report="${NODE_SEV_SNP_REPORT_B64:-}"
   local tls_cert_sha256="${NODE_TLS_CERT_SHA256:-}"
   local tls_spki_sha256="${NODE_TLS_SPKI_SHA256:-}"
@@ -882,6 +908,7 @@ build_attestation_metadata() {
     NODE_ATT_ONION="$onion_address" \
     NODE_ATT_WG_PUBKEY="$wg_pubkey" \
     NODE_ATT_KT_PUBKEY="$kt_pubkey" \
+    NODE_ATT_MONARCH_R255_PUBKEY_HEX="$monarch_r255_pubkey" \
     NODE_ATT_TLS_CERT_SHA256="$tls_cert_sha256" \
     NODE_ATT_TLS_SPKI_SHA256="$tls_spki_sha256" \
     NODE_ATT_KERNEL_LOCKDOWN="$lockdown_mode" \
@@ -1049,6 +1076,10 @@ if wg_pub:
 kt_pub = os.environ.get("NODE_ATT_KT_PUBKEY", "").strip()
 if kt_pub:
     measurements["kt_witness_public_key"] = kt_pub
+
+monarch_r255_pub = os.environ.get("NODE_ATT_MONARCH_R255_PUBKEY_HEX", "").strip().lower()
+if monarch_r255_pub and re.fullmatch(r"[0-9a-f]{64}", monarch_r255_pub):
+    measurements["monarch_r255_pubkey_hex"] = monarch_r255_pub
 
 tls_cert_sha256 = os.environ.get("NODE_ATT_TLS_CERT_SHA256", "").strip().lower()
 if tls_cert_sha256 and re.fullmatch(r"[0-9a-f]{64}", tls_cert_sha256):
@@ -2012,6 +2043,7 @@ load_node_env() {
       NODE_PUBLIC_IFACE) NODE_PUBLIC_IFACE="$val" ;;
       NODE_HEARTBEAT_INTERVAL_SECS) NODE_HEARTBEAT_INTERVAL_SECS="$val" ;;
       NODE_KT_WITNESS_PUBLIC_KEY) NODE_KT_WITNESS_PUBLIC_KEY="$val" ;;
+      NODE_MONARCH_R255_PUBKEY_HEX) NODE_MONARCH_R255_PUBKEY_HEX="$val" ;;
       NODE_WG_PUBLIC_KEY) NODE_WG_PUBLIC_KEY="$val" ;;
       NODE_ONION_ADDRESS) NODE_ONION_ADDRESS="$val" ;;
       EDGE_SITE_TOKEN) EDGE_SITE_TOKEN="$val" ;;
@@ -2272,13 +2304,18 @@ EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX}"
     chown 0:10001 "$edge_env" 2>/dev/null || true
   fi
 
-  if role_enabled "$NODE_ROLES" "maid_exit"; then
+  if role_enabled "$NODE_ROLES" "maid_exit" || role_enabled "$NODE_ROLES" "maid_entry"; then
     local maid_env="${NODE_ROLE_ENV_DIR}/maid.env"
+    local maid_mode="exit"
+    if role_enabled "$NODE_ROLES" "maid_entry" && ! role_enabled "$NODE_ROLES" "maid_exit"; then
+      maid_mode="entry"
+    fi
     local maid_body
     maid_body="CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
 NODE_NAME=${NODE_HOSTNAME}
 ENDPOINT_HOST=${NODE_HOSTNAME}
 LISTEN_PORT=51820
+MAID_NODE_MODE=${maid_mode}
 DNS_FILTERING_RELAY=1
 API_KEY=${NODE_API_KEY}"
     if [[ -n "${MAID_SERVER_ID:-}" ]]; then
@@ -2290,6 +2327,39 @@ SERVER_ID=${MAID_SERVER_ID}"
 MAID_FLEET_REGISTRATION_KEY=${MAID_FLEET_REGISTRATION_KEY}"
     fi
     _write_atomic "$maid_env" 0600 "$maid_body"
+  fi
+
+  if role_enabled "$NODE_ROLES" "dns_secondary"; then
+    local dns_env="${NODE_ROLE_ENV_DIR}/dns-mirror.env"
+    local pub_iface="${NODE_PUBLIC_IFACE:-$(detect_public_iface)}"
+    local pub_v4="" pub_v6=""
+    if command -v ip >/dev/null 2>&1; then
+      pub_v4="$(ip -4 -o addr show dev "$pub_iface" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+      pub_v6="$(ip -6 -o addr show dev "$pub_iface" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+    fi
+    local dns_body
+    dns_body="DNS_MIRROR_CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
+DNS_MIRROR_NODE_PUBLIC_ID=${NODE_PUBLIC_ID}
+DNS_MIRROR_API_KEY=${NODE_API_KEY}
+DNS_MIRROR_PRODUCTION=1
+DNS_MIRROR_POLL_INTERVAL_SECS=30"
+    if [[ -n "${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX:-}" ]]; then
+      dns_body="${dns_body}
+DNS_MIRROR_ED25519_PUBKEY_HEX=${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX}"
+    fi
+    if [[ -n "$pub_v4" ]]; then
+      dns_body="${dns_body}
+DNS_MIRROR_LISTEN_V4=${pub_v4}:53"
+    else
+      dns_body="${dns_body}
+DNS_MIRROR_LISTEN_V4=0.0.0.0:53"
+    fi
+    if [[ -n "$pub_v6" ]]; then
+      dns_body="${dns_body}
+DNS_MIRROR_LISTEN_V6=[${pub_v6}]:53"
+    fi
+    _write_atomic "$dns_env" 0640 "$dns_body"
+    chown 0:10001 "$dns_env" 2>/dev/null || true
   fi
 
   if [[ "$has_kt" -eq 1 ]]; then
@@ -2317,6 +2387,7 @@ KT_WITNESS_LOGS=${KT_WITNESS_LOGS}"
     local monarch_env="${NODE_ROLE_ENV_DIR}/monarch.env"
     local monarch_body
     monarch_body="ELEKTRINE_ORACLE_ONLY=1
+ELEKTRINE_MONARCH_EPHEMERAL_R255=1
 MONARCH_LISTEN=127.0.0.1:18081
 MONARCH_ORACLE_API_KEY=${NODE_API_KEY}
 MONARCH_ADMIN_API_KEY=${NODE_WEBHOOK_SECRET:-$NODE_API_KEY}
@@ -2592,7 +2663,7 @@ collect_live_role_keys() {
     done
   fi
 
-  if role_enabled "$NODE_ROLES" "maid_exit" && [[ -z "${NODE_WG_PUBLIC_KEY:-}" ]]; then
+  if (role_enabled "$NODE_ROLES" "maid_exit" || role_enabled "$NODE_ROLES" "maid_entry") && [[ -z "${NODE_WG_PUBLIC_KEY:-}" ]]; then
     if command -v wg >/dev/null 2>&1; then
       elapsed=0
       while true; do
@@ -2610,6 +2681,52 @@ collect_live_role_keys() {
         elapsed=$(( elapsed + 1 ))
       done
     fi
+  fi
+
+  if role_enabled "$NODE_ROLES" "monarch_oracle" && [[ -z "${NODE_MONARCH_R255_PUBKEY_HEX:-}" ]]; then
+    local monarch_url="${NODE_MONARCH_LOCAL_STATUS_URL:-http://127.0.0.1:18081/status}"
+    elapsed=0
+    while true; do
+      local parsed_monarch=""
+      parsed_monarch="$(
+        MONARCH_STATUS_URL="$monarch_url" \
+        MONARCH_API_KEY="${NODE_API_KEY:-}" \
+        python3 - <<'PY' 2>/dev/null || true
+import hashlib, hmac, json, os, secrets, time, urllib.request, urllib.parse
+url = os.environ["MONARCH_STATUS_URL"]
+key = os.environ.get("MONARCH_API_KEY", "").encode("utf-8")
+parsed = urllib.parse.urlsplit(url)
+target = parsed.path + (("?" + parsed.query) if parsed.query else "")
+ts = str(int(time.time()))
+nonce = secrets.token_hex(16)
+body_hash = hashlib.sha256(b"").hexdigest()
+canonical = f"GET\n{target}\n{ts}\n{nonce}\n{body_hash}".encode("utf-8")
+sig = hmac.new(key, canonical, hashlib.sha256).hexdigest()
+req = urllib.request.Request(
+    url,
+    headers={
+        "X-API-Key": key.decode("utf-8"),
+        "X-Elektrine-Timestamp": ts,
+        "X-Elektrine-Nonce": nonce,
+        "X-Elektrine-Signature": sig,
+    },
+    method="GET",
+)
+with urllib.request.urlopen(req, timeout=3) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+pub = (data.get("monarch_r255_pubkey_hex") or "").strip().lower()
+if len(pub) == 64:
+    print(pub)
+PY
+      )"
+      if [[ -n "$parsed_monarch" ]]; then
+        NODE_MONARCH_R255_PUBKEY_HEX="$parsed_monarch"
+        break
+      fi
+      [[ "$elapsed" -ge "$wait_secs" ]] && break
+      sleep 1
+      elapsed=$(( elapsed + 1 ))
+    done
   fi
 }
 

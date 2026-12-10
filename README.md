@@ -27,27 +27,30 @@ with no persistent writable root filesystem.
 
 ## Profiles
 
-- **`mx`** — Mail relay & threshold oracle host (`mta-inbound`, `mta-outbound`,
+- **`mx`** - Mail relay & threshold oracle host (`mta-inbound`, `mta-outbound`,
   `rspamd`, `monarch`, `kt-witness`, and `maid-node`) communicating over static
   `systemd-networkd` WireGuard.
-- **`maid-node`** — Minimal stateless WireGuard exit-node image (`maid-node`,
+- **`maid-node`** - Minimal stateless WireGuard exit-node image (`maid-node`,
   `uki-seal`, `nftables`).
-- **`edge`** — Confidential Edge & RFC 9458 OHTTP gateway image (`elektrine-edge`,
+- **`edge`** - Confidential Edge & RFC 9458 OHTTP gateway image (`elektrine-edge`,
   Caddy with TLS 1.3 RFC 9460 ECH and RAM-only on-demand TLS, optional `monarch`
   RAM-only VOPRF oracle, optional `kt-witness` C2SP Key Transparency witness with
   AMD SEV-SNP `GET /attestation`, `uki-seal`, and `nftables`).
-- **`node`** — Unified multi-role AMD SEV-SNP Elektrine Compute image
+- **`node`** - Unified multi-role AMD SEV-SNP Elektrine Compute image
   (`elektrine-node.efi`) bundling `maid-node`, `elektrine-edge`, `caddy`,
-  `mta-inbound`, `mta-outbound`, `rspamd`, `kt-witness`, `monarch`, `uki-seal`,
-  and `elektrine-node-bootstrap`. All role daemons stay disabled by default
-  until `elektrine-node-bootstrap.service` validates `/run/elektrine/node.env`
-  (bootstrapped over hardware-attested X25519+AES-256-GCM or unsealed via
-  `uki-seal`), verifies the canonical SHA-256 `role_mask_digest`
+  `mta-inbound`, `mta-outbound`, `rspamd`, `kt-witness`, `monarch`,
+  `elektrine-dns-mirror`, `uki-seal`, and `elektrine-node-bootstrap`. All role
+  daemons stay disabled by default until `elektrine-node-bootstrap.service`
+  validates `/run/elektrine/node.env` (bootstrapped over hardware-attested
+  X25519+AES-256-GCM or unsealed via `uki-seal`), verifies the canonical SHA-256
+  `role_mask_digest`
   (`elektrine-node-roles-v1:<sorted_roles>:rspamd=<bool>`), applies strict
   role-scoped `nftables` (TCP `22` unconditionally blocked; inbound/outbound TCP
-  `25` blocked unless `mta_relay` is enabled), starts only selected role units
-  (`maid_exit`, `mta_relay`, `edge_proxy`, `kt_witness`, `ohttp_relay`,
-  `monarch_oracle`), automatically rotates ephemeral `:8443`/SMTP TLS certs
+  `25` blocked unless `mta_relay` is enabled; `maid_entry` strictly locked to
+  forward `wg*` only into `wgt*` exit trunks with zero open-web egress), starts
+  only selected role units (`maid_exit`, `maid_entry`, `mta_relay`,
+  `edge_proxy`, `kt_witness`, `ohttp_relay`, `monarch_oracle`,
+  `dns_secondary`), automatically rotates ephemeral `:8443`/SMTP TLS certs
   before expiry, and posts signed boot attestation
   (`POST /api/compute/:public_id/attest` with `role_mask_digest` bound into AMD
   SEV-SNP `REPORT_DATA`) and periodic heartbeats
@@ -65,8 +68,8 @@ container and writes artifacts to `deploy/uki/out/`):
 
 Optional environment variables:
 
-- `UKI_DEBIAN_SNAPSHOT` — Pin Debian packages to a `snapshot.debian.org` timestamp.
-- `UKI_BOOTSTRAP_PUBKEY` — Bake an Ed25519 public key into the UKI so one-time
+- `UKI_DEBIAN_SNAPSHOT` - Pin Debian packages to a `snapshot.debian.org` timestamp.
+- `UKI_BOOTSTRAP_PUBKEY` - Bake an Ed25519 public key into the UKI so one-time
   secret sealing requires a signed bootstrap manifest.
 
 ## Verifying a release
