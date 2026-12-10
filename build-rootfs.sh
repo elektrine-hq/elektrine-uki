@@ -1459,9 +1459,11 @@ EOF
     cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-node.conf" <<'EOF'
 d /run/elektrine 0770 10001 10001 -
 d /run/elektrine/caddy 0750 10001 10001 -
+d /run/elektrine/caddy-control 0750 10001 10001 -
 d /run/elektrine/tls 0750 10001 10001 -
 d /run/rspamd 0755 _rspamd _rspamd -
 d /run/caddy 0700 caddy caddy -
+d /run/caddy-control 0700 caddy caddy -
 d /run/elektrine-edge 0750 elektrine elektrine -
 d /run/elektrine-edge/certs 0750 elektrine elektrine -
 d /var/lib/rspamd 0750 _rspamd elektrine -
@@ -1470,6 +1472,40 @@ d /var/lib/elektrine/dkim 0750 10001 10001 -
 d /var/lib/kt-witness 0750 10001 10001 -
 EOF
     chmod 0644 "${ROOTFS}/etc/tmpfiles.d/elektrine-node.conf"
+
+    # Dedicated control-plane TLS listener (:8443) for mta_relay / kt_witness /
+    # monarch_oracle using the node's attested ephemeral self-signed certificate.
+    # Runs as its own Caddy process so its self-signed cert never pollutes the
+    # public ACME certificate cache used by caddy.service on :18443 (edge/ohttp).
+    cat > "${ROOTFS}/etc/systemd/system/elektrine-node-control-tls.service" <<'EOF'
+[Unit]
+Description=Elektrine Dedicated Node Control TLS Proxy (:8443)
+ConditionPathExists=/run/elektrine/caddy-control/node-8443.caddy
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=caddy
+Group=caddy
+SupplementaryGroups=elektrine
+ExecStart=/usr/bin/caddy run --config /run/elektrine/caddy-control/node-8443.caddy --adapter caddyfile
+Environment=HOME=/run/caddy-control
+Environment=XDG_DATA_HOME=/run/caddy-control
+Environment=XDG_CONFIG_HOME=/run/caddy-control
+ReadWritePaths=/run/caddy-control
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+LimitCORE=0
+Restart=on-failure
+RestartSec=2s
+StandardOutput=journal
+StandardError=journal
+EOF
+    chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-node-control-tls.service"
 
     # Mask upstream package units and disable Caddy so zero role daemons auto-start
     # before elektrine-node-bootstrap.service verifies the sealed role mask.

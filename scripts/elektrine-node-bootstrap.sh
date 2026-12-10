@@ -396,6 +396,15 @@ EOF
     printf '    iifname "%s" udp dport { %s } accept\n' "$iface" "$udp_set"
   fi
 
+  if [[ "$has_maid" -eq 1 ]]; then
+    cat <<'EOF'
+    # maid_exit tunnel clients: allow local filtering DNS relay (:53) and PQ PSK (:51821)
+    # on wg* (maid-node's iptables INPUT rules still strictly isolate wg0 to gw_ip only).
+    iifname "wg*" udp dport 53 accept
+    iifname "wg*" tcp dport { 53, 51821 } accept
+EOF
+  fi
+
   cat <<'EOF'
     counter drop
   }
@@ -462,14 +471,17 @@ resolve_role_units() {
   rspamd_bool="$(normalize_bool "$rspamd_raw")"
 
   local -a units=()
-  local has_edge=0 has_ohttp=0 has_mta=0 has_kt=0 has_monarch=0 need_caddy=0
+  local has_edge=0 has_ohttp=0 has_mta=0 has_kt=0 has_monarch=0 need_control_tls=0 need_edge_caddy=0
   role_enabled "$roles" "edge_proxy" && has_edge=1
   role_enabled "$roles" "ohttp_relay" && has_ohttp=1
   role_enabled "$roles" "mta_relay" && has_mta=1
   role_enabled "$roles" "kt_witness" && has_kt=1
   role_enabled "$roles" "monarch_oracle" && has_monarch=1
-  if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 || "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
-    need_caddy=1
+  if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
+    need_control_tls=1
+  fi
+  if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
+    need_edge_caddy=1
   fi
 
   if [[ "$has_mta" -eq 1 ]]; then
@@ -479,7 +491,11 @@ resolve_role_units() {
     units+=(elektrine-mta-outbound.service elektrine-mta-inbound.service)
   fi
 
-  if [[ "$need_caddy" -eq 1 ]]; then
+  if [[ "$need_control_tls" -eq 1 ]]; then
+    units+=(elektrine-node-control-tls.service)
+  fi
+
+  if [[ "$need_edge_caddy" -eq 1 ]]; then
     units+=(caddy.service)
   fi
 
@@ -2156,6 +2172,7 @@ ELEKTRINE_TLS_KEY=${tls_key}"
 EDGE_CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
 EDGE_SITE_TOKEN=${edge_token}
 EDGE_OHTTP_GATEWAY_URL=${edge_ohttp_gw}
+EDGE_EXTRA_TLS_DOMAINS=${NODE_HOSTNAME}
 EDGE_PRODUCTION=1"
     if [[ -n "${EDGE_SITE_HMAC_SECRET:-}" ]]; then
       edge_body="${edge_body}
@@ -2176,6 +2193,7 @@ EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX}"
 NODE_NAME=${NODE_HOSTNAME}
 ENDPOINT_HOST=${NODE_HOSTNAME}
 LISTEN_PORT=51820
+DNS_FILTERING_RELAY=1
 API_KEY=${NODE_API_KEY}"
     if [[ -n "${MAID_SERVER_ID:-}" ]]; then
       maid_body="${maid_body}
@@ -2221,13 +2239,22 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   fi
 
   if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
-    local caddy_dir="${NODE_CADDY_SNIPPET_DIR:-${NODE_RUN_DIR}/caddy}"
+    local caddy_dir="${NODE_CONTROL_CADDY_SNIPPET_DIR:-${NODE_CADDY_SNIPPET_DIR:-${NODE_RUN_DIR}/caddy-control}}"
     mkdir -p "$caddy_dir"
     chmod 0750 "$caddy_dir"
     chown 0:10001 "$caddy_dir" 2>/dev/null || true
+    local control_globals="{
+  admin off
+  auto_https off
+  log {
+    output discard
+  }
+}
+
+"
     local caddy_snippet=""
     if [[ "$has_mta" -eq 1 && "$has_kt" -eq 1 && "$has_monarch" -eq 1 ]]; then
-      caddy_snippet="https://:8443 {
+      caddy_snippet="${control_globals}https://:8443 {
   tls ${tls_cert} ${tls_key}
   log {
     output discard
@@ -2245,7 +2272,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   }
 }"
     elif [[ "$has_mta" -eq 1 && "$has_kt" -eq 1 ]]; then
-      caddy_snippet="https://:8443 {
+      caddy_snippet="${control_globals}https://:8443 {
   tls ${tls_cert} ${tls_key}
   log {
     output discard
@@ -2259,7 +2286,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   }
 }"
     elif [[ "$has_mta" -eq 1 && "$has_monarch" -eq 1 ]]; then
-      caddy_snippet="https://:8443 {
+      caddy_snippet="${control_globals}https://:8443 {
   tls ${tls_cert} ${tls_key}
   log {
     output discard
@@ -2273,7 +2300,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   }
 }"
     elif [[ "$has_kt" -eq 1 && "$has_monarch" -eq 1 ]]; then
-      caddy_snippet="https://:8443 {
+      caddy_snippet="${control_globals}https://:8443 {
   tls ${tls_cert} ${tls_key}
   log {
     output discard
@@ -2287,7 +2314,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   }
 }"
     elif [[ "$has_mta" -eq 1 ]]; then
-      caddy_snippet="https://:8443 {
+      caddy_snippet="${control_globals}https://:8443 {
   tls ${tls_cert} ${tls_key}
   log {
     output discard
@@ -2295,7 +2322,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   reverse_proxy 127.0.0.1:18080
 }"
     elif [[ "$has_kt" -eq 1 ]]; then
-      caddy_snippet="https://:8443 {
+      caddy_snippet="${control_globals}https://:8443 {
   tls ${tls_cert} ${tls_key}
   log {
     output discard
@@ -2303,7 +2330,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   reverse_proxy 127.0.0.1:8090
 }"
     else
-      caddy_snippet="https://:8443 {
+      caddy_snippet="${control_globals}https://:8443 {
   tls ${tls_cert} ${tls_key}
   log {
     output discard
@@ -2329,6 +2356,32 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
     }
 "
     fi
+    local node_host_block=""
+    if [[ -n "${NODE_HOSTNAME:-}" ]]; then
+      node_host_block="https://${NODE_HOSTNAME}:18443 {
+  bind 127.0.0.1
+  tls {
+${dns_issuer_block}    issuer acme {
+      disable_tlsalpn_challenge
+    }
+  }
+  log {
+    output discard
+  }
+  @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
+  respond @internal_edge 403
+  reverse_proxy 127.0.0.1:18082 {
+    header_up Host {host}
+    header_up X-Forwarded-Proto https
+    header_up X-Elektrine-Edge-Local-Port {remote_port}
+    header_up -X-Elektrine-Edge-Proxy
+    header_up -X-Elektrine-Edge-Source
+    header_up -X-Elektrine-Edge-Source-Auth
+  }
+}
+
+"
+    fi
     local edge_caddy_snippet=":80 {
   log {
     output discard
@@ -2342,11 +2395,12 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   }
 }
 
-https://:18443 {
+${node_host_block}https://:18443 {
   bind 127.0.0.1
   tls {
     on_demand
 ${dns_issuer_block}    issuer acme {
+      disable_tlsalpn_challenge
     }
   }
   log {

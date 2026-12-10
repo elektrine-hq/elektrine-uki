@@ -191,6 +191,8 @@ assert_contains "$nft_maid" "tcp dport 22 counter drop" "maid_exit blocks TCP 22
 assert_contains "$nft_maid" "tcp dport 25 counter drop" "maid_exit blocks TCP 25"
 assert_contains "$nft_maid" 'iifname "eth0" tcp dport { 443 } accept' "maid_exit alone opens TCP 443"
 assert_contains "$nft_maid" 'iifname "eth0" udp dport { 51820 } accept' "maid_exit opens UDP 51820"
+assert_contains "$nft_maid" 'iifname "wg*" udp dport 53 accept' "maid_exit allows wg* DNS filtering UDP 53"
+assert_contains "$nft_maid" 'iifname "wg*" tcp dport { 53, 51821 } accept' "maid_exit allows wg* DNS TCP 53 and PQ PSK 51821"
 assert_not_contains "$nft_maid" "tcp dport { 25" "maid_exit never accepts TCP 25"
 assert_not_contains "$nft_maid" "8443" "maid_exit does not open TCP 8443"
 assert_not_contains "$nft_maid" "udp dport { 443" "maid_exit alone does not open UDP 443"
@@ -235,14 +237,15 @@ assert_contains "$nft_all" "tcp dport 22 counter drop" "all roles still block TC
 units_mta_no_rspamd="$(resolve_role_units "mta_relay" "false")"
 assert_contains "$units_mta_no_rspamd" "elektrine-mta-outbound.service" "mta_relay enables mta-outbound"
 assert_contains "$units_mta_no_rspamd" "elektrine-mta-inbound.service" "mta_relay enables mta-inbound"
-assert_contains "$units_mta_no_rspamd" "caddy.service" "mta_relay enables caddy TLS wrapper for :8443"
+assert_contains "$units_mta_no_rspamd" "elektrine-node-control-tls.service" "mta_relay enables isolated control TLS wrapper for :8443"
+assert_not_contains "$units_mta_no_rspamd" "caddy.service" "mta_relay alone does not start public edge caddy.service"
 assert_not_contains "$units_mta_no_rspamd" "elektrine-rspamd.service" "mta_relay with rspamd=false does not start rspamd"
 assert_not_contains "$units_mta_no_rspamd" "elektrine-maid-agent.service" "mta_relay does not start maid-node"
 
 units_kt="$(resolve_role_units "kt_witness" "false")"
 assert_contains "$units_kt" "elektrine-kt-witness.service" "kt_witness enables elektrine-kt-witness"
 assert_contains "$units_kt" "elektrine-seal-kt-witness-state.timer" "kt_witness enables sealed state timer"
-assert_contains "$units_kt" "caddy.service" "kt_witness enables caddy TLS wrapper for :8443"
+assert_contains "$units_kt" "elektrine-node-control-tls.service" "kt_witness enables isolated control TLS wrapper for :8443"
 
 units_mta_rspamd="$(resolve_role_units "mta_relay" "true")"
 assert_contains "$units_mta_rspamd" "elektrine-rspamd.service" "mta_relay with rspamd=true starts rspamd"
@@ -253,7 +256,12 @@ assert_eq "elektrine-maid-agent.service" "$units_maid_rspamd" \
 
 units_monarch="$(resolve_role_units "monarch_oracle" "false")"
 assert_contains "$units_monarch" "elektrine-monarch.service" "monarch_oracle enables elektrine-monarch.service"
-assert_contains "$units_monarch" "caddy.service" "monarch_oracle enables caddy TLS wrapper"
+assert_contains "$units_monarch" "elektrine-node-control-tls.service" "monarch_oracle enables isolated control TLS wrapper"
+
+units_ohttp="$(resolve_role_units "ohttp_relay" "false")"
+assert_contains "$units_ohttp" "caddy.service" "ohttp_relay enables public ACME caddy.service"
+assert_contains "$units_ohttp" "elektrine-edge.service" "ohttp_relay enables elektrine-edge.service"
+assert_not_contains "$units_ohttp" "elektrine-node-control-tls.service" "ohttp_relay alone does not start control :8443 TLS wrapper"
 assert_not_contains "$units_monarch" "elektrine-mta-inbound.service" "monarch_oracle alone does not start mta-inbound"
 
 nft_monarch="$(render_nftables_rules "monarch_oracle")"
@@ -565,6 +573,8 @@ assert_contains "$edge_generated" "EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=0123456
   "configure_role_runtime_env forwards EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX"
 assert_contains "$maid_generated" "API_KEY=secret_node_api_key" \
   "configure_role_runtime_env writes API_KEY for maid_exit"
+assert_contains "$maid_generated" "DNS_FILTERING_RELAY=1" \
+  "configure_role_runtime_env enables DNS_FILTERING_RELAY for maid_exit"
 assert_contains "$maid_generated" "SERVER_ID=77" \
   "configure_role_runtime_env writes SERVER_ID from MAID_SERVER_ID for maid_exit"
 assert_contains "$maid_generated" "MAID_FLEET_REGISTRATION_KEY=maid_fleet_reg_val" \
@@ -1140,6 +1150,12 @@ NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
   configure_role_runtime_env
 assert_eq "yes" "$( [[ -s "${ohttp_caddy_dir}/node-edge.caddy" && -s "${ohttp_caddy_dir}/node-8443.caddy" ]] && echo yes || echo no )" \
   "configure_role_runtime_env writes both node-8443.caddy and node-edge.caddy for mta_relay+ohttp_relay"
+assert_contains "$(cat "${TMP_ROOT}/role_env_ohttp/edge.env")" "EDGE_EXTRA_TLS_DOMAINS=${NODE_HOSTNAME}" \
+  "ohttp_relay sets EDGE_EXTRA_TLS_DOMAINS for node hostname ACME"
+assert_contains "$(cat "${ohttp_caddy_dir}/node-edge.caddy")" "https://${NODE_HOSTNAME}:18443" \
+  "node-edge.caddy declares explicit ACME site block for node hostname"
+assert_contains "$(cat "${ohttp_caddy_dir}/node-8443.caddy")" "auto_https off" \
+  "node-8443.caddy runs standalone with auto_https off"
 
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
