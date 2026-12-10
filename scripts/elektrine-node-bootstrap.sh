@@ -53,6 +53,31 @@ _sha256_hex_stdin() {
   fi
 }
 
+_cert_sha256_hex() {
+  local cert_path="$1"
+  [[ -s "$cert_path" ]] || return 1
+  command -v openssl >/dev/null 2>&1 || return 1
+  openssl x509 -in "$cert_path" -outform DER 2>/dev/null | _sha256_hex_stdin
+}
+
+detect_public_iface() {
+  local detected=""
+  if command -v ip >/dev/null 2>&1; then
+    detected="$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev" && i+1<=NF){print $(i+1); exit}}' || true)"
+    if [[ -z "$detected" ]]; then
+      detected="$(ip -6 -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev" && i+1<=NF){print $(i+1); exit}}' || true)"
+    fi
+    if [[ -z "$detected" ]]; then
+      detected="$(ip -o link show up 2>/dev/null | awk -F': ' '{print $2}' | awk -F'@' '{print $1}' | grep -Ev '^(lo|wg|tun|tap|docker|br-|veth)' | head -n 1 || true)"
+    fi
+  fi
+  if [[ -n "$detected" && "$detected" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]]; then
+    printf '%s\n' "$detected"
+  else
+    printf 'eth0\n'
+  fi
+}
+
 normalize_bool() {
   local raw="${1:-}"
   case "$raw" in
@@ -735,6 +760,13 @@ build_attestation_metadata() {
   local wg_pubkey="${NODE_WG_PUBLIC_KEY:-}"
   local kt_pubkey="${NODE_KT_WITNESS_PUBLIC_KEY:-}"
   local sev_report="${NODE_SEV_SNP_REPORT_B64:-}"
+  local tls_cert_sha256="${NODE_TLS_CERT_SHA256:-}"
+  if [[ -z "$tls_cert_sha256" ]]; then
+    local default_tls_cert="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}/fullchain.pem"
+    if [[ -s "$default_tls_cert" && ! -L "$default_tls_cert" ]]; then
+      tls_cert_sha256="$(_cert_sha256_hex "$default_tls_cert" || true)"
+    fi
+  fi
 
   local proc_mounts_file="${NODE_PROC_MOUNTS_FILE:-${proc_root}/mounts}"
   local readonly_root="${NODE_READONLY_ROOT:-}"
@@ -820,6 +852,7 @@ build_attestation_metadata() {
     NODE_ATT_ONION="$onion_address" \
     NODE_ATT_WG_PUBKEY="$wg_pubkey" \
     NODE_ATT_KT_PUBKEY="$kt_pubkey" \
+    NODE_ATT_TLS_CERT_SHA256="$tls_cert_sha256" \
     NODE_ATT_ECH_CFG="$ech_cfg" \
     NODE_ATT_OHTTP_CFG="$ohttp_cfg" \
     NODE_ATT_PROC_MOUNTS_FILE="$proc_mounts_file" \
@@ -984,6 +1017,10 @@ if wg_pub:
 kt_pub = os.environ.get("NODE_ATT_KT_PUBKEY", "").strip()
 if kt_pub:
     measurements["kt_witness_public_key"] = kt_pub
+
+tls_cert_sha256 = os.environ.get("NODE_ATT_TLS_CERT_SHA256", "").strip().lower()
+if tls_cert_sha256 and re.fullmatch(r"[0-9a-f]{64}", tls_cert_sha256):
+    measurements["tls_cert_sha256"] = tls_cert_sha256
 
 ech_cfg = os.environ.get("NODE_ATT_ECH_CFG", "").strip()
 if ech_cfg:
@@ -1870,7 +1907,8 @@ load_node_env() {
   NODE_CONTROL_PLANE_HOST=""
   NODE_ROLE_MASK_DIGEST=""
   NODE_CUSTOM_DOMAIN=""
-  NODE_PUBLIC_IFACE="eth0"
+  NODE_PUBLIC_IFACE=""
+  NODE_TLS_CERT_SHA256=""
   NODE_HEARTBEAT_INTERVAL_SECS="60"
   NODE_KT_WITNESS_PUBLIC_KEY=""
   NODE_WG_PUBLIC_KEY=""
@@ -2067,12 +2105,15 @@ configure_role_runtime_env() {
   chmod 0750 "$NODE_ROLE_ENV_DIR"
   chown 0:10001 "$NODE_ROLE_ENV_DIR" 2>/dev/null || true
 
-  local has_mta=0 has_kt=0 has_monarch=0
+  local has_mta=0 has_kt=0 has_monarch=0 has_edge=0 has_ohttp=0
   role_enabled "$NODE_ROLES" "mta_relay" && has_mta=1
   role_enabled "$NODE_ROLES" "kt_witness" && has_kt=1
   role_enabled "$NODE_ROLES" "monarch_oracle" && has_monarch=1
+  role_enabled "$NODE_ROLES" "edge_proxy" && has_edge=1
+  role_enabled "$NODE_ROLES" "ohttp_relay" && has_ohttp=1
 
   local tls_cert="" tls_key=""
+  NODE_TLS_CERT_SHA256=""
   if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
     local synced_cert="${NODE_SYNCED_TLS_CERT:-/opt/elektrine/certs/elektrine.com.fullchain.pem}"
     local synced_key="${NODE_SYNCED_TLS_KEY:-/opt/elektrine/certs/elektrine.com.key.pem}"
@@ -2084,6 +2125,9 @@ configure_role_runtime_env() {
       local tls_dir="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}"
       tls_cert="${tls_dir}/fullchain.pem"
       tls_key="${tls_dir}/privkey.pem"
+    fi
+    if [[ -s "$tls_cert" ]]; then
+      NODE_TLS_CERT_SHA256="$(_cert_sha256_hex "$tls_cert" || true)"
     fi
   fi
 
@@ -2270,11 +2314,73 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
     _write_atomic "${caddy_dir}/node-8443.caddy" 0640 "$caddy_snippet"
     chown 0:10001 "${caddy_dir}/node-8443.caddy" 2>/dev/null || true
   fi
+
+  local edge_caddy_dir="${NODE_CADDY_SNIPPET_DIR:-${NODE_RUN_DIR}/caddy}"
+  if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
+    mkdir -p "$edge_caddy_dir"
+    chmod 0750 "$edge_caddy_dir"
+    chown 0:10001 "$edge_caddy_dir" 2>/dev/null || true
+    local dns_issuer_block=""
+    if [[ -n "${EDGE_SITE_TOKEN:-}" ]]; then
+      dns_issuer_block="    issuer acme {
+      dns elektrine
+      propagation_delay 5s
+      propagation_timeout 90s
+    }
+"
+    fi
+    local edge_caddy_snippet=":80 {
+  log {
+    output discard
+  }
+  @valid_host header_regexp Host ^(?i)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::80)?$
+  handle @valid_host {
+    redir https://{host}{uri} 308
+  }
+  handle {
+    respond 400
+  }
+}
+
+https://:18443 {
+  bind 127.0.0.1
+  tls {
+    on_demand
+${dns_issuer_block}    issuer acme {
+    }
+  }
+  log {
+    output discard
+  }
+  @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
+  respond @internal_edge 403
+  reverse_proxy 127.0.0.1:18082 {
+    header_up Host {host}
+    header_up X-Forwarded-Proto https
+    header_up X-Elektrine-Edge-Local-Port {remote_port}
+    header_up -X-Elektrine-Edge-Proxy
+    header_up -X-Elektrine-Edge-Source
+    header_up -X-Elektrine-Edge-Source-Auth
+  }
+}
+
+import /run/elektrine-edge/certs/platform-tls*.caddy"
+    _write_atomic "${edge_caddy_dir}/node-edge.caddy" 0640 "$edge_caddy_snippet"
+    chown 0:10001 "${edge_caddy_dir}/node-edge.caddy" 2>/dev/null || true
+  else
+    rm -f "${edge_caddy_dir}/node-edge.caddy"
+  fi
 }
 
 apply_node_firewall() {
+  local iface="${NODE_PUBLIC_IFACE:-}"
+  if [[ -z "$iface" ]]; then
+    iface="$(detect_public_iface)"
+  fi
+  NODE_PUBLIC_IFACE="$iface"
+  echo "elektrine-node-bootstrap: applying nftables firewall on interface ${iface}"
   local rules
-  rules="$(render_nftables_rules "$NODE_ROLES" "$NODE_PUBLIC_IFACE")" || return 1
+  rules="$(render_nftables_rules "$NODE_ROLES" "$iface")" || return 1
   _write_atomic "$NODE_NFTABLES_CONF" 0644 "$rules"
   nft -c -f "$NODE_NFTABLES_CONF"
   nft -f "$NODE_NFTABLES_CONF"

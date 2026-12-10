@@ -1064,6 +1064,83 @@ assert_contains "$bootstrap_src" '/api/compute/${NODE_PUBLIC_ID}/heartbeat' \
 assert_not_contains "$bootstrap_src" "/api/node""s/" \
   "bootstrap script has no stale legacy node API paths"
 
+# -- 9. Auto-Detected Public NIC, Node Caddyfile Split & Attested TLS Pin ----
+
+# 9a. detect_public_iface resolves non-eth0 KVM NICs (e.g. ens3 / enp1s0) from default route
+fake_ip_dir="${TMP_ROOT}/fake_ip_bin"
+mkdir -p "$fake_ip_dir"
+cat > "${fake_ip_dir}/ip" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"route show default"* ]]; then
+  printf 'default via 69.80.225.1 dev ens3 proto dhcp src 69.80.225.21 metric 100\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "${fake_ip_dir}/ip"
+detected_ens3="$(PATH="${fake_ip_dir}:${PATH}" detect_public_iface)"
+assert_eq "ens3" "$detected_ens3" "detect_public_iface resolves default-route NIC ens3 instead of hardcoding eth0"
+
+nft_ens3="$(render_nftables_rules "mta_relay" "$detected_ens3")"
+assert_contains "$nft_ens3" 'iifname "ens3" tcp dport { 25, 465, 587, 8443 } accept' \
+  "mta_relay firewall binds detected NIC ens3 for SMTP + :8443"
+
+# 9b. configure_role_runtime_env computes NODE_TLS_CERT_SHA256 & emits node-edge.caddy only for edge/ohttp roles
+mta_only_caddy_dir="${TMP_ROOT}/caddy_mta_only"
+mta_only_tls_dir="${TMP_ROOT}/tls_mta_only"
+mta_only_env_dir="${TMP_ROOT}/role_env_mta_only"
+mkdir -p "$mta_only_caddy_dir"
+touch "${mta_only_caddy_dir}/node-edge.caddy"
+
+NODE_ROLES="mta_relay"
+NODE_HOSTNAME="mta-pin.nodes.elektrine.com"
+NODE_API_KEY="pin_test_api_key"
+NODE_WEBHOOK_SECRET="pin_test_webhook_secret"
+NODE_CUSTOM_DOMAIN="example.org"
+ELEKTRINE_API_BASE_URL="https://elektrine.com"
+EDGE_SITE_TOKEN=""
+NODE_ROLE_ENV_DIR="$mta_only_env_dir" \
+NODE_TLS_DIR="$mta_only_tls_dir" \
+NODE_CADDY_SNIPPET_DIR="$mta_only_caddy_dir" \
+NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  configure_role_runtime_env
+
+expected_cert_sha="$(openssl x509 -in "${mta_only_tls_dir}/fullchain.pem" -outform DER | _sha256_hex_stdin)"
+assert_eq "$expected_cert_sha" "$NODE_TLS_CERT_SHA256" \
+  "configure_role_runtime_env exports ephemeral cert DER SHA-256 into NODE_TLS_CERT_SHA256"
+assert_eq "no" "$( [[ -e "${mta_only_caddy_dir}/node-edge.caddy" ]] && echo yes || echo no )" \
+  "configure_role_runtime_env omits/removes node-edge.caddy when edge_proxy/ohttp_relay are disabled"
+
+# 9c. build_attestation_metadata embeds and signs tls_cert_sha256
+pin_att_json="$(
+  NODE_ATTEST_KEY_PEM="${TMP_ROOT}/pin-attest-ed25519.pem" \
+  NODE_BOOT_ID="test-boot-pin-001" \
+  NODE_KERNEL_RELEASE="6.12.0-elektrine-node-uki" \
+  NODE_BIN_DIR="${TMP_ROOT}/bin" \
+  NODE_PROC_ROOT="$fake_proc_clean" \
+  NODE_SHELL_ROOT="${TMP_ROOT}/empty_root" \
+  NODE_TLS_DIR="$mta_only_tls_dir" \
+  NODE_TLS_CERT_SHA256="$NODE_TLS_CERT_SHA256" \
+  NODE_SEV_GUEST_DEV="${TMP_ROOT}/no-sev-guest" \
+  build_attestation_metadata "mta-pin.nodes.elektrine.com" "mta_relay" "false"
+)"
+pin_att_val="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["measurements"].get("tls_cert_sha256", ""))' "$pin_att_json")"
+assert_eq "$expected_cert_sha" "$pin_att_val" \
+  "build_attestation_metadata binds tls_cert_sha256 into signed measurements"
+
+# 9d. edge/ohttp roles emit node-edge.caddy
+ohttp_caddy_dir="${TMP_ROOT}/caddy_ohttp"
+NODE_ROLES="mta_relay,ohttp_relay"
+NODE_ROLE_ENV_DIR="${TMP_ROOT}/role_env_ohttp" \
+NODE_TLS_DIR="$mta_only_tls_dir" \
+NODE_CADDY_SNIPPET_DIR="$ohttp_caddy_dir" \
+NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  configure_role_runtime_env
+assert_eq "yes" "$( [[ -s "${ohttp_caddy_dir}/node-edge.caddy" && -s "${ohttp_caddy_dir}/node-8443.caddy" ]] && echo yes || echo no )" \
+  "configure_role_runtime_env writes both node-8443.caddy and node-edge.caddy for mta_relay+ohttp_relay"
+
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
   exit 1

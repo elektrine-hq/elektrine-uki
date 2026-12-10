@@ -702,7 +702,8 @@ EOF
     chmod 0644 "${ROOTFS}/etc/tmpfiles.d/elektrine-caddy.conf"
   fi
 
-  cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
+  if [[ "$PROFILE" == "edge" ]]; then
+    cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
 {
   admin off
   http_port 80
@@ -773,6 +774,37 @@ import /run/elektrine-edge/certs/platform-tls*.caddy
 # Optional per-role dedicated node TLS endpoints (e.g. :8443 for mta_relay / kt_witness).
 import /run/elektrine/caddy/*.caddy
 EOF
+  else
+    # Dedicated multi-role node base Caddyfile: omits platform ECH and static edge listeners
+    # so mta_relay / kt_witness / monarch_oracle nodes start cleanly without edge_proxy.
+    # elektrine-node-bootstrap populates /run/elektrine/caddy/*.caddy per enabled role.
+    cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
+{
+  admin off
+  http_port 80
+  https_port 18443
+  storage file_system /run/caddy
+  on_demand_tls {
+    ask http://127.0.0.1:18082/_edge/tls/allow
+  }
+  auto_https disable_redirects
+  servers {
+    max_header_size 256KiB
+    timeouts {
+      read_header 5s
+      read_body 2m
+      write 60s
+      idle 60s
+    }
+  }
+  log {
+    output discard
+  }
+}
+
+import /run/elektrine/caddy/*.caddy
+EOF
+  fi
   chmod 0644 "${ROOTFS}/etc/caddy/Caddyfile"
 
   # Validate Caddyfile against the installed Caddy binary at build time.
