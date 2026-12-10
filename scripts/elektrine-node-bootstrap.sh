@@ -2429,29 +2429,46 @@ wait_for_role_units() {
 }
 
 collect_live_role_keys() {
+  local wait_secs="${NODE_KEY_WAIT_SECS:-5}"
+  local elapsed=0
+
   if role_enabled "$NODE_ROLES" "kt_witness" && [[ -z "${NODE_KT_WITNESS_PUBLIC_KEY:-}" ]]; then
     local kt_url="${NODE_KT_WITNESS_LOCAL_URL:-http://127.0.0.1:8090/pubkey}"
-    local kt_json=""
-    kt_json="$(curl -fsS --max-time 3 "$kt_url" 2>/dev/null || true)"
-    if [[ -n "$kt_json" ]]; then
-      local parsed_kt=""
-      parsed_kt="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print((d.get("public_key_b64") or "").strip())' "$kt_json" 2>/dev/null || true)"
-      if [[ -n "$parsed_kt" ]]; then
-        NODE_KT_WITNESS_PUBLIC_KEY="$parsed_kt"
+    elapsed=0
+    while true; do
+      local kt_json=""
+      kt_json="$(curl -fsS --max-time 3 "$kt_url" 2>/dev/null || true)"
+      if [[ -n "$kt_json" ]]; then
+        local parsed_kt=""
+        parsed_kt="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print((d.get("public_key_b64") or "").strip())' "$kt_json" 2>/dev/null || true)"
+        if [[ -n "$parsed_kt" ]]; then
+          NODE_KT_WITNESS_PUBLIC_KEY="$parsed_kt"
+          break
+        fi
       fi
-    fi
+      [[ "$elapsed" -ge "$wait_secs" ]] && break
+      sleep 1
+      elapsed=$(( elapsed + 1 ))
+    done
   fi
 
   if role_enabled "$NODE_ROLES" "maid_exit" && [[ -z "${NODE_WG_PUBLIC_KEY:-}" ]]; then
-    local wg_pub=""
     if command -v wg >/dev/null 2>&1; then
-      wg_pub="$(wg show wg0 public-key 2>/dev/null | tr -d '[:space:]' || true)"
-      if [[ -z "$wg_pub" && -r /run/elektrine-maid/wg-private.key ]]; then
-        wg_pub="$(wg pubkey < /run/elektrine-maid/wg-private.key 2>/dev/null | tr -d '[:space:]' || true)"
-      fi
-    fi
-    if [[ -n "$wg_pub" ]]; then
-      NODE_WG_PUBLIC_KEY="$wg_pub"
+      elapsed=0
+      while true; do
+        local wg_pub=""
+        wg_pub="$(wg show wg0 public-key 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ -z "$wg_pub" && -r /run/elektrine-maid/wg-private.key ]]; then
+          wg_pub="$(wg pubkey < /run/elektrine-maid/wg-private.key 2>/dev/null | tr -d '[:space:]' || true)"
+        fi
+        if [[ -n "$wg_pub" ]]; then
+          NODE_WG_PUBLIC_KEY="$wg_pub"
+          break
+        fi
+        [[ "$elapsed" -ge "$wait_secs" ]] && break
+        sleep 1
+        elapsed=$(( elapsed + 1 ))
+      done
     fi
   fi
 }

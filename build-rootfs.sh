@@ -319,7 +319,7 @@ install -m 0644 "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.service
 install -m 0644 "${REPO_SRC}/deploy/host/etc/systemd/system/elektrine-firewall.service" "${ROOTFS}/etc/systemd/system/elektrine-firewall.service"
 install -m 0644 "${REPO_SRC}/scripts/maid/elektrine-maid-agent.service" "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service"
 
-cat > "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/condition.conf" <<'EOF'
+cat > "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/10-condition.conf" <<'EOF'
 [Unit]
 ConditionPathExists=/etc/elektrine-maid-agent.env
 After=elektrine-uki-mount-data.service
@@ -1605,6 +1605,9 @@ EnvironmentFile=-/run/elektrine/role-env/kt-witness.env
 EnvironmentFile=-/etc/elektrine-kt-witness.env
 EOF
 
+    rm -f "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/10-condition.conf" \
+          "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/condition.conf"
+
     cat > "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/20-node.conf" <<'EOF'
 [Unit]
 ConditionPathExists=
@@ -1794,6 +1797,9 @@ set -uo pipefail
   cat /run/elektrine-uki-mount.status 2>/dev/null || echo "mount_status=missing"
   if [[ -r /run/elektrine/node-role-mask.sha256 ]]; then
     printf 'role_mask_digest=%s\n' "$(cat /run/elektrine/node-role-mask.sha256 2>/dev/null || true)"
+  fi
+  if [[ -r /run/elektrine/nftables-node.conf ]]; then
+    grep -m1 '^# Public interface:' /run/elektrine/nftables-node.conf 2>/dev/null || true
   fi
   echo "--- lockdown ---"
   cat /sys/kernel/security/lockdown 2>/dev/null || echo "unknown"

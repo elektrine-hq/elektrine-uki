@@ -713,8 +713,16 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "elektrine-node-heartbeat.timer",
             "ConditionPathExists=/run/elektrine/node-role-mask.sha256",
             "tcp dport 25 counter drop",
+            "elektrine-maid-agent.service.d/10-condition.conf",
+            'rm -f "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/10-condition.conf"',
         ]:
             self.assertIn(node_token, build_src, msg=f"missing required node UKI token {node_token!r}")
+
+        self.assertNotIn(
+            "elektrine-maid-agent.service.d/condition.conf\" <<'EOF'",
+            build_src,
+            msg="elektrine-maid-agent condition.conf sorts after 20-node.conf and skips maid-node on node UKIs",
+        )
 
         self.assertIn("elektrine-sealed-secrets.bin", mount_sh)
         self.assertIn("elektrine-kt-witness-state.bin", mount_sh)
