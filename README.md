@@ -38,17 +38,20 @@ with no persistent writable root filesystem.
   AMD SEV-SNP `GET /attestation`, `uki-seal`, and `nftables`).
 - **`node`** — Unified multi-role AMD SEV-SNP Elektrine Compute image
   (`elektrine-node.efi`) bundling `maid-node`, `elektrine-edge`, `caddy`,
-  `mta-inbound`, `mta-outbound`, `rspamd`, `kt-witness`, `uki-seal`, and
-  `elektrine-node-bootstrap`. All role daemons stay disabled by default until
-  `elektrine-node-bootstrap.service` validates `/run/elektrine/node.env`
-  (unsealed via `uki-seal`), verifies the canonical SHA-256 `role_mask_digest`
+  `mta-inbound`, `mta-outbound`, `rspamd`, `kt-witness`, `monarch`, `uki-seal`,
+  and `elektrine-node-bootstrap`. All role daemons stay disabled by default
+  until `elektrine-node-bootstrap.service` validates `/run/elektrine/node.env`
+  (bootstrapped over hardware-attested X25519+AES-256-GCM or unsealed via
+  `uki-seal`), verifies the canonical SHA-256 `role_mask_digest`
   (`elektrine-node-roles-v1:<sorted_roles>:rspamd=<bool>`), applies strict
   role-scoped `nftables` (TCP `22` unconditionally blocked; inbound/outbound TCP
   `25` blocked unless `mta_relay` is enabled), starts only selected role units
-  (`maid_exit`, `mta_relay`, `edge_proxy`, `kt_witness`, `ohttp_relay`), and
-  posts signed boot attestation (`POST /api/compute/:public_id/attest` with
-  `role_mask_digest` bound into AMD SEV-SNP `REPORT_DATA`) and periodic
-  heartbeats (`POST /api/compute/:public_id/heartbeat`).
+  (`maid_exit`, `mta_relay`, `edge_proxy`, `kt_witness`, `ohttp_relay`,
+  `monarch_oracle`), automatically rotates ephemeral `:8443`/SMTP TLS certs
+  before expiry, and posts signed boot attestation
+  (`POST /api/compute/:public_id/attest` with `role_mask_digest` bound into AMD
+  SEV-SNP `REPORT_DATA`) and periodic heartbeats
+  (`POST /api/compute/:public_id/heartbeat`).
 
 ## Building
 
@@ -68,9 +71,12 @@ Optional environment variables:
 
 ## Verifying a release
 
-Compare the `elektrine-<profile>.efi` SHA-256 and `sev_snp_measurement` from the
-release `.manifest.json` using `sev-snp-measure` against your hypervisor's OVMF
-firmware, then cross-check against Elektrine's signed pin feed:
+Compare the `elektrine-<profile>.efi` SHA-256 and reproduce the AMD SEV-SNP
+launch digest using the `sev_snp_measure_cmd` command in `.manifest.json`
+against your hypervisor's OVMF firmware, then cross-check against Elektrine's
+signed pin feed (for `mx`/`edge` fleet UKIs) or per-VM `SevSnpMeasure` against
+`apps/elektrine/priv/security/servury_measured_releases.json` (for Dedicated
+Compute `node` UKIs):
 
 - Pin list & signatures: `https://elektrine.com/api/attestations/uki-pins`
   (`.asc` and `.mldsa65.sig`)

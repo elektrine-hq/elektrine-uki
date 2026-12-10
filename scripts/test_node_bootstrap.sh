@@ -184,12 +184,12 @@ fi
 assert_fails "render_nftables_rules rejects unknown role" render_nftables_rules "maid_exit,rogue_role"
 assert_fails "render_nftables_rules rejects bad iface" render_nftables_rules "maid_exit" "eth0;drop"
 
-# 3a. maid_exit alone: UDP 51820 + TCP 443; TCP 22 & TCP 25 blocked inbound & outbound
+# 3a. maid_exit alone: UDP 51820; TCP 22, 25, and unused TCP 443 closed
 nft_maid="$(render_nftables_rules "maid_exit")"
 assert_contains "$nft_maid" "type filter hook input priority 0; policy drop;" "maid_exit input defaults to drop"
 assert_contains "$nft_maid" "tcp dport 22 counter drop" "maid_exit blocks TCP 22"
 assert_contains "$nft_maid" "tcp dport 25 counter drop" "maid_exit blocks TCP 25"
-assert_contains "$nft_maid" 'iifname "eth0" tcp dport { 443 } accept' "maid_exit alone opens TCP 443"
+assert_not_contains "$nft_maid" 'tcp dport { 443 }' "maid_exit alone does not open unused TCP 443"
 assert_contains "$nft_maid" 'iifname "eth0" udp dport { 51820 } accept' "maid_exit opens UDP 51820"
 assert_contains "$nft_maid" 'iifname "wg*" udp dport 53 accept' "maid_exit allows wg* DNS filtering UDP 53"
 assert_contains "$nft_maid" 'iifname "wg*" tcp dport { 53, 51821 } accept' "maid_exit allows wg* DNS TCP 53 and PQ PSK 51821"
@@ -205,10 +205,10 @@ assert_contains "$nft_combo" "elektrine-edge owns TCP 443 (SNI-muxes VLESS)" "ma
 assert_contains "$nft_combo" "tcp dport 25 counter drop" "maid_exit+edge_proxy blocks TCP 25"
 assert_contains "$nft_combo" "tcp dport 22 counter drop" "maid_exit+edge_proxy blocks TCP 22"
 
-# 3c. mta_relay ON: opens TCP 25, 465, 587, 8443 inbound & 25, 465, 587 outbound + loopback 127.0.0.1 admin socket; TCP 22 still closed
+# 3c. mta_relay ON: opens TCP 25, 8443 inbound & 25, 465, 587 outbound + loopback 127.0.0.1 admin socket; TCP 22 still closed
 nft_mta="$(render_nftables_rules "mta_relay")"
 assert_contains "$nft_mta" "tcp dport 22 counter drop" "mta_relay still blocks TCP 22"
-assert_contains "$nft_mta" 'iifname "eth0" tcp dport { 25, 465, 587, 8443 } accept' "mta_relay opens inbound TCP 25, 465, 587, 8443"
+assert_contains "$nft_mta" 'iifname "eth0" tcp dport { 25, 8443 } accept' "mta_relay opens inbound TCP 25, 8443"
 assert_contains "$nft_mta" "tcp dport { 25, 465, 587 } accept" "mta_relay allows outbound TCP 25, 465, 587"
 assert_contains "$nft_mta" 'iifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1' "mta_relay allows loopback 127.0.0.1 admin socket"
 assert_not_contains "$nft_mta" "tcp dport 25 counter drop" "mta_relay removes outbound/inbound port 25 block"
@@ -228,7 +228,7 @@ assert_contains "$nft_kt" "tcp dport 25 counter drop" "kt_witness blocks TCP 25"
 
 # 3f. All 5 roles combined
 nft_all="$(render_nftables_rules "maid_exit,mta_relay,edge_proxy,kt_witness,ohttp_relay")"
-assert_contains "$nft_all" 'iifname "eth0" tcp dport { 25, 80, 443, 465, 587, 8443 } accept' "all roles merge sorted unique TCP ports"
+assert_contains "$nft_all" 'iifname "eth0" tcp dport { 25, 80, 443, 8443 } accept' "all roles merge sorted unique TCP ports"
 assert_contains "$nft_all" 'iifname "eth0" udp dport { 443, 51820 } accept' "all roles merge sorted unique UDP ports"
 assert_contains "$nft_all" "tcp dport 22 counter drop" "all roles still block TCP 22"
 
@@ -1092,7 +1092,7 @@ detected_ens3="$(PATH="${fake_ip_dir}:${PATH}" detect_public_iface)"
 assert_eq "ens3" "$detected_ens3" "detect_public_iface resolves default-route NIC ens3 instead of hardcoding eth0"
 
 nft_ens3="$(render_nftables_rules "mta_relay" "$detected_ens3")"
-assert_contains "$nft_ens3" 'iifname "ens3" tcp dport { 25, 465, 587, 8443 } accept' \
+assert_contains "$nft_ens3" 'iifname "ens3" tcp dport { 25, 8443 } accept' \
   "mta_relay firewall binds detected NIC ens3 for SMTP + :8443"
 
 # 9b. configure_role_runtime_env computes NODE_TLS_CERT_SHA256 & emits node-edge.caddy only for edge/ohttp roles
@@ -1156,6 +1156,91 @@ assert_contains "$(cat "${ohttp_caddy_dir}/node-edge.caddy")" "https://${NODE_HO
   "node-edge.caddy declares explicit ACME site block for node hostname"
 assert_contains "$(cat "${ohttp_caddy_dir}/node-8443.caddy")" "auto_https off" \
   "node-8443.caddy runs standalone with auto_https off"
+
+# 9e. mta.env clears ELEKTRINE_RSPAMD_SOCKET when rspamd=false and enables it when rspamd=true
+assert_contains "$(cat "${mta_only_env_dir}/mta.env")" "ELEKTRINE_RSPAMD_SOCKET=" \
+  "mta.env explicitly sets empty ELEKTRINE_RSPAMD_SOCKET when rspamd=false"
+assert_not_contains "$(cat "${mta_only_env_dir}/mta.env")" "ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock" \
+  "mta.env does not enable rspamd socket when rspamd=false"
+
+mta_rspamd_env_dir="${TMP_ROOT}/role_env_mta_rspamd"
+NODE_ROLES="mta_relay"
+NODE_RSPAMD_ENABLED="true"
+NODE_ROLE_ENV_DIR="$mta_rspamd_env_dir" \
+NODE_TLS_DIR="$mta_only_tls_dir" \
+NODE_CADDY_SNIPPET_DIR="${TMP_ROOT}/caddy_mta_rspamd" \
+NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  configure_role_runtime_env
+NODE_RSPAMD_ENABLED="false"
+assert_contains "$(cat "${mta_rspamd_env_dir}/mta.env")" "ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock" \
+  "mta.env enables rspamd socket when NODE_RSPAMD_ENABLED=true"
+
+# 9f. tls_spki_sha256 and kernel_lockdown bound in signed attestation + ephemeral cert rotation
+expected_spki_sha="$(_cert_spki_sha256_hex "${mta_only_tls_dir}/fullchain.pem")"
+assert_eq "$expected_spki_sha" "$NODE_TLS_SPKI_SHA256" \
+  "configure_role_runtime_env exports ephemeral cert SPKI SHA-256 into NODE_TLS_SPKI_SHA256"
+
+fake_lockdown="${TMP_ROOT}/lockdown"
+printf 'none integrity [confidentiality]\n' > "$fake_lockdown"
+spki_att_json="$(
+  NODE_ATTEST_KEY_PEM="${TMP_ROOT}/pin-attest-ed25519.pem" \
+  NODE_BOOT_ID="test-boot-spki-001" \
+  NODE_KERNEL_RELEASE="6.12.0-elektrine-node-uki" \
+  NODE_BIN_DIR="${TMP_ROOT}/bin" \
+  NODE_PROC_ROOT="$fake_proc_clean" \
+  NODE_SHELL_ROOT="${TMP_ROOT}/empty_root" \
+  NODE_TLS_DIR="$mta_only_tls_dir" \
+  NODE_LOCKDOWN_FILE="$fake_lockdown" \
+  NODE_SEV_GUEST_DEV="${TMP_ROOT}/no-sev-guest" \
+  build_attestation_metadata "mta-pin.nodes.elektrine.com" "mta_relay" "false"
+)"
+spki_att_val="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["measurements"].get("tls_spki_sha256", ""))' "$spki_att_json")"
+lockdown_att_val="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["measurements"].get("kernel_lockdown", ""))' "$spki_att_json")"
+assert_eq "$expected_spki_sha" "$spki_att_val" \
+  "build_attestation_metadata binds tls_spki_sha256 into signed measurements"
+assert_eq "confidentiality" "$lockdown_att_val" \
+  "build_attestation_metadata binds kernel_lockdown into signed measurements"
+
+# Rotation leaves fresh cert untouched and rotates when threshold exceeds remaining lifetime
+rot_tls_dir="${TMP_ROOT}/tls_rotate_test"
+NODE_ROLES="mta_relay"
+NODE_TLS_DIR="$rot_tls_dir" NODE_TLS_CERT_DAYS=30 ensure_ephemeral_node_tls_cert 1
+before_rot_sha="$(_cert_sha256_hex "${rot_tls_dir}/fullchain.pem")"
+NODE_TLS_DIR="$rot_tls_dir" NODE_TLS_ROTATE_WITHIN_SECS=864000 NODE_TLS_SKIP_REATTEST=1 \
+  NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+  NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  rotate_ephemeral_node_tls_cert_if_needed 0
+still_rot_sha="$(_cert_sha256_hex "${rot_tls_dir}/fullchain.pem")"
+assert_eq "$before_rot_sha" "$still_rot_sha" \
+  "rotate_ephemeral_node_tls_cert_if_needed skips rotation when >10d remaining"
+
+NODE_TLS_DIR="$rot_tls_dir" NODE_TLS_ROTATE_WITHIN_SECS=3000000 NODE_TLS_SKIP_REATTEST=1 \
+  NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+  NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  rotate_ephemeral_node_tls_cert_if_needed 0
+after_rot_sha="$(_cert_sha256_hex "${rot_tls_dir}/fullchain.pem")"
+if [[ -n "$after_rot_sha" && "$after_rot_sha" != "$before_rot_sha" ]]; then
+  PASS_COUNT=$(( PASS_COUNT + 1 ))
+  printf 'PASS: %s\n' "rotate_ephemeral_node_tls_cert_if_needed mints fresh cert when expiring within window"
+else
+  FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+  printf 'FAIL: %s\n' "rotate_ephemeral_node_tls_cert_if_needed did not rotate expiring cert" >&2
+fi
+
+# 9g. monarch_oracle + mta_relay proxies /api/v1/blind/* and /status on :8443
+monarch_caddy_dir="${TMP_ROOT}/caddy_monarch_mta"
+NODE_ROLES="mta_relay,monarch_oracle"
+NODE_ROLE_ENV_DIR="${TMP_ROOT}/role_env_monarch_mta" \
+NODE_TLS_DIR="$mta_only_tls_dir" \
+NODE_CADDY_SNIPPET_DIR="$monarch_caddy_dir" \
+NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  configure_role_runtime_env
+assert_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "/api/v1/blind/*" \
+  "monarch_oracle+mta_relay proxies /api/v1/blind/* to 127.0.0.1:18081"
+assert_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "/status" \
+  "monarch_oracle+mta_relay proxies /status to 127.0.0.1:18081"
 
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then

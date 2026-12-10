@@ -60,6 +60,15 @@ _cert_sha256_hex() {
   openssl x509 -in "$cert_path" -outform DER 2>/dev/null | _sha256_hex_stdin
 }
 
+_cert_spki_sha256_hex() {
+  local cert_path="$1"
+  [[ -s "$cert_path" ]] || return 1
+  command -v openssl >/dev/null 2>&1 || return 1
+  openssl x509 -in "$cert_path" -pubkey -noout 2>/dev/null \
+    | openssl pkey -pubin -outform DER 2>/dev/null \
+    | _sha256_hex_stdin
+}
+
 detect_public_iface() {
   local detected=""
   if command -v ip >/dev/null 2>&1; then
@@ -285,7 +294,7 @@ render_nftables_rules() {
   local -a udp_ports=()
 
   if [[ "$has_mta" -eq 1 ]]; then
-    tcp_ports+=(25 465 587 8443)
+    tcp_ports+=(25 8443)
   fi
 
   if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
@@ -295,9 +304,6 @@ render_nftables_rules() {
 
   if [[ "$has_maid" -eq 1 ]]; then
     udp_ports+=(51820)
-    if [[ "$has_edge" -eq 0 ]]; then
-      tcp_ports+=(443)
-    fi
   fi
 
   if [[ "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
@@ -500,9 +506,9 @@ resolve_role_units() {
   fi
 
   if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
-    units+=(elektrine-edge.service elektrine-edge-export-ech.timer)
+    units+=(elektrine-edge.service elektrine-edge-seal-caddy-cache.timer)
     if [[ "$has_edge" -eq 1 ]]; then
-      units+=(elektrine-edge-caddy-reload.path elektrine-edge-seal-caddy-cache.timer elektrine-edge-ingress.service)
+      units+=(elektrine-edge-export-ech.timer elektrine-edge-caddy-reload.path elektrine-edge-ingress.service)
     fi
   fi
 
@@ -777,11 +783,19 @@ build_attestation_metadata() {
   local kt_pubkey="${NODE_KT_WITNESS_PUBLIC_KEY:-}"
   local sev_report="${NODE_SEV_SNP_REPORT_B64:-}"
   local tls_cert_sha256="${NODE_TLS_CERT_SHA256:-}"
-  if [[ -z "$tls_cert_sha256" ]]; then
+  local tls_spki_sha256="${NODE_TLS_SPKI_SHA256:-}"
+  if [[ -z "$tls_cert_sha256" || -z "$tls_spki_sha256" ]]; then
     local default_tls_cert="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}/fullchain.pem"
     if [[ -s "$default_tls_cert" && ! -L "$default_tls_cert" ]]; then
-      tls_cert_sha256="$(_cert_sha256_hex "$default_tls_cert" || true)"
+      [[ -z "$tls_cert_sha256" ]] && tls_cert_sha256="$(_cert_sha256_hex "$default_tls_cert" || true)"
+      [[ -z "$tls_spki_sha256" ]] && tls_spki_sha256="$(_cert_spki_sha256_hex "$default_tls_cert" || true)"
     fi
+  fi
+
+  local lockdown_mode="${NODE_KERNEL_LOCKDOWN:-}"
+  local lockdown_file="${NODE_LOCKDOWN_FILE:-/sys/kernel/security/lockdown}"
+  if [[ -z "$lockdown_mode" && -r "$lockdown_file" ]]; then
+    lockdown_mode="$(sed -n 's/.*\[\([a-z]*\)\].*/\1/p' "$lockdown_file" 2>/dev/null | head -n 1 || true)"
   fi
 
   local proc_mounts_file="${NODE_PROC_MOUNTS_FILE:-${proc_root}/mounts}"
@@ -869,6 +883,8 @@ build_attestation_metadata() {
     NODE_ATT_WG_PUBKEY="$wg_pubkey" \
     NODE_ATT_KT_PUBKEY="$kt_pubkey" \
     NODE_ATT_TLS_CERT_SHA256="$tls_cert_sha256" \
+    NODE_ATT_TLS_SPKI_SHA256="$tls_spki_sha256" \
+    NODE_ATT_KERNEL_LOCKDOWN="$lockdown_mode" \
     NODE_ATT_ECH_CFG="$ech_cfg" \
     NODE_ATT_OHTTP_CFG="$ohttp_cfg" \
     NODE_ATT_PROC_MOUNTS_FILE="$proc_mounts_file" \
@@ -1037,6 +1053,14 @@ if kt_pub:
 tls_cert_sha256 = os.environ.get("NODE_ATT_TLS_CERT_SHA256", "").strip().lower()
 if tls_cert_sha256 and re.fullmatch(r"[0-9a-f]{64}", tls_cert_sha256):
     measurements["tls_cert_sha256"] = tls_cert_sha256
+
+tls_spki_sha256 = os.environ.get("NODE_ATT_TLS_SPKI_SHA256", "").strip().lower()
+if tls_spki_sha256 and re.fullmatch(r"[0-9a-f]{64}", tls_spki_sha256):
+    measurements["tls_spki_sha256"] = tls_spki_sha256
+
+kernel_lockdown = os.environ.get("NODE_ATT_KERNEL_LOCKDOWN", "").strip().lower()
+if kernel_lockdown in ("none", "integrity", "confidentiality"):
+    measurements["kernel_lockdown"] = kernel_lockdown
 
 ech_cfg = os.environ.get("NODE_ATT_ECH_CFG", "").strip()
 if ech_cfg:
@@ -2091,10 +2115,12 @@ _write_atomic() {
 }
 
 ensure_ephemeral_node_tls_cert() {
+  local force_rotate="${1:-0}"
   local tls_dir="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}"
   local cert_path="${tls_dir}/fullchain.pem"
   local key_path="${tls_dir}/privkey.pem"
-  if [[ -s "$cert_path" && -s "$key_path" ]]; then
+  local cert_days="${NODE_TLS_CERT_DAYS:-30}"
+  if [[ "$force_rotate" != "1" && -s "$cert_path" && -s "$key_path" ]]; then
     return 0
   fi
   mkdir -p "$tls_dir"
@@ -2105,15 +2131,68 @@ ensure_ephemeral_node_tls_cert() {
   if [[ -n "${NODE_CUSTOM_DOMAIN:-}" && "${NODE_CUSTOM_DOMAIN}" != "$cn" ]]; then
     san="${san},DNS:${NODE_CUSTOM_DOMAIN}"
   fi
+  local tmp_cert="${cert_path}.tmp.$$"
+  local tmp_key="${key_path}.tmp.$$"
   umask 077
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-    -nodes -days 30 \
+    -nodes -days "$cert_days" \
     -subj "/CN=${cn}" \
     -addext "subjectAltName=${san}" \
-    -keyout "$key_path" \
-    -out "$cert_path" >/dev/null 2>&1
-  chmod 0640 "$cert_path" "$key_path"
-  chown 0:10001 "$cert_path" "$key_path" 2>/dev/null || true
+    -keyout "$tmp_key" \
+    -out "$tmp_cert" >/dev/null 2>&1
+  chmod 0640 "$tmp_cert" "$tmp_key"
+  chown 0:10001 "$tmp_cert" "$tmp_key" 2>/dev/null || true
+  mv -f "$tmp_key" "$key_path"
+  mv -f "$tmp_cert" "$cert_path"
+}
+
+rotate_ephemeral_node_tls_cert_if_needed() {
+  local force_rotate="${1:-0}"
+  local has_mta=0 has_kt=0 has_monarch=0
+  role_enabled "$NODE_ROLES" "mta_relay" && has_mta=1
+  role_enabled "$NODE_ROLES" "kt_witness" && has_kt=1
+  role_enabled "$NODE_ROLES" "monarch_oracle" && has_monarch=1
+  if [[ "$has_mta" -eq 0 && "$has_kt" -eq 0 && "$has_monarch" -eq 0 ]]; then
+    return 0
+  fi
+
+  local synced_cert="${NODE_SYNCED_TLS_CERT:-/opt/elektrine/certs/elektrine.com.fullchain.pem}"
+  local synced_key="${NODE_SYNCED_TLS_KEY:-/opt/elektrine/certs/elektrine.com.key.pem}"
+  if [[ -s "$synced_cert" && -s "$synced_key" && ! -L "$synced_cert" && ! -L "$synced_key" ]]; then
+    return 0
+  fi
+
+  local tls_dir="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}"
+  local cert_path="${tls_dir}/fullchain.pem"
+  local key_path="${tls_dir}/privkey.pem"
+  local rotate_within_secs="${NODE_TLS_ROTATE_WITHIN_SECS:-864000}"
+
+  local needs_rotate=0
+  if [[ "$force_rotate" == "1" || ! -s "$cert_path" || ! -s "$key_path" ]]; then
+    needs_rotate=1
+  elif command -v openssl >/dev/null 2>&1; then
+    if ! openssl x509 -checkend "$rotate_within_secs" -noout -in "$cert_path" >/dev/null 2>&1; then
+      needs_rotate=1
+    fi
+  fi
+
+  [[ "$needs_rotate" -eq 0 ]] && return 0
+
+  ensure_ephemeral_node_tls_cert 1
+  NODE_TLS_CERT_SHA256="$(_cert_sha256_hex "$cert_path" || true)"
+  NODE_TLS_SPKI_SHA256="$(_cert_spki_sha256_hex "$cert_path" || true)"
+
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl restart --no-block elektrine-node-control-tls.service 2>/dev/null || true
+    if [[ "$has_mta" -eq 1 ]]; then
+      systemctl restart --no-block elektrine-mta-inbound.service 2>/dev/null || true
+    fi
+  fi
+
+  if [[ "${NODE_TLS_SKIP_REATTEST:-0}" != "1" ]]; then
+    collect_live_role_keys
+    post_node_attestation
+  fi
 }
 
 configure_role_runtime_env() {
@@ -2130,6 +2209,7 @@ configure_role_runtime_env() {
 
   local tls_cert="" tls_key=""
   NODE_TLS_CERT_SHA256=""
+  NODE_TLS_SPKI_SHA256=""
   if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
     local synced_cert="${NODE_SYNCED_TLS_CERT:-/opt/elektrine/certs/elektrine.com.fullchain.pem}"
     local synced_key="${NODE_SYNCED_TLS_KEY:-/opt/elektrine/certs/elektrine.com.key.pem}"
@@ -2144,11 +2224,16 @@ configure_role_runtime_env() {
     fi
     if [[ -s "$tls_cert" ]]; then
       NODE_TLS_CERT_SHA256="$(_cert_sha256_hex "$tls_cert" || true)"
+      NODE_TLS_SPKI_SHA256="$(_cert_spki_sha256_hex "$tls_cert" || true)"
     fi
   fi
 
   if [[ "$has_mta" -eq 1 ]]; then
     local mta_env="${NODE_ROLE_ENV_DIR}/mta.env"
+    local rspamd_socket=""
+    if [[ "$(normalize_bool "${NODE_RSPAMD_ENABLED:-false}")" == "true" ]]; then
+      rspamd_socket="/run/elektrine/rspamd.sock"
+    fi
     local mta_body
     mta_body="PHOENIX_BASE_URL=${ELEKTRINE_API_BASE_URL%/}
 MTA_WEBHOOK_URL=${ELEKTRINE_API_BASE_URL%/}/api/mta/inbound
@@ -2158,6 +2243,7 @@ MTA_OUTBOUND_API_KEY=${NODE_API_KEY}
 ELEKTRINE_MX_HOSTNAME=${NODE_HOSTNAME}
 ELEKTRINE_MX_ROLE=dedicated
 ELEKTRINE_PRIMARY_DOMAIN=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}
+ELEKTRINE_RSPAMD_SOCKET=${rspamd_socket}
 ELEKTRINE_TLS_CERT=${tls_cert}
 ELEKTRINE_TLS_KEY=${tls_key}"
     _write_atomic "$mta_env" 0600 "$mta_body"
@@ -2263,7 +2349,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
-  @monarch_paths path /oracle /oracle/* /v1/oracle/*
+  @monarch_paths path /oracle /oracle/* /v1/oracle/* /status /api/v1/blind/*
   handle @monarch_paths {
     reverse_proxy 127.0.0.1:18081
   }
@@ -2291,7 +2377,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
-  @monarch_paths path /oracle /oracle/* /v1/oracle/*
+  @monarch_paths path /oracle /oracle/* /v1/oracle/* /status /api/v1/blind/*
   handle @monarch_paths {
     reverse_proxy 127.0.0.1:18081
   }
@@ -2529,11 +2615,9 @@ collect_live_role_keys() {
 
 post_node_attestation() {
   local endpoint="${ELEKTRINE_API_BASE_URL%/}/api/compute/${NODE_PUBLIC_ID}/attest"
-  local payload
-  payload="$(NODE_ATT_WRITE_REPORT_DATA="$NODE_REPORT_DATA_FILE" build_attestation_metadata "$NODE_HOSTNAME" "$NODE_ROLES" "$NODE_RSPAMD_ENABLED")" || return 1
-
-  local attempt delay=2
+  local attempt delay=2 payload
   for attempt in 1 2 3 4 5; do
+    payload="$(NODE_ATT_WRITE_REPORT_DATA="$NODE_REPORT_DATA_FILE" build_attestation_metadata "$NODE_HOSTNAME" "$NODE_ROLES" "$NODE_RSPAMD_ENABLED")" || return 1
     if curl -fsS --max-time 20 \
       -X POST "$endpoint" \
       -H "Authorization: Bearer ${NODE_API_KEY}" \
@@ -2606,10 +2690,15 @@ main() {
       ;;
     heartbeat)
       load_node_env "${NODE_ENV_PATH:-$NODE_ENV_FILE}"
+      rotate_ephemeral_node_tls_cert_if_needed 0 || true
       post_node_heartbeat
       ;;
+    rotate-tls)
+      load_node_env "${NODE_ENV_PATH:-$NODE_ENV_FILE}"
+      rotate_ephemeral_node_tls_cert_if_needed 1
+      ;;
     *)
-      echo "Usage: $0 [bootstrap|attest|heartbeat]" >&2
+      echo "Usage: $0 [bootstrap|attest|heartbeat|rotate-tls]" >&2
       return 2
       ;;
   esac

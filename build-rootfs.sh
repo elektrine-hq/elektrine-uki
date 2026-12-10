@@ -304,6 +304,7 @@ Name=eth* en*
 [Network]
 DHCP=yes
 IPv6AcceptRA=yes
+KeepConfiguration=static
 
 [DHCPv4]
 UseDNS=no
@@ -454,7 +455,6 @@ Environment=ELEKTRINE_PRIMARY_DOMAIN=elektrine.com
 Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
 Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
 Environment=ELEKTRINE_DKIM_SELECTOR=default
-Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
 Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
@@ -1499,6 +1499,14 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
+PrivateTmp=true
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LockPersonality=true
+RestrictSUIDSGID=true
+MemoryMax=128M
 LimitCORE=0
 Restart=on-failure
 RestartSec=2s
@@ -1561,7 +1569,6 @@ Environment=ELEKTRINE_MX_ROLE=dedicated
 Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
 Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
 Environment=ELEKTRINE_DKIM_SELECTOR=default
-Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
 Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
@@ -1603,7 +1610,6 @@ Environment=ELEKTRINE_MX_ROLE=dedicated
 Environment=ELEKTRINE_SMTP_LISTEN_V4=0.0.0.0:25
 Environment=ELEKTRINE_SMTP_LISTEN_V6=[::]:25
 Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
-Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 EnvironmentFile=-/run/elektrine/role-env/mta.env
 EnvironmentFile=-/opt/elektrine-mta/mta.env
@@ -1663,6 +1669,7 @@ ConditionPathExists=
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
 
 [Service]
+Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=0
 EnvironmentFile=
 EnvironmentFile=-/run/elektrine/role-env/monarch.env
 EnvironmentFile=-/opt/elektrine-monarch/monarch.env
@@ -1848,7 +1855,7 @@ set -uo pipefail
     wg show wg-mesh latest-handshakes 2>/dev/null || true
   fi
   echo "--- units ---"
-  for u in systemd-networkd elektrine-node-bootstrap elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-maid-agent elektrine-edge elektrine-kt-witness caddy; do
+  for u in systemd-networkd elektrine-node-bootstrap elektrine-node-control-tls elektrine-rspamd elektrine-mta-inbound elektrine-mta-outbound elektrine-monarch elektrine-maid-agent elektrine-edge elektrine-kt-witness caddy; do
     state="$(systemctl is-active "$u" 2>/dev/null || true)"
     printf '%s=%s ' "$u" "${state:-unknown}"
   done
