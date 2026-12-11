@@ -1611,10 +1611,14 @@ Description=Elektrine Dedicated Node Role-Mask Verifier, Firewall, and SEV-SNP A
 After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-firewall.service
 Wants=network-online.target
 Before=elektrine-uki-boot-status.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+Restart=on-failure
+RestartSec=15s
 StandardOutput=journal
 StandardError=journal
 ExecStart=/usr/local/sbin/elektrine-node-bootstrap bootstrap
