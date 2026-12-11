@@ -169,7 +169,7 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             },
         )
 
-    def test_mta_env_strips_monarch_keys_and_install_splits_legacy_monarch_env(self) -> None:
+    def test_mta_env_strips_monarch_keys_and_installs_dedicated_monarch_env(self) -> None:
         parsed = self.run_sanitize(
             "MTA_ENV_ALLOW_RE",
             "\n".join(
@@ -188,10 +188,15 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             src = root / "src"
             ram = root / "ram"
             (src / "opt/elektrine-mta").mkdir(parents=True)
+            (src / "opt/elektrine-monarch").mkdir(parents=True)
             (src / "opt/elektrine-mta/mta.env").write_text(
                 "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com\n"
-                "MONARCH_ORACLE_API_KEY=oracle-legacy\n"
-                "MONARCH_ADMIN_API_KEY=admin-legacy\n",
+                "MONARCH_ORACLE_API_KEY=leaked-in-mta\n",
+                encoding="utf-8",
+            )
+            (src / "opt/elektrine-monarch/monarch.env").write_text(
+                "MONARCH_ORACLE_API_KEY=oracle-dedicated\n"
+                "MONARCH_ADMIN_API_KEY=admin-dedicated\n",
                 encoding="utf-8",
             )
             status = root / "status"
@@ -205,8 +210,8 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             mta_text = (ram / "opt/elektrine-mta/mta.env").read_text(encoding="utf-8")
             monarch_text = (ram / "opt/elektrine-monarch/monarch.env").read_text(encoding="utf-8")
             self.assertNotIn("MONARCH_", mta_text)
-            self.assertIn("MONARCH_ORACLE_API_KEY=oracle-legacy", monarch_text)
-            self.assertIn("MONARCH_ADMIN_API_KEY=admin-legacy", monarch_text)
+            self.assertIn("MONARCH_ORACLE_API_KEY=oracle-dedicated", monarch_text)
+            self.assertIn("MONARCH_ADMIN_API_KEY=admin-dedicated", monarch_text)
 
     def test_maid_and_kt_witness_cannot_override_security_invariants(self) -> None:
         maid = self.run_sanitize(
@@ -515,12 +520,22 @@ class TestVaultAndMarkersPolicy(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_sealer.chmod(0o755)
+            fake_wg_import = root / "fake-wg-import"
+            fake_wg_import.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'mkdir -p "$2" "$3"\n'
+                'printf "[NetDev]\\nName=wg-mesh\\n" > "$2/20-elektrine-wg-mesh.netdev"\n'
+                'printf "[Match]\\nName=wg-mesh\\n" > "$2/20-elektrine-wg-mesh.network"\n',
+                encoding="utf-8",
+            )
+            fake_wg_import.chmod(0o755)
             status = root / "mount.status"
             status.write_text("", encoding="utf-8")
 
             res = run_bash(
                 f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" '
-                f'UKI_SEAL_BIN="{fake_sealer}" WG_IMPORT_BIN="{SCRIPTS_DIR / "import_wireguard.py"}" '
+                f'UKI_SEAL_BIN="{fake_sealer}" WG_IMPORT_BIN="{fake_wg_import}" '
                 f'SYSTEMD_NET_OUT_DIR="{net_out}" WG_KEY_OUT_DIR="{wg_keys}"\n'
                 f'source "{MOUNT_SCRIPT}"\n'
                 f'is_sev_guest_present() {{ return 0; }}\n'
@@ -631,8 +646,8 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             self.assertNotIn(token, build_code, msg=f"forbidden token {token!r} found in build-rootfs.sh")
 
         self.assertIsNone(
-            re.search(r"(?i)(?<!no_)netbird", build_code),
-            "netbird must not appear in build-rootfs.sh except as no_netbird marker",
+            re.search(r"(?i)netbird", build_code),
+            "netbird must not appear anywhere in build-rootfs.sh",
         )
         self.assertIsNone(
             re.search(r"\bsudo\b", build_code),
@@ -662,7 +677,6 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "kernel.sysrq = 0",
             "noexec,nosuid,nodev,lowerdir=/newroot/${dir}",
             "size=64m,mode=1777,noexec,nosuid,nodev",
-            "no_netbird=true",
             "sev_snp_sealed_secrets=true",
             "/usr/local/bin/uki-seal",
             "elektrine-uki-import-wireguard",
@@ -683,7 +697,6 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             '"${ROOTFS}/usr/bin/login"',
             '"${ROOTFS}/usr/sbin/agetty"',
             '"sealed": True',
-            '"no_netbird": True',
             '"sev_snp_sealed_secrets": True',
         ]
         for token in required_tokens:
@@ -784,6 +797,122 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             1,
             "only elektrine-uki-boot-status.service should emit to serial console",
         )
+
+        # Item #4: python3, python3-yaml, curl, and jq must NOT be installed in any UKI rootfs
+        # or invoked by elektrine-node-bootstrap.sh.
+        node_bs_src = (SCRIPTS_DIR / "elektrine-node-bootstrap.sh").read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"\b(python3|curl|jq)\b", node_bs_src),
+            "elektrine-node-bootstrap.sh must not invoke python3, curl, or jq",
+        )
+        pkg_match = re.search(r"PACKAGES=\((.*?)\)", build_src, re.DOTALL)
+        self.assertIsNotNone(pkg_match)
+        pkg_tokens = set(pkg_match.group(1).split())
+        for removed in ("python3", "python3-yaml", "curl", "jq"):
+            self.assertNotIn(
+                removed,
+                pkg_tokens,
+                f"{removed} must not be installed in sealed UKI PACKAGES",
+            )
+            self.assertIn(f'"{removed}"', verify_src)
+
+        for rust_wrapper in (
+            "exec /usr/local/bin/uki-seal import-network",
+            "exec /usr/local/bin/uki-seal import-wireguard",
+            "exec /usr/local/bin/uki-seal acme-dns",
+            "exec /usr/local/bin/uki-seal export-ech",
+        ):
+            self.assertIn(rust_wrapper, build_src)
+
+        # Item #5: strict Debian snapshot default & offline Servury measurement embedding.
+        self.assertIn('UKI_DEBIAN_SNAPSHOT_STRICT:-1', build_src)
+        self.assertIn('"servury_expected_measurements"', build_src)
+
+    def test_attested_ram_bootstrap_invoked_on_unseal_mismatch_when_pubkey_baked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            mnt = root / "mnt"
+            ram = root / "ram"
+            mnt.mkdir()
+            ram.mkdir()
+
+            # Existing vault from older UKI measurement (causes `unseal` to fail).
+            (mnt / "elektrine-sealed-secrets.bin").write_bytes(b"old-vault-bytes")
+            (mnt / "elektrine-node-id").write_text("nl-edge-01\n", encoding="utf-8")
+            pubkey = root / "uki-bootstrap-pubkey.ed25519"
+            pubkey.write_text("AAAA\n", encoding="utf-8")
+            recorded = root / "bootstrap-listen.args"
+
+            events_log = root / "events.log"
+            fake_seal = root / "uki-seal"
+            fake_seal.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'cmd="$1"; shift\n'
+                'case "$cmd" in\n'
+                "  unseal) exit 1 ;;\n"
+                f'  bootstrap-listen) printf "bootstrap-listen\\n" >> "{events_log}"; printf "%s\\n" "$@" > "{recorded}"; dst=""; vault=""; '
+                'while [[ $# -gt 0 ]]; do case "$1" in --dest-dir) dst="$2"; shift 2;; --out-vault) vault="$2"; shift 2;; *) shift;; esac; done; '
+                'mkdir -p "$dst/etc/elektrine-edge"; '
+                'printf "EDGE_SITE_NAME=nl-edge-01\\nEDGE_SITE_TOKEN=ess_ram_only\\n" > "$dst/etc/elektrine-edge/env"; '
+                'printf "new-sealed-vault" > "$vault" ;;\n'
+                "  shred) exit 0 ;;\n"
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_seal.chmod(0o755)
+            status = root / "status.txt"
+            status.write_text("", encoding="utf-8")
+
+            cmd = (
+                f'source "{MOUNT_SCRIPT}"\n'
+                'is_sev_guest_present() { return 0; }\n'
+                f'remount_rw_for_bootstrap() {{ printf "remount-rw\\n" >> "{events_log}"; return 0; }}\n'
+                f'remount_ro_after_bootstrap() {{ printf "remount-ro\\n" >> "{events_log}"; return 0; }}\n'
+                f'MOUNT_DIR="{mnt}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram}"\n'
+                f'UKI_SEAL_BIN="{fake_seal}"\n'
+                f'UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
+                'UKI_BOOTSTRAP_SKIP_NET=1\n'
+                f'load_secrets_from_mounted_data "{status}"\n'
+            )
+            res = run_bash(cmd)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            st = status.read_text(encoding="utf-8")
+            self.assertIn("secrets_vault=attested-ram-bootstrapped-and-sealed", st)
+            # Disk MUST stay read-only until after bootstrap-listen finishes.
+            events = events_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(events, ["bootstrap-listen", "remount-rw", "remount-ro"])
+            self.assertEqual((mnt / "elektrine-sealed-secrets.bin").read_text(encoding="utf-8"), "new-sealed-vault")
+            args_text = recorded.read_text(encoding="utf-8")
+            self.assertIn("--node-id\nnl-edge-01\n", args_text)
+            self.assertIn(f"--bootstrap-pubkey\n{pubkey}\n", args_text)
+            self.assertEqual(
+                (ram / "etc/elektrine-edge/env").read_text(encoding="utf-8"),
+                "EDGE_SITE_NAME=nl-edge-01\nEDGE_SITE_TOKEN=ess_ram_only\n",
+            )
+
+            # Dedicated Compute `node` UKIs with elektrine.bootstrap_nonce= on cmdline
+            # must NOT stall in uki-seal bootstrap-listen.
+            cmdline = root / "cmdline"
+            cmdline.write_text(
+                "console=ttyS0 elektrine.node_id=nod_12345678 elektrine.bootstrap_nonce=abc12345\n",
+                encoding="utf-8",
+            )
+            status2 = root / "status2.txt"
+            status2.write_text("", encoding="utf-8")
+            cmd2 = (
+                f'source "{MOUNT_SCRIPT}"\n'
+                'is_sev_guest_present() { return 0; }\n'
+                f'MOUNT_DIR="{mnt}"\n'
+                f'UKI_SEAL_BIN="{fake_seal}"\n'
+                f'UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline}"\n'
+                f'run_attested_ram_bootstrap "{status2}"\n'
+            )
+            res2 = run_bash(cmd2)
+            self.assertNotEqual(res2.returncode, 0)
 
 
 if __name__ == "__main__":

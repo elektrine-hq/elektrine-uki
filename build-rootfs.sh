@@ -59,13 +59,13 @@ export SOURCE_DATE_EPOCH
 export TZ=UTC
 export LC_ALL=C
 
-# Run sealed UKI policy, node bootstrap, and disk-network import tests inside the builder container.
+# Run sealed UKI policy and node bootstrap tests inside the builder container.
 bash -n \
   "${REPO_SRC}/deploy/uki/build-rootfs.sh" \
   "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.sh" \
   "${REPO_SRC}/deploy/uki/scripts/elektrine-node-bootstrap.sh" \
   "${REPO_SRC}/deploy/uki/scripts/test_node_bootstrap.sh"
-bash "${REPO_SRC}/deploy/uki/scripts/test_node_bootstrap.sh"
+UKI_SEAL_BIN="$UKI_SEAL_BIN" bash "${REPO_SRC}/deploy/uki/scripts/test_node_bootstrap.sh"
 python3 -m unittest discover -s "${REPO_SRC}/deploy/uki/scripts" -p 'test_*.py' -v
 
 ROOTFS="${WORK_DIR}/rootfs"
@@ -76,6 +76,9 @@ mkdir -p "$ROOTFS" "$STAGE1" "$OUT_DIR"
 # Sealed operator-zero-trust package set:
 # - NO openssh-server, NO sudo, NO cloud-init, NO netplan.io (prevents interactive
 #   post-boot root login and untrusted provider/metadata runcmd execution).
+# - NO python3, NO python3-yaml, NO curl, NO jq: all boot-time disk/network/WG
+#   importers, ECH export, ACME DNS-01, attested RAM bootstrap, and dedicated-node
+#   attestation/bootstrap helpers are compiled into `/usr/local/bin/uki-seal`.
 PACKAGES=(
   linux-image-amd64
   systemd
@@ -85,8 +88,6 @@ PACKAGES=(
   iproute2
   iputils-ping
   ca-certificates
-  curl
-  jq
   systemd-resolved
   nftables
   iptables
@@ -96,14 +97,12 @@ PACKAGES=(
   util-linux
   openssl
   kmod
-  python3
-  python3-yaml
 )
 
 if [[ "$PROFILE" == "mx" ]]; then
   PACKAGES+=(rspamd)
 elif [[ "$PROFILE" == "edge" ]]; then
-  PACKAGES+=(caddy iproute2)
+  PACKAGES+=(caddy)
 elif [[ "$PROFILE" == "node" ]]; then
   PACKAGES+=(rspamd caddy)
 fi
@@ -127,8 +126,11 @@ if ! mmdebstrap \
   trixie \
   "$ROOTFS" \
   "$DEBIAN_MIRROR"; then
-  if [[ -n "$UKI_DEBIAN_SNAPSHOT" && "${UKI_DEBIAN_SNAPSHOT_STRICT:-0}" != "1" ]]; then
-    echo "WARN: snapshot.debian.org (${UKI_DEBIAN_SNAPSHOT}) unreachable; falling back to http://deb.debian.org/debian" >&2
+  # Fail closed when UKI_DEBIAN_SNAPSHOT is pinned so builds never silently
+  # degrade into non-reproducible live-mirror snapshots unless the operator
+  # explicitly opts out with UKI_DEBIAN_SNAPSHOT_STRICT=0.
+  if [[ -n "$UKI_DEBIAN_SNAPSHOT" && "${UKI_DEBIAN_SNAPSHOT_STRICT:-1}" == "0" ]]; then
+    echo "WARN: snapshot.debian.org (${UKI_DEBIAN_SNAPSHOT}) unreachable; falling back to http://deb.debian.org/debian (UKI_DEBIAN_SNAPSHOT_STRICT=0)" >&2
     rm -rf "$ROOTFS"
     mkdir -p "$ROOTFS"
     UKI_DEBIAN_SNAPSHOT=""
@@ -142,6 +144,7 @@ if ! mmdebstrap \
       "$ROOTFS" \
       "$DEBIAN_MIRROR"
   else
+    echo "ERROR: mmdebstrap failed against pinned Debian snapshot (${UKI_DEBIAN_SNAPSHOT:-none}); refusing silent unpinned fallback (set UKI_DEBIAN_SNAPSHOT_STRICT=0 only to override)" >&2
     exit 1
   fi
 fi
@@ -172,8 +175,16 @@ install -d -m 0755 \
 install -m 0755 "$MAID_BIN" "${ROOTFS}/usr/local/bin/maid-node"
 install -m 0755 "$UKI_SEAL_BIN" "${ROOTFS}/usr/local/bin/uki-seal"
 install -m 0755 "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.sh" "${ROOTFS}/usr/local/sbin/elektrine-uki-mount-data"
-install -m 0755 "${REPO_SRC}/deploy/uki/scripts/import_disk_network.py" "${ROOTFS}/usr/local/libexec/elektrine-uki-import-network"
-install -m 0755 "${REPO_SRC}/deploy/uki/scripts/import_wireguard.py" "${ROOTFS}/usr/local/libexec/elektrine-uki-import-wireguard"
+cat > "${ROOTFS}/usr/local/libexec/elektrine-uki-import-network" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/local/bin/uki-seal import-network "$@"
+EOF
+chmod 0755 "${ROOTFS}/usr/local/libexec/elektrine-uki-import-network"
+cat > "${ROOTFS}/usr/local/libexec/elektrine-uki-import-wireguard" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/local/bin/uki-seal import-wireguard "$@"
+EOF
+chmod 0755 "${ROOTFS}/usr/local/libexec/elektrine-uki-import-wireguard"
 install -m 0755 "${REPO_SRC}/scripts/deploy/sync_mx_cert.sh" "${ROOTFS}/usr/local/sbin/elektrine-cert-sync"
 install -m 0755 "${REPO_SRC}/deploy/infra/templates/mx-firewall.sh" "${ROOTFS}/usr/local/sbin/elektrine-firewall"
 
@@ -191,7 +202,6 @@ sealed=true
 no_ssh=true
 no_pull_agent=true
 no_cloud_init=true
-no_netbird=true
 sev_snp_sealed_secrets=true
 signed_bootstrap_enforced=${SIGNED_BOOTSTRAP_ENFORCED}
 lockdown=confidentiality
@@ -819,57 +829,7 @@ EOF
 
   cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-acme-dns" <<'EOF'
 #!/usr/bin/env bash
-set -euo pipefail
-# DNS-01 ACME hook helper calling Phoenix per-site endpoint with ess_ bearer auth.
-ACTION="${1:?missing action (add|remove)}"
-FQDN="${2:?missing fqdn}"
-VALUE="${3:?missing value}"
-ENV_FILE="${EDGE_ENV_FILE:-/etc/elektrine-edge/env}"
-[[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]] || { echo "missing ${ENV_FILE}" >&2; exit 1; }
-
-EDGE_CONTROL_PLANE_URL=""
-EDGE_SITE_TOKEN=""
-while IFS= read -r line || [[ -n "$line" ]]; do
-  line="${line%$'\r'}"
-  case "$line" in
-    EDGE_CONTROL_PLANE_URL=*)
-      val="${line#EDGE_CONTROL_PLANE_URL=}"
-      val="${val#\"}" ; val="${val%\"}"
-      val="${val#\'}" ; val="${val%\'}"
-      EDGE_CONTROL_PLANE_URL="$val"
-      ;;
-    EDGE_SITE_TOKEN=*)
-      val="${line#EDGE_SITE_TOKEN=}"
-      val="${val#\"}" ; val="${val%\"}"
-      val="${val#\'}" ; val="${val%\'}"
-      EDGE_SITE_TOKEN="$val"
-      ;;
-  esac
-done < "$ENV_FILE"
-: "${EDGE_CONTROL_PLANE_URL:?EDGE_CONTROL_PLANE_URL missing}"
-: "${EDGE_SITE_TOKEN:?EDGE_SITE_TOKEN missing}"
-
-ENDPOINT="${EDGE_CONTROL_PLANE_URL%/}/_edge/site/v1/acme/txt"
-PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"domain": sys.argv[1], "value": sys.argv[2]}))' "$FQDN" "$VALUE")"
-
-case "$ACTION" in
-  add)
-    curl -fsS -X POST "$ENDPOINT" \
-      -H "Authorization: Bearer ${EDGE_SITE_TOKEN}" \
-      -H "Content-Type: application/json" \
-      -d "$PAYLOAD" >/dev/null
-    ;;
-  remove)
-    curl -fsS -X DELETE "$ENDPOINT" \
-      -H "Authorization: Bearer ${EDGE_SITE_TOKEN}" \
-      -H "Content-Type: application/json" \
-      -d "$PAYLOAD" >/dev/null
-    ;;
-  *)
-    echo "Unsupported action: $ACTION" >&2
-    exit 1
-    ;;
-esac
+exec /usr/local/bin/uki-seal acme-dns "$@"
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-acme-dns"
 
@@ -1085,92 +1045,8 @@ WantedBy=multi-user.target
 EOF
 
   cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-export-ech" <<'EOF'
-#!/usr/bin/env python3
-"""Export Caddy v2.10+ public ECHConfig entries as an RFC 9460 ECHConfigList."""
-import base64
-import grp
-import json
-import os
-import struct
-import tempfile
-
-ECH_DIR = "/run/caddy/ech/configs"
-OUT_DIR = "/run/elektrine-edge"
-OUT_FILE = os.path.join(OUT_DIR, "ech-config-list.b64")
-ECH_VERSION_RFC9460 = 0xFE0D
-
-
-def main() -> int:
-    if not os.path.isdir(ECH_DIR):
-        return 0
-
-    entries = []
-    for name in sorted(os.listdir(ECH_DIR)):
-        cfg_path = os.path.join(ECH_DIR, name, "config.bin")
-        if not os.path.isfile(cfg_path):
-            continue
-        with open(cfg_path, "rb") as fh:
-            raw = fh.read()
-        if len(raw) < 4:
-            continue
-        ver, content_len = struct.unpack(">HH", raw[:4])
-        if ver != ECH_VERSION_RFC9460 or len(raw) != 4 + content_len:
-            continue
-        created = ""
-        meta_path = os.path.join(ECH_DIR, name, "meta.json")
-        if os.path.isfile(meta_path):
-            try:
-                with open(meta_path, "r", encoding="utf-8") as mf:
-                    created = str(json.load(mf).get("created") or "")
-            except Exception:
-                created = ""
-        entries.append((created, name, raw))
-
-    if not entries:
-        return 0
-
-    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    body = b"".join(item[2] for item in entries)
-    if not (0 < len(body) <= 65535):
-        return 0
-
-    wire = struct.pack(">H", len(body)) + body
-    payload = base64.b64encode(wire).decode("ascii") + "\n"
-
-    if os.path.isfile(OUT_FILE):
-        try:
-            with open(OUT_FILE, "r", encoding="utf-8") as fh:
-                if fh.read() == payload:
-                    return 0
-        except OSError:
-            pass
-
-    os.makedirs(OUT_DIR, mode=0o750, exist_ok=True)
-    gid = -1
-    try:
-        gid = grp.getgrnam("elektrine").gr_gid
-    except KeyError:
-        pass
-
-    fd, tmp_path = tempfile.mkstemp(prefix=".ech-config-list.", dir=OUT_DIR)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tf:
-            tf.write(payload)
-        if gid >= 0:
-            os.chown(tmp_path, 0, gid)
-        os.chmod(tmp_path, 0o640)
-        os.replace(tmp_path, OUT_FILE)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+#!/usr/bin/env bash
+exec /usr/local/bin/uki-seal export-ech "$@"
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-export-ech"
 
@@ -2216,8 +2092,9 @@ python3 - <<'PY' \
   "$SIGNED_BOOTSTRAP_ENFORCED" \
   "$UKI_VCPU_COUNT" \
   "$UKI_VCPU_TYPE" \
-  "$UKI_OVMF_SHA256"
-import hashlib, json, os, sys
+  "$UKI_OVMF_SHA256" \
+  "${REPO_SRC}/apps/elektrine/priv/security/servury_measured_releases.json"
+import hashlib, json, os, struct, sys
 
 (
     efi_path,
@@ -2233,7 +2110,45 @@ import hashlib, json, os, sys
     vcpu_count,
     vcpu_type,
     ovmf_sha256,
-) = sys.argv[1:14]
+    servury_releases_path,
+) = sys.argv[1:15]
+
+def compute_servury_measurements(kernel_sha256_hex: str, releases_path: str) -> dict:
+    if not os.path.isfile(releases_path):
+        return {}
+    with open(releases_path, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    kernel_hash = bytes.fromhex(kernel_sha256_hex)
+    empty_sha256 = hashlib.sha256(b"").digest()
+    cmdline_hash = hashlib.sha256(b"\x00").digest()
+    hdr_guid = bytes([0x06,0xD6,0x38,0x94,0x22,0x4F,0xC9,0x4C,0xB4,0x79,0xA7,0x93,0xD4,0x11,0xFD,0x21])
+    cmd_guid = bytes([0xD8,0x2D,0xD0,0x97,0x20,0xBD,0x94,0x4C,0xAA,0x78,0xE7,0x71,0x4D,0x36,0xAB,0x2A])
+    ini_guid = bytes([0x31,0xF7,0xBA,0x44,0x2F,0x3A,0xD7,0x4B,0x9A,0xF1,0x41,0xE2,0x91,0x69,0x78,0x1D])
+    krn_guid = bytes([0x37,0x94,0xE7,0x4D,0xD2,0xAB,0x7F,0x42,0xB8,0x35,0xD5,0xB1,0x72,0xD2,0x04,0x5B])
+    table = (
+        hdr_guid + struct.pack("<H", 168)
+        + cmd_guid + struct.pack("<H", 50) + cmdline_hash
+        + ini_guid + struct.pack("<H", 50) + empty_sha256
+        + krn_guid + struct.pack("<H", 50) + kernel_hash
+    )
+    def snp_upd(ld: bytes, page_type: int, gpa: int, sha384_bytes: bytes) -> bytes:
+        page_info = ld + sha384_bytes + struct.pack("<HBBBBBB", 0x70, page_type, 0, 0, 0, 0, 0) + struct.pack("<Q", gpa)
+        return hashlib.sha384(page_info).digest()
+    out = {}
+    for rel_name, prof in sorted((cfg.get("releases") or {}).items()):
+        off = int(prof["hashes_page_offset"])
+        page = (b"\x00" * off) + table + (b"\x00" * (4096 - off - len(table)))
+        page_sha = hashlib.sha384(page).digest()
+        base = snp_upd(bytes.fromhex(prof["pre_hashes_ld"]), 0x01, int(prof["hashes_page_gpa"]), page_sha)
+        bsp = snp_upd(base, 0x02, 0xFFFFFFFFF000, bytes.fromhex(prof["bsp_vmsa_sha384"]))
+        ap_sha = bytes.fromhex(prof["ap_vmsa_sha384"])
+        per_vcpu = {"1": bsp.hex()}
+        cur = bsp
+        for v in range(2, 5):
+            cur = snp_upd(cur, 0x02, 0xFFFFFFFFF000, ap_sha)
+            per_vcpu[str(v)] = cur.hex()
+        out[rel_name] = per_vcpu
+    return out
 
 with open(efi_path + ".sha256", "r", encoding="utf-8") as fh:
     digest = fh.read().strip()
@@ -2275,7 +2190,10 @@ manifest = {
     "no_ssh": True,
     "no_pull_agent": True,
     "no_cloud_init": True,
-    "no_netbird": True,
+    "no_python": True,
+    "no_curl": True,
+    "no_jq": True,
+    "attested_ram_bootstrap": True,
     "sev_snp_sealed_secrets": True,
     "signed_bootstrap_enforced": signed_bootstrap_enforced == "true",
     "lockdown": "confidentiality",
@@ -2294,6 +2212,9 @@ if debian_snapshot:
     manifest["debian_snapshot"] = debian_snapshot
 if ovmf_sha256:
     manifest["ovmf_sha256"] = ovmf_sha256
+servury_expected = compute_servury_measurements(digest, servury_releases_path)
+if servury_expected:
+    manifest["servury_expected_measurements"] = servury_expected
 
 with open(manifest_path, "w", encoding="utf-8") as fh:
     json.dump(manifest, fh, indent=2, sort_keys=True)

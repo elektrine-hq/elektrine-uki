@@ -17,6 +17,18 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
 BOOTSTRAP_SH="${SCRIPT_DIR}/elektrine-node-bootstrap.sh"
 
+if [[ -z "${UKI_SEAL_BIN:-}" ]]; then
+  for _cand in \
+    "${REPO_ROOT}/elektrine-mta/target/debug/uki-seal" \
+    "${REPO_ROOT}/elektrine-mta/target/release/uki-seal" \
+    /usr/local/bin/uki-seal; do
+    if [[ -x "$_cand" ]]; then
+      export UKI_SEAL_BIN="$_cand"
+      break
+    fi
+  done
+fi
+
 NODE_BOOTSTRAP_LIB_ONLY=1
 # shellcheck source=elektrine-node-bootstrap.sh
 source "$BOOTSTRAP_SH"
@@ -1271,9 +1283,10 @@ printf '999999999\n' > "${fake_net_dir}/lo/statistics/tx_bytes"
 printf '555555555\n' > "${fake_net_dir}/wg0/statistics/rx_bytes"
 printf '555555555\n' > "${fake_net_dir}/wg0/statistics/tx_bytes"
 hb_bw_json="$(NODE_SYS_CLASS_NET="$fake_net_dir" build_heartbeat_payload "maid_exit")"
-assert_contains "$hb_bw_json" '"rx_bytes": 123456789' \
+hb_bw_compact="$(printf '%s' "$hb_bw_json" | tr -d '[:space:]')"
+assert_contains "$hb_bw_compact" '"rx_bytes":123456789' \
   "build_heartbeat_payload includes external NIC rx_bytes and skips lo/wg0"
-assert_contains "$hb_bw_json" '"tx_bytes": 987654321' \
+assert_contains "$hb_bw_compact" '"tx_bytes":987654321' \
   "build_heartbeat_payload includes external NIC tx_bytes and skips lo/wg0"
 
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"

@@ -123,6 +123,7 @@ WORKDIR /src
 COPY --from=maid-builder /build/target/release/maid-node /usr/local/bin/maid-node
 COPY --from=uki-seal-builder /build/target/release/uki-seal /usr/local/bin/uki-seal
 COPY deploy/ /src/deploy/
+COPY apps/elektrine/priv/security/servury_measured_releases.json /src/apps/elektrine/priv/security/servury_measured_releases.json
 COPY scripts/ /src/scripts/
 COPY elektrine-mta/config/rspamd/ /src/elektrine-mta/config/rspamd/
 

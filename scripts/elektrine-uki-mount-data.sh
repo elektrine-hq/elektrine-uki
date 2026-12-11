@@ -14,8 +14,23 @@ MOUNTED_BY_US=0
 MOUNTED_DEV=""
 STAGE_DIR=""
 UNSEAL_DIR=""
+BOOTSTRAP_NFT_ACTIVE=0
+TEMP_NETWORKD_PID=""
+
+cleanup_attested_bootstrap_net() {
+  if [[ "$BOOTSTRAP_NFT_ACTIVE" -eq 1 ]] && command -v nft >/dev/null 2>&1; then
+    nft delete table inet elektrine_bootstrap_guard 2>/dev/null || true
+    BOOTSTRAP_NFT_ACTIVE=0
+  fi
+  if [[ -n "${TEMP_NETWORKD_PID:-}" ]]; then
+    kill "$TEMP_NETWORKD_PID" 2>/dev/null || true
+    wait "$TEMP_NETWORKD_PID" 2>/dev/null || true
+    TEMP_NETWORKD_PID=""
+  fi
+}
 
 cleanup() {
+  cleanup_attested_bootstrap_net
   if [[ -n "${UNSEAL_DIR:-}" && -d "$UNSEAL_DIR" ]]; then
     rm -rf "$UNSEAL_DIR" || true
   fi
@@ -332,32 +347,11 @@ install_secrets_from_root() {
     "0600" "$owner_root" \
     "$MTA_ENV_ALLOW_RE"
 
-  if [[ -f "${secret_root}/opt/elektrine-monarch/monarch.env" && ! -L "${secret_root}/opt/elektrine-monarch/monarch.env" ]]; then
-    sanitize_env_file \
-      "${secret_root}/opt/elektrine-monarch/monarch.env" \
-      "${ram_root}/opt/elektrine-monarch/monarch.env" \
-      "0600" "$owner_root" \
-      "$MONARCH_ENV_ALLOW_RE"
-  elif [[ -f "${secret_root}/opt/elektrine-mta/monarch.env" && ! -L "${secret_root}/opt/elektrine-mta/monarch.env" ]]; then
-    sanitize_env_file \
-      "${secret_root}/opt/elektrine-mta/monarch.env" \
-      "${ram_root}/opt/elektrine-monarch/monarch.env" \
-      "0600" "$owner_root" \
-      "$MONARCH_ENV_ALLOW_RE"
-  elif [[ -f "${secret_root}/opt/elektrine-mta/mta.env" && ! -L "${secret_root}/opt/elektrine-mta/mta.env" ]]; then
-    # Legacy migration fallback: split MONARCH_* keys out of mta.env into dedicated 0600 monarch.env
-    # so internet-facing mta-inbound never receives Monarch oracle/admin secrets.
-    if grep -Eq '^MONARCH_' "${secret_root}/opt/elektrine-mta/mta.env" 2>/dev/null; then
-      sanitize_env_file \
-        "${secret_root}/opt/elektrine-mta/mta.env" \
-        "${ram_root}/opt/elektrine-monarch/monarch.env" \
-        "0600" "$owner_root" \
-        "$MONARCH_ENV_ALLOW_RE"
-      if [[ ! -s "${ram_root}/opt/elektrine-monarch/monarch.env" ]]; then
-        rm -f "${ram_root}/opt/elektrine-monarch/monarch.env"
-      fi
-    fi
-  fi
+  sanitize_env_file \
+    "${secret_root}/opt/elektrine-monarch/monarch.env" \
+    "${ram_root}/opt/elektrine-monarch/monarch.env" \
+    "0600" "$owner_root" \
+    "$MONARCH_ENV_ALLOW_RE"
 
   sanitize_env_file \
     "${secret_root}/etc/elektrine-kt-witness.env" \
@@ -399,12 +393,10 @@ install_secrets_from_root() {
   done
   shopt -u nullglob
 
-  # Legacy static DKIM keys + live DKIM store (with fallback migration from the old Docker volume).
+  # Static primary-domain DKIM keys + live synced DKIM store.
   copy_regular_tree "${secret_root}/opt/elektrine-mta/dkim" "${ram_root}/etc/elektrine/legacy-dkim" "0640" "$owner_mta" "0750"
   if [[ -d "${secret_root}/var/lib/elektrine/dkim" && ! -L "${secret_root}/var/lib/elektrine/dkim" ]]; then
     copy_regular_tree "${secret_root}/var/lib/elektrine/dkim" "${ram_root}/var/lib/elektrine/dkim" "0600" "$owner_mta" "0750"
-  elif [[ -d "${secret_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" && ! -L "${secret_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" ]]; then
-    copy_regular_tree "${secret_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" "${ram_root}/var/lib/elektrine/dkim" "0600" "$owner_mta" "0750"
   fi
 
   copy_regular_tree "${secret_root}/var/lib/kt-witness" "${ram_root}/var/lib/kt-witness" "0600" "$owner_mta" "0750"
@@ -435,7 +427,6 @@ stage_plaintext_secrets_for_seal() {
     run/elektrine/node.env \
     etc/wireguard/wg-mesh.conf \
     opt/elektrine-mta/mta.env \
-    opt/elektrine-mta/monarch.env \
     opt/elektrine-monarch/monarch.env; do
     src="${src_root}/${rel}"
     dst="${stage_root}/${rel}"
@@ -451,8 +442,6 @@ stage_plaintext_secrets_for_seal() {
   copy_regular_tree "${src_root}/opt/elektrine-mta/dkim" "${stage_root}/opt/elektrine-mta/dkim" "0600" "-" "0700"
   if [[ -d "${src_root}/var/lib/elektrine/dkim" && ! -L "${src_root}/var/lib/elektrine/dkim" ]]; then
     copy_regular_tree "${src_root}/var/lib/elektrine/dkim" "${stage_root}/var/lib/elektrine/dkim" "0600" "-" "0700"
-  elif [[ -d "${src_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" && ! -L "${src_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" ]]; then
-    copy_regular_tree "${src_root}/var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data" "${stage_root}/var/lib/elektrine/dkim" "0600" "-" "0700"
   fi
   copy_regular_tree "${src_root}/var/lib/kt-witness" "${stage_root}/var/lib/kt-witness" "0600" "-" "0700"
 }
@@ -469,6 +458,259 @@ remount_ro_after_bootstrap() {
     umount "$MOUNT_DIR" 2>/dev/null || true
     mount_ro "$MOUNTED_DEV" "$MOUNT_DIR" || true
   fi
+}
+
+resolve_bootstrap_node_id() {
+  local raw=""
+  if [[ -f "${MOUNT_DIR}/elektrine-node-id" && ! -L "${MOUNT_DIR}/elektrine-node-id" ]]; then
+    raw="$(head -n 1 "${MOUNT_DIR}/elektrine-node-id" 2>/dev/null | tr -d '[:space:]' || true)"
+  fi
+  if [[ -z "$raw" && -r /proc/cmdline ]]; then
+    local tok=""
+    for tok in $(cat /proc/cmdline 2>/dev/null || true); do
+      case "$tok" in
+        elektrine.node_id=*)
+          raw="${tok#elektrine.node_id=}"
+          break
+          ;;
+      esac
+    done
+  fi
+  if [[ "$raw" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
+    printf '%s\n' "$raw"
+  else
+    printf 'unassigned\n'
+  fi
+}
+
+extract_canonical_node_id_from_dir() {
+  local dir="$1"
+  local candidate="" f="" key="" val=""
+  for f in \
+    "${dir}/etc/elektrine-edge/env" \
+    "${dir}/opt/elektrine-mta/mta.env" \
+    "${dir}/etc/elektrine-maid-agent.env" \
+    "${dir}/run/elektrine/node.env" \
+    "${dir}/etc/elektrine-node/node.env"; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      case "$line" in
+        EDGE_SITE_NAME=*|ELEKTRINE_MX_HOSTNAME=*|NODE_NAME=*|NODE_HOSTNAME=*)
+          val="${line#*=}"
+          val="${val#\"}" ; val="${val%\"}"
+          val="${val#\'}" ; val="${val%\'}"
+          val="$(printf '%s' "$val" | tr -d '[:space:]')"
+          if [[ "$val" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
+            candidate="$val"
+            break
+          fi
+          ;;
+      esac
+    done < "$f"
+    [[ -n "$candidate" ]] && break
+  done
+  printf '%s\n' "$candidate"
+}
+
+bring_up_attested_bootstrap_network() {
+  if [[ "${UKI_BOOTSTRAP_SKIP_NET:-0}" == "1" ]]; then
+    return 0
+  fi
+
+  # Apply a strict temporary firewall before bringing up any external interface:
+  # allow only loopback, established/related, ICMP/ICMPv6 (NDP/PMTUD), and TCP 8449.
+  if command -v nft >/dev/null 2>&1; then
+    nft delete table inet elektrine_bootstrap_guard 2>/dev/null || true
+    if nft -f - <<'NFT'
+table inet elektrine_bootstrap_guard {
+  chain input {
+    type filter hook input priority -10; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+    ip protocol icmp accept
+    ip6 nexthdr icmpv6 accept
+    tcp dport 8449 accept
+  }
+  chain forward {
+    type filter hook forward priority -10; policy drop;
+  }
+}
+NFT
+    then
+      BOOTSTRAP_NFT_ACTIVE=1
+    fi
+  fi
+
+  local networkd_bin=""
+  if [[ -x /usr/lib/systemd/systemd-networkd ]]; then
+    networkd_bin="/usr/lib/systemd/systemd-networkd"
+  elif [[ -x /lib/systemd/systemd-networkd ]]; then
+    networkd_bin="/lib/systemd/systemd-networkd"
+  fi
+
+  if [[ -n "$networkd_bin" ]]; then
+    "$networkd_bin" >/dev/null 2>&1 &
+    TEMP_NETWORKD_PID="$!"
+    local wait_i=0
+    for wait_i in $(seq 1 12); do
+      if ip -o addr show scope global 2>/dev/null | grep -q 'inet'; then
+        return 0
+      fi
+      sleep 0.5
+    done
+  fi
+
+  # Fallback: directly apply static Address=/Gateway= from imported 10-elektrine-disk-*.network
+  # via iproute2 if standalone systemd-networkd did not configure an address in early boot.
+  if command -v ip >/dev/null 2>&1 && ! ip -o addr show scope global 2>/dev/null | grep -q 'inet'; then
+    local iface="" netf="" line="" val="" gw="" onlink=0
+    iface="$(ip -o link show 2>/dev/null | awk -F': ' '$2 !~ /^(lo|wg|tun|tap|docker|br-)/ {print $2; exit}')"
+    if [[ -n "$iface" ]]; then
+      ip link set dev "$iface" up 2>/dev/null || true
+      shopt -s nullglob
+      for netf in "${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network; do
+        gw=""
+        onlink=0
+        while IFS= read -r line || [[ -n "$line" ]]; do
+          line="${line%$'\r'}"
+          case "$line" in
+            Address=*)
+              val="${line#Address=}"
+              ip addr replace "$val" dev "$iface" 2>/dev/null || true
+              ;;
+            Gateway=*)
+              if [[ -n "$gw" ]]; then
+                if [[ "$onlink" -eq 1 ]]; then
+                  ip route replace default via "$gw" dev "$iface" onlink 2>/dev/null || true
+                else
+                  ip route replace default via "$gw" dev "$iface" 2>/dev/null || true
+                fi
+              fi
+              gw="${line#Gateway=}"
+              onlink=0
+              ;;
+            GatewayOnLink=yes|GatewayOnLink=true|GatewayOnLink=1)
+              onlink=1
+              ;;
+            "["*)
+              if [[ -n "$gw" ]]; then
+                if [[ "$onlink" -eq 1 ]]; then
+                  ip route replace default via "$gw" dev "$iface" onlink 2>/dev/null || true
+                else
+                  ip route replace default via "$gw" dev "$iface" 2>/dev/null || true
+                fi
+                gw=""
+                onlink=0
+              fi
+              ;;
+          esac
+        done < "$netf"
+        if [[ -n "$gw" ]]; then
+          if [[ "$onlink" -eq 1 ]]; then
+            ip route replace default via "$gw" dev "$iface" onlink 2>/dev/null || true
+          else
+            ip route replace default via "$gw" dev "$iface" 2>/dev/null || true
+          fi
+        fi
+      done
+      shopt -u nullglob
+    fi
+  fi
+}
+
+run_attested_ram_bootstrap() {
+  local status_file="$1"
+  local vault_file="${MOUNT_DIR}/elektrine-sealed-secrets.bin"
+  local bootstrap_pubkey="${UKI_BOOTSTRAP_PUBKEY_FILE:-/etc/elektrine/uki-bootstrap-pubkey.ed25519}"
+
+  if [[ "${UKI_ATTESTED_BOOTSTRAP_DISABLE:-0}" == "1" ]]; then
+    return 1
+  fi
+  # Dedicated Compute `node` UKIs bootstrap via kernel cmdline in elektrine-node-bootstrap.service.
+  local cmdline_file="${UKI_CMDLINE_FILE:-/proc/cmdline}"
+  if [[ -r "$cmdline_file" ]] && grep -qE '(^|[[:space:]])elektrine\.bootstrap_(nonce|token)=' "$cmdline_file" 2>/dev/null; then
+    return 1
+  fi
+  if ! is_sev_guest_present || [[ ! -f "$bootstrap_pubkey" || -L "$bootstrap_pubkey" ]]; then
+    return 1
+  fi
+
+  local node_id=""
+  node_id="$(resolve_bootstrap_node_id)"
+  echo "elektrine-uki-mount-data: entering hardware-attested RAM bootstrap (node_id=${node_id}, listen=${UKI_BOOTSTRAP_LISTEN:-[::]:8449})"
+
+  UNSEAL_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-unseal.XXXXXX")"
+  chmod 0700 "$UNSEAL_DIR"
+
+  local ram_vault=""
+  ram_vault="$(mktemp "${TMPDIR:-/run}/elektrine-sealed-vault.XXXXXX")"
+  chmod 0600 "$ram_vault"
+
+  # Keep elektrine-data strictly read-only for the entire network bootstrap listen window.
+  bring_up_attested_bootstrap_network
+
+  if ! "$UKI_SEAL_BIN" bootstrap-listen \
+    --node-id "$node_id" \
+    --bootstrap-pubkey "$bootstrap_pubkey" \
+    --out-vault "$ram_vault" \
+    --dest-dir "$UNSEAL_DIR" \
+    --listen "${UKI_BOOTSTRAP_LISTEN:-[::]:8449}" \
+    --timeout-secs "${UKI_BOOTSTRAP_TIMEOUT_SECS:-300}"; then
+    echo "elektrine-uki-mount-data: ERROR hardware-attested RAM bootstrap failed or timed out" >&2
+    cleanup_attested_bootstrap_net
+    rm -f "$ram_vault" || true
+    rm -rf "$UNSEAL_DIR" || true
+    UNSEAL_DIR=""
+    printf 'secrets_vault=ATTESTED_BOOTSTRAP_FAILED\n' >> "$status_file"
+    return 1
+  fi
+
+  # Tear down temporary bootstrap listener/firewall before briefly remounting disk rw.
+  cleanup_attested_bootstrap_net
+
+  if ! remount_rw_for_bootstrap; then
+    echo "elektrine-uki-mount-data: ERROR failed to mount ${MOUNTED_DEV} rw for sealed vault persist" >&2
+    rm -f "$ram_vault" || true
+    rm -rf "$UNSEAL_DIR" || true
+    UNSEAL_DIR=""
+    printf 'secrets_vault=ATTESTED_BOOTSTRAP_FAILED\n' >> "$status_file"
+    remount_ro_after_bootstrap
+    return 1
+  fi
+
+  local vault_tmp="${vault_file}.tmp.$$"
+  if ! cp "$ram_vault" "$vault_tmp" || ! chmod 0600 "$vault_tmp" || ! mv -f "$vault_tmp" "$vault_file"; then
+    echo "elektrine-uki-mount-data: ERROR failed to persist hardware-sealed vault to ${vault_file}" >&2
+    rm -f "$vault_tmp" "$ram_vault" || true
+    rm -rf "$UNSEAL_DIR" || true
+    UNSEAL_DIR=""
+    sync || true
+    remount_ro_after_bootstrap
+    printf 'secrets_vault=ATTESTED_BOOTSTRAP_FAILED\n' >> "$status_file"
+    return 1
+  fi
+  rm -f "$ram_vault" || true
+
+  # Persist the non-secret node identifier on elektrine-data so future upgrades bind it strictly.
+  local canonical_id=""
+  canonical_id="$(extract_canonical_node_id_from_dir "$UNSEAL_DIR")"
+  if [[ -n "$canonical_id" ]]; then
+    printf '%s\n' "$canonical_id" > "${MOUNT_DIR}/elektrine-node-id" 2>/dev/null || true
+    chmod 0644 "${MOUNT_DIR}/elektrine-node-id" 2>/dev/null || true
+  fi
+
+  # Remove any legacy plaintext secrets if a host was migrated from an older layout.
+  "$UKI_SEAL_BIN" shred --root "$MOUNT_DIR" >/dev/null 2>&1 || true
+
+  sync || true
+  remount_ro_after_bootstrap
+
+  install_secrets_from_root "$UNSEAL_DIR" "$status_file"
+  rm -rf "$UNSEAL_DIR" || true
+  UNSEAL_DIR=""
+  printf 'secrets_vault=attested-ram-bootstrapped-and-sealed (sev-snp-vcek-policy-measurement)\n' >> "$status_file"
+  return 0
 }
 
 load_secrets_from_mounted_data() {
@@ -494,10 +736,13 @@ load_secrets_from_mounted_data() {
     chmod 0700 "$UNSEAL_DIR"
 
     if ! "$UKI_SEAL_BIN" unseal --vault "$vault_file" --dest-dir "$UNSEAL_DIR"; then
-      echo "elektrine-uki-mount-data: ERROR failed to unseal ${vault_file}; refusing plaintext fallback" >&2
-      printf 'secrets_vault=FAILED\n' >> "$status_file"
       rm -rf "$UNSEAL_DIR" || true
       UNSEAL_DIR=""
+      if run_attested_ram_bootstrap "$status_file"; then
+        return 0
+      fi
+      echo "elektrine-uki-mount-data: ERROR failed to unseal ${vault_file}; refusing plaintext fallback" >&2
+      printf 'secrets_vault=FAILED\n' >> "$status_file"
       return 1
     fi
 
@@ -575,8 +820,12 @@ load_secrets_from_mounted_data() {
     return 0
   fi
 
-  # Case 3: SEV-SNP active without sealed vault or explicit bootstrap marker -> fail closed.
+  # Case 3: SEV-SNP active without sealed vault or explicit legacy plaintext bootstrap marker.
+  # Try hardware-attested RAM bootstrap when baked pubkey is present; otherwise fail closed.
   if is_sev_guest_present; then
+    if run_attested_ram_bootstrap "$status_file"; then
+      return 0
+    fi
     echo "elektrine-uki-mount-data: ERROR refusing unsealed plaintext secrets on SEV-SNP host without ${vault_file}" >&2
     printf 'secrets_vault=REFUSED_UNSEALED_ON_SEV_SNP\n' >> "$status_file"
     return 1
@@ -647,6 +896,13 @@ main() {
 
     if [[ -x /usr/local/libexec/elektrine-uki-import-network ]]; then
       /usr/local/libexec/elektrine-uki-import-network "${MOUNT_DIR}" "$SYSTEMD_NET_OUT_DIR" || true
+    fi
+
+    shopt -s nullglob
+    local -a pre_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
+    shopt -u nullglob
+    if [[ "${#pre_nets[@]}" -eq 0 ]]; then
+      import_cidata_network
     fi
 
     if ! load_secrets_from_mounted_data "$status_file"; then

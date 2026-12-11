@@ -10,20 +10,34 @@ with no persistent writable root filesystem.
 - **Read-only kernel & rootfs:** Boots with `lockdown=confidentiality`,
   `module.sig_enforce=1`, `kexec` and SysRq disabled, a read-only `squashfs`
   root, and `noexec,nosuid,nodev` RAM overlays for runtime state.
-- **No remote shell or update channel:** `openssh-server`, `sudo`, `cloud-init`,
-  and agent pull-updaters are omitted from the image; TCP port `22` is closed in
-  `nftables`. Updating code or config requires booting a newly measured image.
-- **SEV-SNP hardware-sealed secrets:** At boot, `elektrine-uki-mount-data`
-  unseals disk secrets via `/dev/sev-guest` (`uki-seal`), enforcing
-  `POLICY.DEBUG == 0`, `POLICY.MIGRATE_MA == 0`, `VMPL == 0`, and a minimum
-  `REPORTED_TCB` floor (CVE-2024-56161) before deriving the `VCEK` key bound to
-  the guest measurement. Unsealed plaintext secrets on an SEV-SNP host fail
-  closed unless an explicit one-time bootstrap (optionally Ed25519-signed) is
-  triggered.
-- **Reproducible manifests:** Builds emit `elektrine-<profile>.manifest.json`
-  with kernel cmdline, package list, binary SHA-256 digests, optional
-  `UKI_DEBIAN_SNAPSHOT` / `ovmf_sha256`, and the `sev-snp-measure` command for
-  the image.
+- **No remote shell, interpreter, or update channel:** `openssh-server`, `sudo`,
+  `cloud-init`, `netplan.io`, `python3`, `python3-yaml`, `curl`, `jq`, and
+  agent pull-updaters are omitted from all four UKI profiles (`mx`, `edge`,
+  `maid-node`, `node`); TCP port `22` is closed in `nftables`. All boot-time
+  network/WireGuard importers, ECH export, ACME DNS-01 hooks, attested RAM
+  bootstrap, and dedicated-node helpers are compiled into `/usr/local/bin/uki-seal`.
+  Updating code or config requires booting a newly measured image.
+- **SEV-SNP hardware-sealed secrets & attested RAM bootstrap:** At boot,
+  `elektrine-uki-mount-data` unseals disk secrets via `/dev/sev-guest`
+  (`uki-seal`), enforcing `POLICY.DEBUG == 0`, `POLICY.MIGRATE_MA == 0`,
+  `VMPL == 0`, and a minimum `REPORTED_TCB` floor (CVE-2024-56161) before
+  deriving the `VCEK` key bound to the guest measurement. When booting a new UKI
+  measurement with a baked Ed25519 bootstrap pubkey, the guest enters
+  hardware-attested RAM bootstrap (`elektrine-uki-bootstrap-v1` on TCP `8449`
+  behind a temporary drop-all `nftables` guard): it generates a boot-ephemeral
+  X25519 keypair + challenge nonce in mlocked RAM, serves an AMD SEV-SNP report
+  binding `SHA-512("elektrine-uki-bootstrap-v1:" || node_id || ":" || nonce || ":" || x25519_pub)`,
+  verifies the operator's Ed25519-signed ChaCha20-Poly1305 envelope, and
+  hardware-seals directly to `elektrine-sealed-secrets.bin` without ever staging
+  plaintext secrets on disk or booting an unmeasured staging OS. Unsealed
+  plaintext secrets on an SEV-SNP host fail closed unless an explicit legacy
+  one-time signed bootstrap is triggered.
+- **Reproducible manifests & offline measurement verification:** Builds pin
+  Debian packages via `UKI_DEBIAN_SNAPSHOT` and fail closed by default
+  (`UKI_DEBIAN_SNAPSHOT_STRICT=1`), emitting `elektrine-<profile>.manifest.json`
+  with kernel cmdline, package list, binary SHA-256 digests,
+  `UKI_DEBIAN_SNAPSHOT`, `ovmf_sha256`, precomputed
+  `servury_expected_measurements`, and the `sev-snp-measure` command.
 
 ## Profiles
 
@@ -69,8 +83,10 @@ container and writes artifacts to `deploy/uki/out/`):
 Optional environment variables:
 
 - `UKI_DEBIAN_SNAPSHOT` - Pin Debian packages to a `snapshot.debian.org` timestamp.
-- `UKI_BOOTSTRAP_PUBKEY` - Bake an Ed25519 public key into the UKI so one-time
-  secret sealing requires a signed bootstrap manifest.
+- `UKI_DEBIAN_SNAPSHOT_STRICT` - Defaults to `1` (fail closed if the pinned
+  snapshot is unreachable; set `0` only to explicitly opt out).
+- `UKI_BOOTSTRAP_PUBKEY` - Bake an Ed25519 public key into the UKI to enable
+  hardware-attested RAM bootstrap and require signed bootstrap envelopes.
 
 ## Verifying a release
 
@@ -106,11 +122,17 @@ scripts/deploy/roll_uki.sh --host edges --push
 ```
 
 Because `uki-seal` binds disk secrets to `GUEST_POLICY | MEASUREMENT | TCB_VERSION`,
-`roll_uki.sh` streams secrets from `pass` over SSH stdin (using pinned staging
-SSH host keys from `pass` at `elektrine/hosts/<host>/ssh-host-key` when
-present, never writing secrets to local disk or argv), signs short-lived
-`node_id`-bound bootstrap manifests, preserves Monarch 2-of-3 quorum and active
-edge traffic by rolling one host at a time, prunes superseded pins for the
-rolled profile(s), and hybrid-signs only
+`roll_uki.sh` boots hosts directly into the new Measured Boot UKI and uses
+hardware-attested RAM bootstrap (`elektrine-uki-bootstrap-v1`) by default: it
+verifies the guest's AMD SEV-SNP report (`ARK -> ASK -> VCEK`), `REPORT_DATA`,
+and offline `SevSnpMeasure` launch digest before encrypting `pass` secrets in
+RAM to the guest's ephemeral X25519 key (HKDF-SHA256 + ChaCha20-Poly1305) with
+an Ed25519 signature (pass `--legacy-staging` only if falling back to an
+unmeasured Debian 13 staging SSH boot for bare-disk migration). Before unsealing
+Monarch or moving to the next edge node, `roll_uki.sh` verifies live IPv4 +
+IPv6 HTTPS `/health` (and absence of unreachable `alt-svc: h3=":18443"`), a
+fresh post-boot edge heartbeat + ECH config, and pre-unseal SEV-SNP measurement
+parity, preserves Monarch 2-of-3 quorum, prunes superseded pins for the rolled
+profile(s), and hybrid-signs only
 `apps/elektrine/priv/security/uki_measurements.json` via
 `scripts/release/sign_canary.sh --uki-only`.
