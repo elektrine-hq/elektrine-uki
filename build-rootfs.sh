@@ -548,6 +548,7 @@ Restart=always
 RestartSec=3
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_SETUID CAP_SETGID
 LimitMEMLOCK=infinity
+LimitNOFILE=65536
 LimitCORE=0
 MemoryMax=256M
 NoNewPrivileges=true
@@ -588,6 +589,7 @@ RestartSec=3
 CapabilityBoundingSet=CAP_IPC_LOCK
 AmbientCapabilities=CAP_IPC_LOCK
 LimitMEMLOCK=infinity
+LimitNOFILE=65536
 LimitCORE=0
 MemoryMax=128M
 NoNewPrivileges=true
@@ -1013,6 +1015,7 @@ User=elektrine
 Group=elektrine
 RuntimeDirectory=elektrine-edge
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 Environment=EDGE_LISTEN_ADDR=127.0.0.1:18082
 Environment=EDGE_SNI_LISTEN_ADDR=0.0.0.0:443
 Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443
@@ -1029,6 +1032,7 @@ RestartSec=3
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN
 AmbientCapabilities=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN
 LimitMEMLOCK=infinity
+LimitNOFILE=65536
 LimitCORE=0
 NoNewPrivileges=true
 ProtectSystem=strict
@@ -1058,6 +1062,7 @@ Environment=HOME=/run/caddy
 Environment=XDG_DATA_HOME=/run/caddy
 Environment=XDG_CONFIG_HOME=/run/caddy
 ReadWritePaths=/run/caddy
+LimitNOFILE=65536
 LimitCORE=0
 Restart=on-failure
 RestartSec=2s
@@ -1193,6 +1198,7 @@ EOF
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.service" <<'EOF'
 [Unit]
 Description=Restart Caddy after platform wildcard cert update
+ConditionPathExists=/run/elektrine-edge/certs/platform-tls.caddy
 
 [Service]
 Type=oneshot
@@ -1302,6 +1308,7 @@ Restart=always
 RestartSec=3
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_SETUID CAP_SETGID
 LimitMEMLOCK=infinity
+LimitNOFILE=65536
 LimitCORE=0
 MemoryMax=256M
 NoNewPrivileges=true
@@ -1342,6 +1349,7 @@ RestartSec=3
 CapabilityBoundingSet=CAP_IPC_LOCK
 AmbientCapabilities=CAP_IPC_LOCK
 LimitMEMLOCK=infinity
+LimitNOFILE=65536
 LimitCORE=0
 MemoryMax=128M
 NoNewPrivileges=true
@@ -1703,6 +1711,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_IPC_LOCK
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_IPC_LOCK
 NoNewPrivileges=true
 LimitMEMLOCK=infinity
+LimitNOFILE=65536
 LimitCORE=0
 MemoryMax=128M
 PrivateTmp=true
