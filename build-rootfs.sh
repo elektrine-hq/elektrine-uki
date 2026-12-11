@@ -718,6 +718,7 @@ EOF
   }
   auto_https disable_redirects
   servers {
+    protocols h1 h2
     max_header_size 256KiB
     timeouts {
       read_header 5s
@@ -792,6 +793,7 @@ EOF
   }
   auto_https disable_redirects
   servers {
+    protocols h1 h2
     max_header_size 256KiB
     timeouts {
       read_header 5s
@@ -1017,9 +1019,9 @@ RuntimeDirectory=elektrine-edge
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 Environment=EDGE_LISTEN_ADDR=127.0.0.1:18082
-Environment=EDGE_SNI_LISTEN_ADDR=0.0.0.0:443
+Environment=EDGE_SNI_LISTEN_ADDR=[::]:443
 Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443
-Environment=EDGE_MASQUE_LISTEN_ADDR=0.0.0.0:8444
+Environment=EDGE_MASQUE_LISTEN_ADDR=[::]:8444
 Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64
 Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
 EnvironmentFile=-/run/elektrine/role-env/edge.env
