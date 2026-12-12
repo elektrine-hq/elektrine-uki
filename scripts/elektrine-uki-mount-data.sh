@@ -196,6 +196,37 @@ is_allowed_elektrine_url() {
   return 1
 }
 
+# Validates comma-separated IPv4/IPv6 addresses or CIDRs (no shell metacharacters or hostnames).
+is_valid_cidr_list() {
+  local raw="$1"
+  local dq_re='^"(.*)"$'
+  local sq_re="^'(.*)'$"
+  if [[ "$raw" =~ $dq_re ]]; then
+    raw="${BASH_REMATCH[1]}"
+  elif [[ "$raw" =~ $sq_re ]]; then
+    raw="${BASH_REMATCH[1]}"
+  fi
+  [[ -n "$raw" ]] || return 1
+  local item=""
+  local -a items=()
+  local v4_re='^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/([0-9]|[12][0-9]|3[0-2]))?$'
+  local v6_re='^[0-9A-Fa-f:]+(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$'
+  IFS=',' read -ra items <<<"$raw"
+  [[ "${#items[@]}" -gt 0 ]] || return 1
+  for item in "${items[@]}"; do
+    item="${item//[[:space:]]/}"
+    [[ -n "$item" ]] || return 1
+    if [[ "$item" =~ $v4_re ]]; then
+      continue
+    elif [[ "$item" == *:* && "$item" =~ $v6_re ]]; then
+      continue
+    else
+      return 1
+    fi
+  done
+  return 0
+}
+
 # Copies strictly non-executable KEY=VALUE lines into `dest`, rejecting
 # symlinks, non-allowlisted keys, shell metacharacters, and untrusted URLs.
 sanitize_env_file() {
@@ -245,6 +276,23 @@ sanitize_env_file() {
       continue
     fi
 
+    # KT_WITNESS_MIN_TREE_SIZE accepts either a single integer or semicolon-separated
+    # `origin=size` pairs (read directly by systemd EnvironmentFile=, never a shell).
+    if [[ "$key" == "KT_WITNESS_MIN_TREE_SIZE" ]]; then
+      local kt_min_re='^([0-9]+|[A-Za-z0-9._/-]+=[0-9]+(;[A-Za-z0-9._/-]+=[0-9]+)*)$'
+      local clean_min="$val"
+      local dq_re='^"(.*)"$'
+      local sq_re="^'(.*)'$"
+      if [[ "$clean_min" =~ $dq_re ]]; then
+        clean_min="${BASH_REMATCH[1]}"
+      elif [[ "$clean_min" =~ $sq_re ]]; then
+        clean_min="${BASH_REMATCH[1]}"
+      fi
+      [[ "$clean_min" =~ $kt_min_re ]] || continue
+      printf '%s=%s\n' "$key" "$clean_min" >>"$tmp"
+      continue
+    fi
+
     # Reject shell command substitution / chaining / redirection metacharacters.
     if [[ "$val" == *'$'* || "$val" == *'`'* || "$val" == *';'* || "$val" == *'|'* || "$val" == *'&'* || "$val" == *'<'* || "$val" == *'>'* || "$val" == *'\'* ]]; then
       continue
@@ -271,6 +319,21 @@ sanitize_env_file() {
         fi
         [[ "$peer_ok" -eq 1 ]] || continue
         ;;
+      KT_WITNESS_ALLOW_CIDRS|SMTP_RATE_EXEMPT_CIDRS)
+        is_valid_cidr_list "$val" || continue
+        ;;
+      EDGE_ECH_PUBLIC_NAME)
+        local ech_host="$val"
+        local dq_re='^"(.*)"$'
+        local sq_re="^'(.*)'$"
+        if [[ "$ech_host" =~ $dq_re ]]; then
+          ech_host="${BASH_REMATCH[1]}"
+        elif [[ "$ech_host" =~ $sq_re ]]; then
+          ech_host="${BASH_REMATCH[1]}"
+        fi
+        [[ "$ech_host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]] || continue
+        val="$ech_host"
+        ;;
     esac
 
     printf '%s=%s\n' "$key" "$val" >>"$tmp"
@@ -283,13 +346,13 @@ sanitize_env_file() {
   mv -f "$tmp" "$dest"
 }
 
-MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_KT_VERIFY_PUBKEY_HEX|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_IDENTITY_ED25519_SEED_HEX|MTA_SEAL_ED25519_SEED_HEX)$'
+MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_KT_VERIFY_PUBKEY_HEX|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_IDENTITY_ED25519_SEED_HEX|MTA_SEAL_ED25519_SEED_HEX|KT_WITNESS_ALLOW_CIDRS|SMTP_RATE_EXEMPT_CIDRS)$'
 MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_ADMIN_ALLOW_WG_MESH|MONARCH_DISABLE_LOOPBACK_CONTROL|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_ORACLE_ONLY|ELEKTRINE_HTTP_API_LISTEN)$'
 MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MANAGE_INTERFACE|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY)$'
-KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_LISTEN|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE)$'
-EDGE_ENV_ALLOW_RE='^(EDGE_SITE_ID|EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_PLATFORM_CERT_DIR|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS)$'
+KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_LISTEN|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE|KT_WITNESS_ALLOW_CIDRS)$'
+EDGE_ENV_ALLOW_RE='^(EDGE_SITE_ID|EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ECH_PUBLIC_NAME|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_PLATFORM_CERT_DIR|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS)$'
 EDGE_INGRESS_ENV_ALLOW_RE='^(INGRESS_GRE_IFACE|INGRESS_LOCAL_PUBLIC_IP|INGRESS_REMOTE_PUBLIC_IP|INGRESS_GRE_MTU|INGRESS_TUNNEL_CIDR|INGRESS_PEER_TUNNEL_IP|INGRESS_LOCAL_TUNNEL_IP)$'
-NODE_ENV_ALLOW_RE='^(NODE_PUBLIC_ID|NODE_HOSTNAME|NODE_ROLES|NODE_RSPAMD_ENABLED|NODE_API_KEY|NODE_WEBHOOK_SECRET|ELEKTRINE_API_BASE_URL|NODE_CONTROL_PLANE_URL|NODE_CONTROL_PLANE_HOST|NODE_ROLE_MASK_DIGEST|NODE_CUSTOM_DOMAIN|NODE_PUBLIC_IFACE|NODE_HEARTBEAT_INTERVAL_SECS|NODE_KT_WITNESS_PUBLIC_KEY|NODE_WG_PUBLIC_KEY|NODE_ONION_ADDRESS|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_OHTTP_GATEWAY_URL|MAID_SERVER_ID|MAID_FLEET_REGISTRATION_KEY|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS)$'
+NODE_ENV_ALLOW_RE='^(NODE_PUBLIC_ID|NODE_HOSTNAME|NODE_ROLES|NODE_RSPAMD_ENABLED|NODE_API_KEY|NODE_WEBHOOK_SECRET|ELEKTRINE_API_BASE_URL|NODE_CONTROL_PLANE_URL|NODE_CONTROL_PLANE_HOST|NODE_ROLE_MASK_DIGEST|NODE_CUSTOM_DOMAIN|NODE_PUBLIC_IFACE|NODE_HEARTBEAT_INTERVAL_SECS|NODE_KT_WITNESS_PUBLIC_KEY|NODE_WG_PUBLIC_KEY|NODE_ONION_ADDRESS|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_OHTTP_GATEWAY_URL|MAID_SERVER_ID|MAID_FLEET_REGISTRATION_KEY|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE|KT_WITNESS_PEER_FLOOR_URLS)$'
 
 copy_regular_tree() {
   local src_root="$1"
@@ -408,6 +471,27 @@ install_secrets_from_root() {
   for key_file in "${ram_root}/opt/elektrine/certs"/*.key.pem; do
     chmod 0600 "$key_file"
   done
+  # Resolve the active MX TLS fullchain/key pair dynamically into /run/elektrine/mx-tls/
+  # so elektrine-mta-inbound.service never hardcodes a domain filename.
+  local primary_dom="" cert_candidate="" key_candidate=""
+  if [[ -f "${ram_root}/opt/elektrine-mta/mta.env" ]]; then
+    primary_dom="$(awk -F= '$1=="ELEKTRINE_PRIMARY_DOMAIN"{print $2; exit}' "${ram_root}/opt/elektrine-mta/mta.env" 2>/dev/null | tr -d "\"'[:space:]" || true)"
+  fi
+  if [[ -n "$primary_dom" && -f "${ram_root}/opt/elektrine/certs/${primary_dom}.fullchain.pem" && -f "${ram_root}/opt/elektrine/certs/${primary_dom}.key.pem" ]]; then
+    cert_candidate="${ram_root}/opt/elektrine/certs/${primary_dom}.fullchain.pem"
+    key_candidate="${ram_root}/opt/elektrine/certs/${primary_dom}.key.pem"
+  else
+    local -a fullchains=("${ram_root}/opt/elektrine/certs"/*.fullchain.pem)
+    if [[ "${#fullchains[@]}" -gt 0 ]]; then
+      cert_candidate="${fullchains[0]}"
+      key_candidate="${cert_candidate%.fullchain.pem}.key.pem"
+    fi
+  fi
+  if [[ -n "$cert_candidate" && -f "$cert_candidate" && -f "$key_candidate" ]]; then
+    install -d -m 0750 "${ram_root}/run/elektrine/mx-tls"
+    ln -sf "/opt/elektrine/certs/$(basename "$cert_candidate")" "${ram_root}/run/elektrine/mx-tls/fullchain.pem"
+    ln -sf "/opt/elektrine/certs/$(basename "$key_candidate")" "${ram_root}/run/elektrine/mx-tls/privkey.pem"
+  fi
   shopt -u nullglob
 
   # Static primary-domain DKIM keys + live synced DKIM store.
@@ -646,7 +730,7 @@ run_attested_ram_bootstrap() {
   fi
   # Dedicated Compute `node` UKIs bootstrap via kernel cmdline in elektrine-node-bootstrap.service.
   local cmdline_file="${UKI_CMDLINE_FILE:-/proc/cmdline}"
-  if [[ -r "$cmdline_file" ]] && grep -qE '(^|[[:space:]])elektrine\.bootstrap_(nonce|token)=' "$cmdline_file" 2>/dev/null; then
+  if [[ -r "$cmdline_file" ]] && grep -qE '(^|[[:space:]])elektrine\.bootstrap_nonce=' "$cmdline_file" 2>/dev/null; then
     return 1
   fi
   if ! is_sev_guest_present || [[ ! -f "$bootstrap_pubkey" || -L "$bootstrap_pubkey" ]]; then
@@ -771,7 +855,7 @@ load_secrets_from_mounted_data() {
   fi
 
   # Case 2: One-time explicit bootstrap seal on SEV-SNP when no vault exists yet.
-  if is_sev_guest_present && [[ -f "$bootstrap_marker" && ! -L "$bootstrap_marker" ]]; then
+  if is_sev_guest_present && [[ "${UKI_FORBID_LEGACY_DISK_BOOTSTRAP:-0}" != "1" ]] && [[ -f "$bootstrap_marker" && ! -L "$bootstrap_marker" ]]; then
     STAGE_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-seal-stage.XXXXXX")"
     UNSEAL_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-unseal.XXXXXX")"
     chmod 0700 "$STAGE_DIR" "$UNSEAL_DIR"
@@ -791,6 +875,11 @@ load_secrets_from_mounted_data() {
     local bootstrap_pubkey="${UKI_BOOTSTRAP_PUBKEY_FILE:-/etc/elektrine/uki-bootstrap-pubkey.ed25519}"
     local bootstrap_manifest="${MOUNT_DIR}/elektrine-uki-bootstrap.sig.json"
     local -a seal_args=(seal --src-dir "$STAGE_DIR" --out "$vault_file")
+    local resolved_node_id=""
+    resolved_node_id="$(resolve_bootstrap_node_id)"
+    if [[ -n "$resolved_node_id" && "$resolved_node_id" != "unassigned" ]]; then
+      seal_args+=(--node-id "$resolved_node_id")
+    fi
     if [[ -f "$bootstrap_pubkey" && ! -L "$bootstrap_pubkey" ]]; then
       if [[ ! -f "$bootstrap_manifest" || -L "$bootstrap_manifest" ]]; then
         echo "elektrine-uki-mount-data: ERROR UKI requires offline-signed bootstrap manifest at ${bootstrap_manifest}" >&2
@@ -848,14 +937,7 @@ load_secrets_from_mounted_data() {
     return 1
   fi
 
-  # Case 4: Non-SEV-SNP host without hardware /dev/sev-guest -> fail closed by default.
-  # Plaintext disk fallback is only allowed when explicitly opted into for local dev tests.
-  if [[ "${UKI_ALLOW_UNSEALED_FALLBACK:-0}" == "1" ]]; then
-    install_secrets_from_root "$MOUNT_DIR" "$status_file"
-    printf 'secrets_vault=unsealed-no-sev-guest\n' >> "$status_file"
-    return 0
-  fi
-
+  # Case 4: Non-SEV-SNP host without hardware /dev/sev-guest -> always fail closed.
   echo "elektrine-uki-mount-data: ERROR refusing plaintext disk secrets without ${SEV_GUEST_DEV} (fail-closed SEV-SNP policy)" >&2
   printf 'secrets_vault=REFUSED_NO_SEV_GUEST\n' >> "$status_file"
   return 1
@@ -998,6 +1080,8 @@ load_from_raw_vault_device() {
       chown 10001:10001 "$dest_dir" "$dest_file" 2>/dev/null || true
     fi
     printf 'kt_witness_state=unsealed-raw\n' >> "$status_file"
+  else
+    printf 'kt_witness_state=missing-or-unreadable-raw\n' >> "$status_file"
   fi
   rm -rf "$kt_stage" || true
 
@@ -1036,29 +1120,71 @@ restore_sealed_kt_witness_state() {
   rm -rf "$kt_stage" || true
 }
 
+resolve_forbid_ext4_policy() {
+  if [[ "${UKI_FORBID_EXT4_DATA:-0}" == "1" ]]; then
+    return 0
+  fi
+  local cmdline_file="${UKI_CMDLINE_FILE:-/proc/cmdline}"
+  if [[ -r "$cmdline_file" ]]; then
+    if grep -qE '(^|[[:space:]])elektrine\.forbid_ext4=(1|true)([[:space:]]|$)' "$cmdline_file" 2>/dev/null; then
+      UKI_FORBID_EXT4_DATA=1
+      UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1
+      return 0
+    fi
+    if grep -qE '(^|[[:space:]])elektrine\.bootstrap_nonce=' "$cmdline_file" 2>/dev/null; then
+      UKI_FORBID_EXT4_DATA=1
+      UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1
+      return 0
+    fi
+  fi
+  return 1
+}
+
 main() {
   local mod="" attempt=0 mounted=0 status_file="/run/elektrine-uki-mount.status" secret_rc=0
-  for mod in virtio_pci virtio_blk virtio_scsi sd_mod ahci nvme scsi_mod ext4 sr_mod cdrom isofs virtio_net e1000 e1000e wireguard; do
+  local forbid_ext4=0 cmdline_node_bootstrap=0
+  local cmdline_file="${UKI_CMDLINE_FILE:-/proc/cmdline}"
+  if resolve_forbid_ext4_policy; then
+    forbid_ext4=1
+  fi
+  if [[ -r "$cmdline_file" ]] && grep -qE '(^|[[:space:]])elektrine\.bootstrap_nonce=' "$cmdline_file" 2>/dev/null; then
+    cmdline_node_bootstrap=1
+  fi
+
+  local -a base_mods=(virtio_pci virtio_blk virtio_scsi sd_mod ahci nvme scsi_mod virtio_net e1000 e1000e wireguard)
+  if [[ "$forbid_ext4" -eq 0 ]]; then
+    base_mods+=(ext4 sr_mod cdrom isofs)
+  fi
+  for mod in "${base_mods[@]}"; do
     modprobe -q "$mod" 2>/dev/null || true
   done
   udevadm trigger --type=subsystems --action=add 2>/dev/null || true
   udevadm trigger --type=devices --action=add 2>/dev/null || true
   udevadm settle --timeout=15 2>/dev/null || true
 
-  for attempt in $(seq 1 15); do
+  local max_attempts=15
+  if [[ "$cmdline_node_bootstrap" -eq 1 ]]; then
+    max_attempts=1
+  fi
+  for attempt in $(seq 1 "$max_attempts"); do
     if discover_raw_vault_device; then
       break
     fi
-    if [[ "${UKI_FORBID_EXT4_DATA:-0}" != "1" ]] && mount_data_device; then
+    if [[ "$forbid_ext4" -eq 0 ]] && mount_data_device; then
       mounted=1
       break
     fi
-    sleep 1
-    udevadm settle --timeout=2 2>/dev/null || true
+    if [[ "$attempt" -lt "$max_attempts" ]]; then
+      sleep 1
+      udevadm settle --timeout=2 2>/dev/null || true
+    fi
   done
 
   : > "$status_file"
   chmod 0644 "$status_file"
+  if [[ "$forbid_ext4" -eq 1 ]]; then
+    printf 'forbid_ext4_data=true\n' >> "$status_file"
+  fi
 
   if [[ -n "$RAW_VAULT_DEV" ]]; then
     echo "elektrine-uki-mount-data: using raw ELKRAW01 vault device ${RAW_VAULT_DEV} (zero ext4 kernel mount)"
@@ -1106,15 +1232,20 @@ main() {
     # Optional SEV-SNP sealed KT witness tree-head state (prevents split-view amnesia across UKI reboots).
     restore_sealed_kt_witness_state "$status_file"
   else
-    echo "elektrine-uki-mount-data: WARNING no elektrine data partition found after 15 attempts" >&2
-    printf 'data_dev=MISSING\n' >> "$status_file"
-    lsblk -o NAME,FSTYPE,LABEL 2>/dev/null >&2 || true
+    if [[ "$cmdline_node_bootstrap" -eq 1 ]]; then
+      echo "elektrine-uki-mount-data: skipping legacy ext4/isofs disk probe (dedicated node cmdline bootstrap)"
+      printf 'storage_mode=cmdline-ram-only\n' >> "$status_file"
+    else
+      echo "elektrine-uki-mount-data: WARNING no elektrine data partition found after ${max_attempts} attempts" >&2
+      printf 'data_dev=MISSING\n' >> "$status_file"
+      lsblk -o NAME,FSTYPE,LABEL 2>/dev/null >&2 || true
+    fi
   fi
 
   shopt -s nullglob
   local -a imported_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
   shopt -u nullglob
-  if [[ "${#imported_nets[@]}" -eq 0 && "${UKI_FORBID_EXT4_DATA:-0}" != "1" ]]; then
+  if [[ "${#imported_nets[@]}" -eq 0 && "$forbid_ext4" -eq 0 && -z "$RAW_VAULT_DEV" ]]; then
     import_cidata_network
     shopt -s nullglob
     imported_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)

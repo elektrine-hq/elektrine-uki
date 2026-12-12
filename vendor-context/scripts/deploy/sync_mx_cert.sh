@@ -8,7 +8,7 @@
 # replacing the installed fullchain.pem and restarting mta-inbound.
 set -euo pipefail
 
-DOMAIN="${DOMAIN:-elektrine.com}"
+DOMAIN="${DOMAIN:-${ELEKTRINE_PRIMARY_DOMAIN:-elektrine.com}}"
 SOURCE_HOST="${SOURCE_HOST:-${DOMAIN}}"
 SOURCE_PORT="${SOURCE_PORT:-443}"
 CERT_DIR="${CERT_DIR:-/opt/elektrine/certs}"

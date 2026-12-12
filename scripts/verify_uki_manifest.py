@@ -35,7 +35,10 @@ def main() -> int:
     assert manifest.get("sev_snp_sealed_secrets") is True, manifest
     assert manifest.get("require_sev_snp") is True, manifest
     assert manifest.get("raw_vault_supported") is True, manifest
+    assert isinstance(manifest.get("forbid_ext4_data"), bool), manifest
     assert manifest.get("nts_time_sync") is True, manifest
+    if manifest.get("profile") == "node":
+        assert manifest.get("forbid_ext4_data") is True, manifest
     assert manifest.get("lockdown") == "confidentiality", manifest
     assert "lockdown=confidentiality" in manifest.get("cmdline", ""), manifest
     assert "random.trust_bootloader=off" in manifest.get("cmdline", ""), manifest

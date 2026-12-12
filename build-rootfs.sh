@@ -33,6 +33,7 @@ UKI_MAID_TREE_SHA="${UKI_MAID_TREE_SHA:-baked}"
 UKI_SUITE_TREE_SHA="${UKI_SUITE_TREE_SHA:-baked}"
 UKI_DIR_TREE_SHA="${UKI_DIR_TREE_SHA:-baked}"
 UKI_RSPAMD_SHA="${UKI_RSPAMD_SHA:-static}"
+UKI_FORBID_EXT4_DATA="${UKI_FORBID_EXT4_DATA:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -58,6 +59,19 @@ case "$PROFILE" in
     exit 1
     ;;
 esac
+
+if [[ -z "$UKI_FORBID_EXT4_DATA" ]]; then
+  if [[ "$PROFILE" == "node" ]]; then
+    UKI_FORBID_EXT4_DATA="1"
+  else
+    UKI_FORBID_EXT4_DATA="0"
+  fi
+fi
+if [[ "$PROFILE" == "node" ]]; then
+  # Dedicated Compute `node` UKIs bootstrap purely from measured cmdline / ELKRAW01
+  # and must never mount untrusted host ext4/isofs filesystems in Ring 0.
+  UKI_FORBID_EXT4_DATA="1"
+fi
 
 export SOURCE_DATE_EPOCH
 export TZ=UTC
@@ -209,19 +223,25 @@ no_pull_agent=true
 no_cloud_init=true
 sev_snp_sealed_secrets=true
 signed_bootstrap_enforced=${SIGNED_BOOTSTRAP_ENFORCED}
+forbid_ext4_data=$([[ "$UKI_FORBID_EXT4_DATA" == "1" ]] && echo "true" || echo "false")
 lockdown=confidentiality
 EOF
 chmod 0644 "${ROOTFS}/etc/elektrine-uki-native"
 
-# Render MX nftables guard matching inventory defaults (eth0, 95.173.206.45, UDP 51820+51822).
-# Port 22 is intentionally closed: sealed UKIs have no SSH daemon.
-python3 - <<'PY' "${REPO_SRC}/deploy/infra/templates/mx-guard.nft.j2" "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
-import sys
-_src_path, dst_path = sys.argv[1], sys.argv[2]
-rendered = """# Elektrine Bulgaria primary MX public interface guard (sealed measured UKI).
+# Render profile-scoped, NIC-agnostic nftables guard with zero hardcoded server IPs.
+# Port 22 is unconditionally closed: sealed UKIs have no SSH daemon.
+if [[ "$PROFILE" == "mx" ]]; then
+  cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
+# Elektrine MX public interface guard (universal sealed measured UKI — zero hardcoded IPs or NIC names).
+# Dynamic sets are populated at boot by /usr/local/sbin/elektrine-mx-firewall-sets from the
+# hardware-sealed WireGuard mesh config and optional KT_WITNESS_ALLOW_CIDRS / SMTP_RATE_EXEMPT_CIDRS.
 table inet elektrine_guard {
   set mail_meter_v4 { type ipv4_addr; flags dynamic; timeout 30s; }
   set mail_meter_v6 { type ipv6_addr; flags dynamic; timeout 30s; }
+  set kt_witness_allow_v4 { type ipv4_addr; flags interval; }
+  set kt_witness_allow_v6 { type ipv6_addr; flags interval; }
+  set smtp_exempt_v4 { type ipv4_addr; flags interval; }
+  set smtp_exempt_v6 { type ipv6_addr; flags interval; }
 
   chain tcp_sanity {
     tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0 counter drop
@@ -232,16 +252,18 @@ table inet elektrine_guard {
   }
 
   chain subnet_rate_guard {
-    ip saddr 95.173.206.45 return
-    ip saddr { 45.76.29.191 } return
-    ip6 saddr { 2001:19f0:5c00:4221::/64 } return
+    ip saddr @smtp_exempt_v4 return
+    ip6 saddr @smtp_exempt_v6 return
     ip protocol tcp tcp dport 25 update @mail_meter_v4 { ip saddr & 255.255.255.0 limit rate over 60/minute burst 90 packets } counter drop
     ip6 nexthdr tcp tcp dport 25 update @mail_meter_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 60/minute burst 90 packets } counter drop
   }
 
   chain public_input {
     type filter hook input priority -10; policy accept;
-    iifname != "eth0" return
+    iifname "lo" return
+    iifname "wg*" return
+    iifname "wgt*" return
+    iifname "gre*" return
     ct state invalid counter drop
     ct state established,related accept
     meta l4proto tcp jump tcp_sanity
@@ -251,31 +273,149 @@ table inet elektrine_guard {
     jump subnet_rate_guard
     tcp dport { 25 } accept
     udp dport { 51820, 51822 } accept
-    ip saddr 95.173.206.45 tcp dport 8090 accept
+    ip saddr @kt_witness_allow_v4 tcp dport 8090 accept
+    ip6 saddr @kt_witness_allow_v6 tcp dport 8090 accept
     counter drop
   }
 
   chain kt_witness_guard {
     type filter hook input priority -9; policy accept;
     tcp dport != 8090 return
-    iifname { "lo", "wg-mesh" } accept
-    ip saddr 95.173.206.45 accept
+    iifname "lo" accept
+    iifname "wg-mesh" accept
+    ip saddr @kt_witness_allow_v4 accept
+    ip6 saddr @kt_witness_allow_v6 accept
     counter drop
   }
 
   chain forward_guard {
     type filter hook forward priority -10; policy accept;
-    iifname != "eth0" return
-    ct status dnat meta l4proto tcp ct original proto-dst 8090 ip saddr != 95.173.206.45 counter drop
-    ct status dnat meta nfproto ipv6 meta l4proto tcp ct original proto-dst 8090 counter drop
+    iifname "lo" return
+    iifname "wg*" return
+    iifname "wgt*" return
+    iifname "gre*" return
+    ct status dnat meta l4proto tcp ct original proto-dst 8090 ip saddr @kt_witness_allow_v4 return
+    ct status dnat meta l4proto tcp ct original proto-dst 8090 ip6 saddr @kt_witness_allow_v6 return
+    ct status dnat meta l4proto tcp ct original proto-dst 8090 counter drop
     ct status dnat meta l4proto tcp ct original proto-dst 25 jump subnet_rate_guard
   }
 }
-"""
-with open(dst_path, "w", encoding="utf-8") as fh:
-    fh.write(rendered)
-PY
-chmod 0644 "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
+EOF
+  chmod 0644 "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
+
+  cat > "${ROOTFS}/usr/local/sbin/elektrine-mx-firewall-sets" <<'EOF'
+#!/usr/bin/env bash
+# Populates dynamic MX nftables allow/exempt sets strictly from sealed runtime config:
+# - Authenticated WireGuard mesh peer endpoints (/etc/systemd/network/20-elektrine-wg-mesh.netdev)
+# - Optional sealed KT_WITNESS_ALLOW_CIDRS and SMTP_RATE_EXEMPT_CIDRS env keys.
+set -euo pipefail
+
+command -v nft >/dev/null 2>&1 || exit 0
+nft list table inet elektrine_guard >/dev/null 2>&1 || exit 0
+
+v4_re='^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/([0-9]|[12][0-9]|3[0-2]))?$'
+v6_re='^[0-9A-Fa-f:]+(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$'
+
+add_elem() {
+  local set_v4="$1" set_v6="$2" raw="$3"
+  local clean="${raw//[[:space:]]/}"
+  clean="${clean#\"}" ; clean="${clean%\"}"
+  clean="${clean#\'}" ; clean="${clean%\'}"
+  [[ -n "$clean" ]] || return 0
+  if [[ "$clean" =~ $v4_re ]]; then
+    nft add element inet elektrine_guard "$set_v4" "{ ${clean} }" 2>/dev/null || true
+  elif [[ "$clean" == *:* && "$clean" =~ $v6_re ]]; then
+    nft add element inet elektrine_guard "$set_v6" "{ ${clean} }" 2>/dev/null || true
+  fi
+}
+
+add_csv() {
+  local set_v4="$1" set_v6="$2" csv="$3"
+  local item=""
+  local -a items=()
+  IFS=',' read -ra items <<<"$csv"
+  for item in ${items[@]+"${items[@]}"}; do
+    add_elem "$set_v4" "$set_v6" "$item"
+  done
+}
+
+# 1. Seed both sets with authenticated WireGuard mesh peer endpoint IPs.
+wg_netdev="${ELEKTRINE_WG_NETDEV:-/etc/systemd/network/20-elektrine-wg-mesh.netdev}"
+if [[ -f "$wg_netdev" && ! -L "$wg_netdev" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      Endpoint=*)
+        ep="${line#Endpoint=}"
+        ep="${ep//[[:space:]]/}"
+        host=""
+        if [[ "$ep" == "["*"]"* ]]; then
+          host="${ep#\[}"
+          host="${host%%\]*}"
+        else
+          host="${ep%:*}"
+        fi
+        add_elem kt_witness_allow_v4 kt_witness_allow_v6 "$host"
+        add_elem smtp_exempt_v4 smtp_exempt_v6 "$host"
+        ;;
+    esac
+  done < "$wg_netdev"
+fi
+
+# 2. Add optional explicit sealed CIDR overrides from mta.env / elektrine-kt-witness.env.
+for envf in "${ELEKTRINE_MTA_ENV:-/opt/elektrine-mta/mta.env}" "${ELEKTRINE_KT_ENV:-/etc/elektrine-kt-witness.env}"; do
+  [[ -f "$envf" && ! -L "$envf" ]] || continue
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      KT_WITNESS_ALLOW_CIDRS=*)
+        add_csv kt_witness_allow_v4 kt_witness_allow_v6 "${line#KT_WITNESS_ALLOW_CIDRS=}"
+        ;;
+      SMTP_RATE_EXEMPT_CIDRS=*)
+        add_csv smtp_exempt_v4 smtp_exempt_v6 "${line#SMTP_RATE_EXEMPT_CIDRS=}"
+        ;;
+    esac
+  done < "$envf"
+done
+EOF
+  chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-mx-firewall-sets"
+elif [[ "$PROFILE" == "maid-node" ]]; then
+  cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
+# Elektrine Maid WireGuard exit-node public interface guard (universal sealed measured UKI).
+table inet elektrine_guard {
+  chain tcp_sanity {
+    tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0 counter drop
+    tcp flags & (syn|fin|rst|psh|ack|urg) == (fin|syn|rst|psh|ack|urg) counter drop
+    tcp flags & (syn|fin) == (syn|fin) counter drop
+    tcp flags & (syn|rst) == (syn|rst) counter drop
+    tcp flags != syn / fin,syn,rst,ack ct state new counter drop
+  }
+
+  chain public_input {
+    type filter hook input priority -10; policy accept;
+    iifname "lo" return
+    iifname "wg*" return
+    iifname "wgt*" return
+    ct state invalid counter drop
+    ct state established,related accept
+    meta l4proto tcp jump tcp_sanity
+    tcp dport 22 counter drop
+    tcp dport 25 counter drop
+    ip protocol icmp icmp type echo-request limit rate over 20/second burst 40 packets counter drop
+    ip6 nexthdr ipv6-icmp icmpv6 type echo-request limit rate over 20/second burst 40 packets counter drop
+    meta l4proto { icmp, ipv6-icmp } accept
+    udp dport { 51820, 51822 } accept
+    counter drop
+  }
+
+  chain forward_guard {
+    type filter hook forward priority -10; policy accept;
+    tcp dport 25 counter drop
+  }
+}
+EOF
+  chmod 0644 "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
+fi
 
 # Hardening drop-ins.
 install -m 0644 "${REPO_SRC}/deploy/host/etc/sysctl.d/90-elektrine-security.conf" "${ROOTFS}/etc/sysctl.d/90-elektrine-security.conf"
@@ -329,6 +469,7 @@ makestep 1.0 -1
 driftfile /run/chrony/chrony.drift
 ntsdumpdir /run/chrony
 nocerttimecheck 1
+bindcmdaddress /run/chrony/chronyd.sock
 cmdport 0
 port 0
 EOF
@@ -338,8 +479,33 @@ cat > "${ROOTFS}/etc/systemd/system/chrony.service.d/10-elektrine-ram.conf" <<'E
 RuntimeDirectory=chrony
 RuntimeDirectoryMode=0750
 LimitCORE=0
+PrivateDevices=true
+DevicePolicy=closed
 EOF
 chmod 0644 "${ROOTFS}/etc/systemd/system/chrony.service.d/10-elektrine-ram.conf"
+
+cat > "${ROOTFS}/etc/systemd/system/elektrine-nts-sync.service" <<'EOF'
+[Unit]
+Description=Wait briefly for NTS-authenticated chrony clock sync
+After=network-online.target chrony.service
+Wants=network-online.target chrony.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Wait up to 15s for chronyd to synchronize against >=2 NTS sources (non-fatal on transient WAN lag).
+ExecStart=-/usr/bin/chronyc waitsync 15 0.5 0.0 1
+LimitCORE=0
+PrivateTmp=true
+ProtectHome=true
+PrivateDevices=true
+DevicePolicy=closed
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-nts-sync.service"
+ln -sf /etc/systemd/system/elektrine-nts-sync.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-nts-sync.service"
 cat > "${ROOTFS}/etc/systemd/network/99-elektrine-dhcp.network" <<'EOF'
 [Match]
 Name=eth* en*
@@ -360,7 +526,46 @@ printf 'elektrine-%s\n' "$PROFILE" > "${ROOTFS}/etc/hostname"
 
 # Common systemd units.
 install -m 0644 "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.service" "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service"
+if [[ "$UKI_FORBID_EXT4_DATA" == "1" ]]; then
+  install -d -m 0755 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d"
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-forbid-ext4.conf" <<'EOF'
+[Service]
+Environment=UKI_FORBID_EXT4_DATA=1
+Environment=UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1
+EOF
+  chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-forbid-ext4.conf"
+
+  cat > "${ROOTFS}/etc/modprobe.d/91-elektrine-no-untrusted-fs.conf" <<'EOF'
+# Zero-ext4 Measured Boot UKI: block Ring-0 kernel mounting of untrusted host block filesystems.
+install ext4 /bin/false
+install isofs /bin/false
+install udf /bin/false
+install vfat /bin/false
+install fat /bin/false
+install msdos /bin/false
+install exfat /bin/false
+install ntfs3 /bin/false
+EOF
+  chmod 0644 "${ROOTFS}/etc/modprobe.d/91-elektrine-no-untrusted-fs.conf"
+fi
 install -m 0644 "${REPO_SRC}/deploy/host/etc/systemd/system/elektrine-firewall.service" "${ROOTFS}/etc/systemd/system/elektrine-firewall.service"
+install -d -m 0755 "${ROOTFS}/etc/systemd/system/elektrine-firewall.service.d"
+if [[ "$PROFILE" == "mx" ]]; then
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-firewall.service.d/10-uki.conf" <<'EOF'
+[Unit]
+After=elektrine-uki-mount-data.service
+
+[Service]
+ExecStartPost=/usr/local/sbin/elektrine-mx-firewall-sets
+ExecReload=/usr/local/sbin/elektrine-mx-firewall-sets
+EOF
+else
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-firewall.service.d/10-uki.conf" <<'EOF'
+[Unit]
+After=elektrine-uki-mount-data.service
+EOF
+fi
+chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-firewall.service.d/10-uki.conf"
 install -m 0644 "${REPO_SRC}/scripts/maid/elektrine-maid-agent.service" "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service"
 
 cat > "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/10-condition.conf" <<'EOF'
@@ -478,6 +683,8 @@ ProtectSystem=strict
 ReadWritePaths=/run/elektrine /var/lib/rspamd /var/log/rspamd
 PrivateTmp=true
 ProtectHome=true
+PrivateDevices=true
+DevicePolicy=closed
 
 [Install]
 WantedBy=multi-user.target
@@ -487,15 +694,12 @@ EOF
 [Unit]
 Description=Elektrine MTA Outbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
-After=network-online.target systemd-resolved.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service
-Wants=network-online.target systemd-resolved.service systemd-sysctl.service elektrine-rspamd.service
+After=network-online.target systemd-resolved.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-nts-sync.service
+Wants=network-online.target systemd-resolved.service systemd-sysctl.service elektrine-rspamd.service elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-Environment=ELEKTRINE_MX_HOSTNAME=mx.elektrine.com
-Environment=ELEKTRINE_MX_ROLE=primary
-Environment=ELEKTRINE_PRIMARY_DOMAIN=elektrine.com
 Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
 Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
 Environment=ELEKTRINE_DKIM_SELECTOR=default
@@ -529,21 +733,18 @@ EOF
 [Unit]
 Description=Elektrine MTA Inbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
-ConditionPathExists=/opt/elektrine/certs/elektrine.com.fullchain.pem
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service
-Wants=network-online.target elektrine-rspamd.service elektrine-mta-outbound.service
+ConditionPathExists=/run/elektrine/mx-tls/fullchain.pem
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service elektrine-nts-sync.service
+Wants=network-online.target elektrine-rspamd.service elektrine-mta-outbound.service elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-Environment=ELEKTRINE_MX_HOSTNAME=mx.elektrine.com
-Environment=ELEKTRINE_MX_ROLE=primary
-Environment=ELEKTRINE_MX_COUNTRY=BG
 Environment=ELEKTRINE_SMTP_LISTEN_V4=0.0.0.0:25
 Environment=ELEKTRINE_SMTP_LISTEN_V6=[::]:25
 Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
-Environment=ELEKTRINE_TLS_CERT=/opt/elektrine/certs/elektrine.com.fullchain.pem
-Environment=ELEKTRINE_TLS_KEY=/opt/elektrine/certs/elektrine.com.key.pem
+Environment=ELEKTRINE_TLS_CERT=/run/elektrine/mx-tls/fullchain.pem
+Environment=ELEKTRINE_TLS_KEY=/run/elektrine/mx-tls/privkey.pem
 Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 EnvironmentFile=/opt/elektrine-mta/mta.env
@@ -598,6 +799,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 PrivateTmp=true
 ProtectHome=true
+PrivateDevices=true
+DevicePolicy=closed
 ProtectControlGroups=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
@@ -612,8 +815,8 @@ EOF
 [Unit]
 Description=Elektrine Key Transparency Witness
 ConditionPathExists=/etc/elektrine-kt-witness.env
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
-Wants=network-online.target
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
+Wants=network-online.target elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -658,9 +861,12 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/opt/elektrine-mta/mta.env
 ExecStart=/usr/local/sbin/elektrine-cert-sync
 PrivateTmp=true
 ProtectHome=true
+PrivateDevices=true
+DevicePolicy=closed
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
@@ -704,7 +910,7 @@ elif [[ "$PROFILE" == "edge" || "$PROFILE" == "node" ]]; then
   if [[ "$PROFILE" == "edge" ]]; then
     # Replace MX guard with confidential edge nftables policy (HTTP/HTTPS + optional L4 TCP forwards + WireGuard; no port 22, no unrestricted GRE).
     cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
-# Elektrine Confidential Edge UKI public interface guard (sealed measured UKI).
+# Elektrine Confidential Edge UKI public interface guard (universal sealed measured UKI).
 table inet elektrine_guard {
   set tcp_fwd_meter_v4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }
   set tcp_fwd_meter_v6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 1m; }
@@ -720,7 +926,10 @@ table inet elektrine_guard {
 
   chain public_input {
     type filter hook input priority -10; policy accept;
-    iifname != "eth0" return
+    iifname "lo" return
+    iifname "wg*" return
+    iifname "wgt*" return
+    iifname "gre*" return
     ct state invalid counter drop
     ct state established,related accept
     meta l4proto tcp jump tcp_sanity
@@ -755,7 +964,7 @@ EOF
   http_port 80
   https_port 18443
   storage file_system /run/caddy
-  ech ech.elektrine.com
+  ech {$EDGE_ECH_PUBLIC_NAME:ech.elektrine.com}
   on_demand_tls {
     ask http://127.0.0.1:18082/_edge/tls/allow
   }
@@ -1000,8 +1209,8 @@ EOF
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge.service" <<'EOF'
 [Unit]
 Description=Elektrine Confidential SEV-SNP Edge Daemon
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service caddy.service
-Wants=network-online.target caddy.service
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service caddy.service elektrine-nts-sync.service
+Wants=network-online.target caddy.service elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1060,6 +1269,8 @@ Environment=HOME=/run/caddy
 Environment=XDG_DATA_HOME=/run/caddy
 Environment=XDG_CONFIG_HOME=/run/caddy
 ReadWritePaths=/run/caddy
+PrivateDevices=true
+DevicePolicy=closed
 LimitNOFILE=65536
 LimitCORE=0
 Restart=on-failure
@@ -1241,6 +1452,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 PrivateTmp=true
 ProtectHome=true
+PrivateDevices=true
+DevicePolicy=closed
 ProtectControlGroups=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
@@ -1255,8 +1468,8 @@ EOF
 [Unit]
 Description=Elektrine Key Transparency Witness (AMD SEV-SNP Measured Boot UKI)
 ConditionPathExists=/etc/elektrine-kt-witness.env
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service
-Wants=network-online.target
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
+Wants=network-online.target elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1437,6 +1650,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 PrivateTmp=true
 ProtectHome=true
+PrivateDevices=true
+DevicePolicy=closed
 ProtectControlGroups=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
@@ -1486,6 +1701,8 @@ ProtectSystem=strict
 ReadWritePaths=/run/elektrine /var/lib/rspamd /var/log/rspamd
 PrivateTmp=true
 ProtectHome=true
+PrivateDevices=true
+DevicePolicy=closed
 
 [Install]
 WantedBy=multi-user.target
@@ -1495,8 +1712,8 @@ EOF
 [Unit]
 Description=Elektrine MTA Outbound Daemon (Dedicated Node mta_relay role)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target systemd-resolved.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service
-Wants=network-online.target systemd-resolved.service systemd-sysctl.service
+After=network-online.target systemd-resolved.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-nts-sync.service
+Wants=network-online.target systemd-resolved.service systemd-sysctl.service elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1536,8 +1753,8 @@ EOF
 [Unit]
 Description=Elektrine MTA Inbound Daemon (Dedicated Node mta_relay role)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service
-Wants=network-online.target elektrine-mta-outbound.service
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service elektrine-nts-sync.service
+Wants=network-online.target elektrine-mta-outbound.service elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1643,6 +1860,8 @@ MemoryMax=128M
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+PrivateDevices=true
+DevicePolicy=closed
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
@@ -1656,8 +1875,8 @@ EOF
     cat > "${ROOTFS}/etc/systemd/system/elektrine-node-bootstrap.service" <<'EOF'
 [Unit]
 Description=Elektrine Dedicated Node Role-Mask Verifier, Firewall, and SEV-SNP Attestor
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-firewall.service
-Wants=network-online.target
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-firewall.service elektrine-nts-sync.service
+Wants=network-online.target elektrine-nts-sync.service
 Before=elektrine-uki-boot-status.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
@@ -1961,6 +2180,16 @@ if [[ -d "$MOD_ROOT" ]]; then
     "${MOD_ROOT}/fs/xfs" \
     "${MOD_ROOT}/fs/ocfs2" \
     "${MOD_ROOT}/fs/gfs2"
+  if [[ "$UKI_FORBID_EXT4_DATA" == "1" ]]; then
+    rm -rf \
+      "${MOD_ROOT}/fs/ext4" \
+      "${MOD_ROOT}/fs/isofs" \
+      "${MOD_ROOT}/fs/udf" \
+      "${MOD_ROOT}/fs/fat" \
+      "${MOD_ROOT}/fs/exfat" \
+      "${MOD_ROOT}/fs/ntfs3" \
+      "${MOD_ROOT}/drivers/cdrom"
+  fi
   chroot "$ROOTFS" depmod -a "$KVER"
 fi
 
@@ -2168,7 +2397,8 @@ python3 - <<'PY' \
   "$UKI_MTA_TREE_SHA" \
   "$UKI_MAID_TREE_SHA" \
   "$UKI_SUITE_TREE_SHA" \
-  "$UKI_DIR_TREE_SHA"
+  "$UKI_DIR_TREE_SHA" \
+  "$UKI_FORBID_EXT4_DATA"
 import hashlib, json, os, struct, sys
 
 (
@@ -2192,7 +2422,8 @@ import hashlib, json, os, struct, sys
     maid_tree_sha,
     suite_tree_sha,
     uki_tree_sha,
-) = sys.argv[1:21]
+    forbid_ext4_data,
+) = sys.argv[1:22]
 
 def load_servury_releases(releases_path: str) -> dict:
     if not os.path.isfile(releases_path):
@@ -2287,6 +2518,7 @@ manifest = {
     "sev_snp_sealed_secrets": True,
     "require_sev_snp": True,
     "raw_vault_supported": True,
+    "forbid_ext4_data": forbid_ext4_data == "1",
     "nts_time_sync": True,
     "signed_bootstrap_enforced": signed_bootstrap_enforced == "true",
     "lockdown": "confidentiality",

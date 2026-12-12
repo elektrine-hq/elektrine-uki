@@ -721,7 +721,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "Environment=EDGE_PRODUCTION=1",
             "Environment=EDGE_REQUIRE_SIGNED_CONFIG=true",
             "Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe",
-            "ech ech.elektrine.com",
+            "ech {$EDGE_ECH_PUBLIC_NAME:ech.elektrine.com}",
             "dns elektrine",
             "/usr/local/sbin/elektrine-edge-export-ech",
             "/usr/local/sbin/elektrine-edge-acme-dns",
@@ -785,11 +785,17 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "1.0.0.1",
             'source "$ENV_FILE"',
             'source "$CONF"',
+            "95.173.206.45",
+            "45.76.29.191",
+            "2001:19f0:5c00:4221",
+            'iifname != "eth0"',
+            "ELEKTRINE_MX_COUNTRY=BG",
+            "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com",
         ]:
             self.assertNotIn(
                 forbidden_runtime,
                 build_src,
-                msg=f"forbidden token {forbidden_runtime!r} found in build-rootfs.sh",
+                msg=f"forbidden/hardcoded token {forbidden_runtime!r} found in build-rootfs.sh",
             )
 
         verify_src = (SCRIPTS_DIR / "verify_uki_manifest.py").read_text(encoding="utf-8")
@@ -1000,6 +1006,220 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             self.assertEqual(
                 (ram / "var/lib/kt-witness/state.json").read_text(encoding="utf-8"),
                 '{"logs":{}}',
+            )
+
+    def test_rootfs_isolates_sev_guest_from_non_attesting_daemons_and_orders_nts(self) -> None:
+        src = BUILD_ROOTFS.read_text(encoding="utf-8")
+        # Non-attesting daemons in group elektrine (or root) must not see /dev/sev-guest.
+        for unit_marker in (
+            "elektrine-rspamd.service",
+            "10-elektrine-edge.conf",
+            "elektrine-node-control-tls.service",
+            "elektrine-dns-mirror.service",
+            "elektrine-monarch.service",
+            "10-elektrine-ram.conf",
+            "elektrine-nts-sync.service",
+        ):
+            idx = src.find(unit_marker)
+            self.assertNotEqual(idx, -1, msg=f"missing {unit_marker}")
+            window = src[idx : idx + 1400]
+            self.assertIn("PrivateDevices=true", window, msg=f"{unit_marker} missing PrivateDevices=true")
+            self.assertIn("DevicePolicy=closed", window, msg=f"{unit_marker} missing DevicePolicy=closed")
+
+        # Bounded NTS sync must run before critical daemons.
+        self.assertIn("bindcmdaddress /run/chrony/chronyd.sock", src)
+        self.assertIn("ExecStart=-/usr/bin/chronyc waitsync 15 0.5 0.0 1", src)
+        for daemon_marker in (
+            "Description=Elektrine MTA Outbound Daemon",
+            "Description=Elektrine MTA Inbound Daemon",
+            "Description=Elektrine Key Transparency Witness",
+            "Description=Elektrine Confidential SEV-SNP Edge Daemon",
+            "Description=Elektrine Dedicated Node Role-Mask Verifier",
+        ):
+            idx = src.find(daemon_marker)
+            self.assertNotEqual(idx, -1, msg=f"missing {daemon_marker}")
+            window = src[idx : idx + 600]
+            self.assertIn("elektrine-nts-sync.service", window, msg=f"{daemon_marker} missing NTS sync ordering")
+
+        # Zero-ext4 mode strips and blacklists ext4/isofs kernel modules.
+        self.assertIn('install ext4 /bin/false', src)
+        self.assertIn('install isofs /bin/false', src)
+        self.assertIn('"${MOD_ROOT}/fs/ext4"', src)
+        self.assertIn('"${MOD_ROOT}/fs/isofs"', src)
+
+    def test_cmdline_forbid_ext4_and_kt_min_tree_size_and_forbid_legacy_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cmdline = root / "cmdline"
+            cmdline.write_text("console=ttyS0 elektrine.forbid_ext4=1\n", encoding="utf-8")
+
+            res = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline}"\n'
+                "resolve_forbid_ext4_policy\n"
+                'printf "ext4=%s legacy=%s\\n" "$UKI_FORBID_EXT4_DATA" "$UKI_FORBID_LEGACY_DISK_BOOTSTRAP"\n'
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("ext4=1 legacy=1", res.stdout)
+
+            # Node bootstrap cmdline automatically forbids ext4 and legacy disk staging.
+            cmdline.write_text("console=ttyS0 elektrine.bootstrap_nonce=abc12345\n", encoding="utf-8")
+            res2 = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline}"\n'
+                "resolve_forbid_ext4_policy\n"
+                'printf "ext4=%s legacy=%s\\n" "$UKI_FORBID_EXT4_DATA" "$UKI_FORBID_LEGACY_DISK_BOOTSTRAP"\n'
+            )
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+            self.assertIn("ext4=1 legacy=1", res2.stdout)
+
+            # Multi-log semicolon KT_WITNESS_MIN_TREE_SIZE passes validation while shell injection is stripped.
+            src_env = root / "kt.env"
+            dst_env = root / "kt.out"
+            src_env.write_text(
+                "\n".join(
+                    [
+                        "KT_WITNESS_MIN_TREE_SIZE=elektrine.com/kt/v1=120;elektrine.com/kt/v2=45",
+                        "KT_WITNESS_REQUIRE_EXISTING_STATE=1",
+                        "KT_WITNESS_PEER_FLOOR_URLS=http://100.127.250.2:8090/pubkey,https://elektrine.com/kt",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res3 = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'sanitize_env_file "{src_env}" "{dst_env}" 0600 "-" "$KT_WITNESS_ENV_ALLOW_RE"\n'
+            )
+            self.assertEqual(res3.returncode, 0, msg=res3.stderr)
+            out_text = dst_env.read_text(encoding="utf-8")
+            self.assertIn(
+                "KT_WITNESS_MIN_TREE_SIZE=elektrine.com/kt/v1=120;elektrine.com/kt/v2=45",
+                out_text,
+            )
+
+            # Malicious semicolon command in KT_WITNESS_MIN_TREE_SIZE must be rejected.
+            bad_env = root / "kt-bad.env"
+            bad_out = root / "kt-bad.out"
+            bad_env.write_text("KT_WITNESS_MIN_TREE_SIZE=10;reboot\n", encoding="utf-8")
+            res4 = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'sanitize_env_file "{bad_env}" "{bad_out}" 0600 "-" "$KT_WITNESS_ENV_ALLOW_RE"\n'
+            )
+            self.assertEqual(res4.returncode, 0, msg=res4.stderr)
+            self.assertEqual(bad_out.read_text(encoding="utf-8"), "")
+
+            # UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1 refuses Case 2 even when marker is present.
+            mnt = root / "mnt"
+            mnt.mkdir()
+            (mnt / "elektrine-uki-seal-bootstrap").write_text("", encoding="utf-8")
+            (mnt / "etc").mkdir()
+            (mnt / "etc/elektrine-edge").mkdir()
+            (mnt / "etc/elektrine-edge/env").write_text("EDGE_SITE_TOKEN=plain\n", encoding="utf-8")
+            st = root / "status2.txt"
+            st.write_text("", encoding="utf-8")
+            res5 = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                "is_sev_guest_present() { return 0; }\n"
+                f'MOUNT_DIR="{mnt}"\n'
+                "UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1\n"
+                "UKI_ATTESTED_BOOTSTRAP_DISABLE=1\n"
+                f'load_secrets_from_mounted_data "{st}"\n'
+            )
+            self.assertNotEqual(res5.returncode, 0)
+            self.assertIn("REFUSED_UNSEALED_ON_SEV_SNP", st.read_text(encoding="utf-8"))
+
+    def test_universal_uki_cidr_ech_and_dynamic_mx_tls_resolution(self) -> None:
+        src = BUILD_ROOTFS.read_text(encoding="utf-8")
+        # Dedicated maid-node firewall exists and blocks TCP 25 without MX IP rules.
+        self.assertIn('elif [[ "$PROFILE" == "maid-node" ]]; then', src)
+        self.assertIn("/usr/local/sbin/elektrine-mx-firewall-sets", src)
+        self.assertIn("set kt_witness_allow_v4 { type ipv4_addr; flags interval; }", src)
+        self.assertIn("set smtp_exempt_v4 { type ipv4_addr; flags interval; }", src)
+        self.assertIn("ConditionPathExists=/run/elektrine/mx-tls/fullchain.pem", src)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            # Validate KT_WITNESS_ALLOW_CIDRS, SMTP_RATE_EXEMPT_CIDRS, and EDGE_ECH_PUBLIC_NAME.
+            mta_src = root / "mta.env"
+            mta_dst = root / "mta.out"
+            mta_src.write_text(
+                "\n".join(
+                    [
+                        "KT_WITNESS_ALLOW_CIDRS=203.0.113.10,2001:db8::/64",
+                        "SMTP_RATE_EXEMPT_CIDRS=198.51.100.5/32",
+                        "ELEKTRINE_PRIMARY_DOMAIN=mail.example.org",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'sanitize_env_file "{mta_src}" "{mta_dst}" 0600 "-" "$MTA_ENV_ALLOW_RE"\n'
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            out = mta_dst.read_text(encoding="utf-8")
+            self.assertIn("KT_WITNESS_ALLOW_CIDRS=203.0.113.10,2001:db8::/64", out)
+            self.assertIn("SMTP_RATE_EXEMPT_CIDRS=198.51.100.5/32", out)
+
+            bad_cidr = root / "bad-cidr.env"
+            bad_out = root / "bad-cidr.out"
+            bad_cidr.write_text(
+                "KT_WITNESS_ALLOW_CIDRS=evil.example\nSMTP_RATE_EXEMPT_CIDRS=999.999.1.1\n",
+                encoding="utf-8",
+            )
+            res_bad = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'sanitize_env_file "{bad_cidr}" "{bad_out}" 0600 "-" "$MTA_ENV_ALLOW_RE"\n'
+            )
+            self.assertEqual(res_bad.returncode, 0, msg=res_bad.stderr)
+            self.assertEqual(bad_out.read_text(encoding="utf-8"), "")
+
+            edge_src = root / "edge.env"
+            edge_dst = root / "edge.out"
+            edge_src.write_text(
+                "EDGE_ECH_PUBLIC_NAME=ech.custom.example\n", encoding="utf-8"
+            )
+            res_edge = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'sanitize_env_file "{edge_src}" "{edge_dst}" 0600 "-" "$EDGE_ENV_ALLOW_RE"\n'
+            )
+            self.assertEqual(res_edge.returncode, 0, msg=res_edge.stderr)
+            self.assertEqual(
+                edge_dst.read_text(encoding="utf-8"),
+                "EDGE_ECH_PUBLIC_NAME=ech.custom.example\n",
+            )
+
+            # Dynamic MX TLS symlink resolution works for arbitrary primary domain certs.
+            sec = root / "sec"
+            ram = root / "ram"
+            (sec / "opt/elektrine-mta").mkdir(parents=True)
+            (sec / "opt/elektrine/certs").mkdir(parents=True)
+            (sec / "opt/elektrine-mta/mta.env").write_text(
+                "ELEKTRINE_PRIMARY_DOMAIN=custom.example\n", encoding="utf-8"
+            )
+            (sec / "opt/elektrine/certs/custom.example.fullchain.pem").write_text(
+                "CERT\n", encoding="utf-8"
+            )
+            (sec / "opt/elektrine/certs/custom.example.key.pem").write_text(
+                "KEY\n", encoding="utf-8"
+            )
+            st = root / "st.txt"
+            st.write_text("", encoding="utf-8")
+            res_tls = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram}"\n'
+                f'install_secrets_from_root "{sec}" "{st}"\n'
+            )
+            self.assertEqual(res_tls.returncode, 0, msg=res_tls.stderr)
+            self.assertEqual(
+                os.readlink(ram / "run/elektrine/mx-tls/fullchain.pem"),
+                "/opt/elektrine/certs/custom.example.fullchain.pem",
+            )
+            self.assertEqual(
+                os.readlink(ram / "run/elektrine/mx-tls/privkey.pem"),
+                "/opt/elektrine/certs/custom.example.key.pem",
             )
 
 

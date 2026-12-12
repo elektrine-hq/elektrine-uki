@@ -105,6 +105,8 @@ emit("M_DEBIAN_SNAPSHOT", m.get("debian_snapshot"))
 emit("M_BUILDER_SNAPSHOT", m.get("builder_debian_snapshot"))
 emit("M_OVMF_SHA256", m.get("ovmf_sha256"))
 emit("M_BOOTSTRAP_PUBKEY_SHA256", m.get("bootstrap_pubkey_sha256"))
+if isinstance(m.get("forbid_ext4_data"), bool):
+    emit("M_FORBID_EXT4_DATA", "1" if m.get("forbid_ext4_data") else "0")
 trees = m.get("source_trees") or {}
 emit("M_MTA_TREE", trees.get("elektrine_mta"))
 emit("M_MAID_TREE", trees.get("maid_node"))
@@ -122,6 +124,9 @@ PY
   fi
   if [[ -z "${UKI_OVMF_SHA256:-}" && -n "${M_OVMF_SHA256:-}" ]]; then
     export UKI_OVMF_SHA256="$M_OVMF_SHA256"
+  fi
+  if [[ -z "${UKI_FORBID_EXT4_DATA:-}" && -n "${M_FORBID_EXT4_DATA:-}" ]]; then
+    export UKI_FORBID_EXT4_DATA="$M_FORBID_EXT4_DATA"
   fi
   if [[ -n "${M_BOOTSTRAP_PUBKEY_SHA256:-}" && -z "${UKI_BOOTSTRAP_PUBKEY:-}" ]]; then
     echo "Notice: manifest was built with baked UKI_BOOTSTRAP_PUBKEY (sha256=${M_BOOTSTRAP_PUBKEY_SHA256})." >&2

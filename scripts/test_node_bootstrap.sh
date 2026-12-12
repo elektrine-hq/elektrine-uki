@@ -35,14 +35,9 @@ source "$BOOTSTRAP_SH"
 
 PASS_COUNT=0
 FAIL_COUNT=0
-MOCK_SERVER_PID=""
 ATTESTED_SERVER_PID=""
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/elektrine-node-bootstrap-test.XXXXXX")"
 cleanup() {
-  if [[ -n "${MOCK_SERVER_PID:-}" ]]; then
-    kill "$MOCK_SERVER_PID" >/dev/null 2>&1 || true
-    wait "$MOCK_SERVER_PID" >/dev/null 2>&1 || true
-  fi
   if [[ -n "${ATTESTED_SERVER_PID:-}" ]]; then
     kill "$ATTESTED_SERVER_PID" >/dev/null 2>&1 || true
     wait "$ATTESTED_SERVER_PID" >/dev/null 2>&1 || true
@@ -629,129 +624,22 @@ assert_contains "$caddy_generated" "reverse_proxy 127.0.0.1:18080" \
 assert_contains "$caddy_generated" "reverse_proxy 127.0.0.1:8090" \
   "Caddy :8443 proxies kt-witness"
 
-# -- 7. Cmdline Bootstrap Delivery (Mock HTTP Control Plane) -----------------
+# -- 7. Cmdline Bootstrap Validation & SEV-SNP Attested Delivery -------------
 
-boot_port_file="${TMP_ROOT}/mock_bootstrap_port"
 boot_expected_digest="$(compute_role_mask_digest "edge_proxy,maid_exit" "false")"
-boot_expected_token="valid_bootstrap_token_abcdef123456"
-
-python3 - "$boot_port_file" "$boot_expected_token" "$boot_expected_digest" <<'PY' &
-import http.server
-import json
-import sys
-
-port_file, expected_token, expected_digest = sys.argv[1:4]
-expected_path = "/api/compute/nodes/nod_abcdef123456/bootstrap"
-node_env_text = "\n".join([
-    "EDGE_OHTTP_GATEWAY_URL=https://elektrine.com/ohttp",
-    "ELEKTRINE_API_BASE_URL=https://elektrine.com",
-    "NODE_API_KEY=bootstrapped_node_api_key_value",
-    "NODE_CONTROL_PLANE_URL=https://elektrine.com",
-    "NODE_CUSTOM_DOMAIN=",
-    "NODE_HOSTNAME=abc123.nodes.elektrine.com",
-    "NODE_PUBLIC_ID=nod_abcdef123456",
-    f"NODE_ROLE_MASK_DIGEST={expected_digest}",
-    "NODE_ROLES=edge_proxy,maid_exit",
-    "NODE_RSPAMD_ENABLED=false",
-    "NODE_WEBHOOK_SECRET=bootstrapped_webhook_secret_value",
-]) + "\n"
-
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        return
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > 0:
-            self.rfile.read(length)
-        auth = self.headers.get("Authorization", "")
-        if self.path == expected_path and auth == f"Bearer {expected_token}":
-            body = json.dumps({
-                "ok": True,
-                "public_id": "nod_abcdef123456",
-                "hostname": "abc123.nodes.elektrine.com",
-                "status": "provisioning",
-                "node_env": node_env_text,
-            }).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            body = json.dumps({"ok": False, "error": "unauthorized"}).encode("utf-8")
-            self.send_response(401)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-
-server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-with open(port_file, "w", encoding="utf-8") as fh:
-    fh.write(str(server.server_address[1]))
-server.serve_forever()
-PY
-MOCK_SERVER_PID=$!
-
-mock_port=""
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  if [[ -s "$boot_port_file" ]]; then
-    mock_port="$(tr -d '[:space:]' < "$boot_port_file")"
-    break
-  fi
-  sleep 0.1
-done
-
-assert_neq "" "$mock_port" "mock bootstrap HTTP server bound local port"
-
-cmdline_good="${TMP_ROOT}/cmdline_good"
-printf 'console=ttyS0 ip=198.51.100.10 elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:%s elektrine.bootstrap_token=%s\n' \
-  "$mock_port" "$boot_expected_token" > "$cmdline_good"
-
-boot_env_out="${TMP_ROOT}/ram/node.env"
-NODE_ENV_PATH="$boot_env_out" \
-NODE_CMDLINE_PATH="$cmdline_good" \
-NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
-  bootstrap_node_env_from_cmdline >/dev/null
-
-assert_eq "0600" \
-  "$(python3 -c 'import os,stat,sys; print(f"{stat.S_IMODE(os.stat(sys.argv[1]).st_mode):04o}")' "$boot_env_out")" \
-  "bootstrap_node_env_from_cmdline writes node.env atomically with mode 0600"
-
-load_node_env "$boot_env_out"
-assert_eq "nod_abcdef123456" "$NODE_PUBLIC_ID" \
-  "bootstrapped node.env loads NODE_PUBLIC_ID cleanly"
-assert_eq "bootstrapped_node_api_key_value" "$NODE_API_KEY" \
-  "bootstrapped node.env loads NODE_API_KEY cleanly"
-assert_eq "https://elektrine.com" "$NODE_CONTROL_PLANE_URL" \
-  "bootstrapped node.env loads NODE_CONTROL_PLANE_URL cleanly"
-assert_eq "$boot_expected_digest" "$NODE_COMPUTED_ROLE_MASK_DIGEST" \
-  "bootstrapped node.env passes role_mask_digest verification"
-
-# Wrong bearer token is rejected (401) without writing node.env
-cmdline_bad_tok="${TMP_ROOT}/cmdline_bad_tok"
-printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:%s elektrine.bootstrap_token=wrong_bootstrap_token_999\n' \
-  "$mock_port" > "$cmdline_bad_tok"
-boot_env_unauth="${TMP_ROOT}/ram/unauth.env"
-assert_fails "bootstrap_node_env_from_cmdline rejects 401 unauthorized token" \
-  env NODE_ENV_PATH="$boot_env_unauth" NODE_CMDLINE_PATH="$cmdline_bad_tok" NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
-  bash -c 'NODE_BOOTSTRAP_LIB_ONLY=1 source "$1"; bootstrap_node_env_from_cmdline' _ "$BOOTSTRAP_SH"
-assert_eq "missing" "$( [[ -e "$boot_env_unauth" ]] && echo exists || echo missing )" \
-  "bootstrap_node_env_from_cmdline leaves no file on 401"
+boot_sample_nonce="nonce_validation_sample_123456"
 
 # Invalid node_id rejected
 cmdline_bad_id="${TMP_ROOT}/cmdline_bad_id"
-printf 'elektrine.node_id=../evil elektrine.control_plane=http://127.0.0.1:%s elektrine.bootstrap_token=%s\n' \
-  "$mock_port" "$boot_expected_token" > "$cmdline_bad_id"
+printf 'elektrine.node_id=../evil elektrine.control_plane=http://127.0.0.1:18080 elektrine.bootstrap_nonce=%s\n' \
+  "$boot_sample_nonce" > "$cmdline_bad_id"
 assert_fails "bootstrap_node_env_from_cmdline rejects invalid node_id" \
   bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/bad_id.env" "$cmdline_bad_id"
 
 # Untrusted non-HTTPS and untrusted HTTPS control_plane hosts rejected (pinned strictly to *.elektrine.com or 127.0.0.1:<port>)
 cmdline_http_remote="${TMP_ROOT}/cmdline_http_remote"
-printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://evil.example elektrine.bootstrap_token=%s\n' \
-  "$boot_expected_token" > "$cmdline_http_remote"
+printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://evil.example elektrine.bootstrap_nonce=%s\n' \
+  "$boot_sample_nonce" > "$cmdline_http_remote"
 assert_fails "bootstrap_node_env_from_cmdline rejects non-HTTPS non-loopback control_plane" \
   bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/bad_cp.env" "$cmdline_http_remote"
 
@@ -761,24 +649,35 @@ for bad_cp in \
   "https://notelektrine.com" \
   "http://127.0.0.1"; do
   cmdline_bad_cp="${TMP_ROOT}/cmdline_bad_cp"
-  printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=%s elektrine.bootstrap_token=%s\n' \
-    "$bad_cp" "$boot_expected_token" > "$cmdline_bad_cp"
+  printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=%s elektrine.bootstrap_nonce=%s\n' \
+    "$bad_cp" "$boot_sample_nonce" > "$cmdline_bad_cp"
   assert_fails "bootstrap_node_env_from_cmdline rejects untrusted control_plane ${bad_cp}" \
     bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/bad_cp_host.env" "$cmdline_bad_cp"
 done
 
-# Missing bootstrap_token rejected
-cmdline_no_tok="${TMP_ROOT}/cmdline_no_tok"
-printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:%s\n' \
-  "$mock_port" > "$cmdline_no_tok"
-assert_fails "bootstrap_node_env_from_cmdline rejects missing bootstrap_token" \
-  bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/no_tok.env" "$cmdline_no_tok"
+# Missing bootstrap_nonce (and removed legacy plaintext bootstrap_token) rejected
+cmdline_no_nonce="${TMP_ROOT}/cmdline_no_nonce"
+printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:18080\n' \
+  > "$cmdline_no_nonce"
+assert_fails "bootstrap_node_env_from_cmdline rejects missing bootstrap_nonce" \
+  bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/no_nonce.env" "$cmdline_no_nonce"
+
+cmdline_legacy_tok="${TMP_ROOT}/cmdline_legacy_tok"
+printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:18080 elektrine.bootstrap_token=legacy_plaintext_token_12345\n' \
+  > "$cmdline_legacy_tok"
+assert_fails "bootstrap_node_env_from_cmdline rejects removed legacy plaintext bootstrap_token" \
+  bootstrap_node_env_from_cmdline "${TMP_ROOT}/ram/legacy_tok.env" "$cmdline_legacy_tok"
 
 # Symlink destination rejected
+mkdir -p "${TMP_ROOT}/ram"
+touch "${TMP_ROOT}/ram/symlink_target.env"
 boot_symlink="${TMP_ROOT}/ram/link.env"
-ln -s "$boot_env_out" "$boot_symlink"
+ln -s "${TMP_ROOT}/ram/symlink_target.env" "$boot_symlink"
+cmdline_symlink="${TMP_ROOT}/cmdline_symlink"
+printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:18080 elektrine.bootstrap_nonce=%s\n' \
+  "$boot_sample_nonce" > "$cmdline_symlink"
 assert_fails "bootstrap_node_env_from_cmdline rejects symlink destination" \
-  bootstrap_node_env_from_cmdline "$boot_symlink" "$cmdline_good"
+  bootstrap_node_env_from_cmdline "$boot_symlink" "$cmdline_symlink"
 
 # -- 7b. SEV-SNP Attestation-Gated X25519+HKDF+AES-256-GCM Bootstrap ---------
 
@@ -1049,7 +948,7 @@ for tamper_nonce in nonce_tamper_ct nonce_tamper_tag nonce_tamper_aad nonce_plai
     "attested bootstrap leaves no node.env file on ${tamper_nonce}"
 done
 
-# bootstrap_nonce without /dev/sev-guest, NODE_SEV_SNP_REPORT_CMD, or fallback token fails closed
+# bootstrap_nonce without /dev/sev-guest or NODE_SEV_SNP_REPORT_CMD fails closed
 assert_fails "bootstrap_node_env_from_cmdline fails closed when bootstrap_nonce lacks SEV-SNP device" \
   env NODE_ENV_PATH="${TMP_ROOT}/ram/no_sev.env" NODE_CMDLINE_PATH="$cmdline_att" NODE_SEV_GUEST_DEV="${TMP_ROOT}/no-such-dev" NODE_SEV_SNP_REPORT_CMD="" NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
   bash -c 'NODE_BOOTSTRAP_LIB_ONLY=1 source "$1"; bootstrap_node_env_from_cmdline' _ "$BOOTSTRAP_SH"
@@ -1288,6 +1187,75 @@ assert_contains "$hb_bw_compact" '"rx_bytes":123456789' \
   "build_heartbeat_payload includes external NIC rx_bytes and skips lo/wg0"
 assert_contains "$hb_bw_compact" '"tx_bytes":987654321' \
   "build_heartbeat_payload includes external NIC tx_bytes and skips lo/wg0"
+
+# 9i. KT witness anti-rollback env vars are validated and forwarded into kt-witness.env
+kt_ar_env="${TMP_ROOT}/kt_antirollback_node.env"
+kt_ar_digest="$(compute_role_mask_digest "kt_witness" "false")"
+cat > "$kt_ar_env" <<EOF
+NODE_PUBLIC_ID=nod_ktar0001
+NODE_HOSTNAME=kt-ar.nodes.elektrine.com
+NODE_ROLES=kt_witness
+NODE_RSPAMD_ENABLED=false
+NODE_API_KEY=dnk_test_key
+NODE_ROLE_MASK_DIGEST=${kt_ar_digest}
+ELEKTRINE_API_BASE_URL=https://elektrine.com
+KT_WITNESS_LOGS=elektrine.com/kt/v1|AAAA
+KT_WITNESS_MIN_TREE_SIZE=elektrine.com/kt/v1=128;elektrine.com/kt/v2=64
+KT_WITNESS_REQUIRE_EXISTING_STATE=1
+KT_WITNESS_PEER_FLOOR_URLS=http://100.127.250.2:8090/pubkey,https://elektrine.com/kt
+EOF
+load_node_env "$kt_ar_env"
+kt_ar_role_dir="${TMP_ROOT}/role_env_kt_ar"
+NODE_ROLE_ENV_DIR="$kt_ar_role_dir" \
+NODE_TLS_DIR="${TMP_ROOT}/tls_kt_ar" \
+NODE_CADDY_SNIPPET_DIR="${TMP_ROOT}/caddy_kt_ar" \
+NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  configure_role_runtime_env
+assert_contains "$(cat "${kt_ar_role_dir}/kt-witness.env")" "KT_WITNESS_MIN_TREE_SIZE=elektrine.com/kt/v1=128;elektrine.com/kt/v2=64" \
+  "configure_role_runtime_env forwards multi-log KT_WITNESS_MIN_TREE_SIZE"
+assert_contains "$(cat "${kt_ar_role_dir}/kt-witness.env")" "KT_WITNESS_REQUIRE_EXISTING_STATE=1" \
+  "configure_role_runtime_env forwards KT_WITNESS_REQUIRE_EXISTING_STATE"
+assert_contains "$(cat "${kt_ar_role_dir}/kt-witness.env")" "KT_WITNESS_PEER_FLOOR_URLS=http://100.127.250.2:8090/pubkey,https://elektrine.com/kt" \
+  "configure_role_runtime_env forwards validated KT_WITNESS_PEER_FLOOR_URLS"
+
+kt_ar_bad="${TMP_ROOT}/kt_antirollback_bad.env"
+cat > "$kt_ar_bad" <<EOF
+NODE_PUBLIC_ID=nod_ktar0002
+NODE_HOSTNAME=kt-ar2.nodes.elektrine.com
+NODE_ROLES=kt_witness
+NODE_RSPAMD_ENABLED=false
+NODE_API_KEY=dnk_test_key
+NODE_ROLE_MASK_DIGEST=${kt_ar_digest}
+ELEKTRINE_API_BASE_URL=https://elektrine.com
+KT_WITNESS_PEER_FLOOR_URLS=https://evil.example/pubkey
+EOF
+if ( load_node_env "$kt_ar_bad" >/dev/null 2>&1 ); then
+  FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+  printf 'FAIL: %s\n' "load_node_env accepted untrusted KT_WITNESS_PEER_FLOOR_URLS" >&2
+else
+  PASS_COUNT=$(( PASS_COUNT + 1 ))
+  printf 'PASS: %s\n' "load_node_env rejects untrusted KT_WITNESS_PEER_FLOOR_URLS"
+fi
+
+kt_ar_bad_min="${TMP_ROOT}/kt_antirollback_bad_min.env"
+cat > "$kt_ar_bad_min" <<EOF
+NODE_PUBLIC_ID=nod_ktar0003
+NODE_HOSTNAME=kt-ar3.nodes.elektrine.com
+NODE_ROLES=kt_witness
+NODE_RSPAMD_ENABLED=false
+NODE_API_KEY=dnk_test_key
+NODE_ROLE_MASK_DIGEST=${kt_ar_digest}
+ELEKTRINE_API_BASE_URL=https://elektrine.com
+KT_WITNESS_MIN_TREE_SIZE=10;reboot
+EOF
+if ( load_node_env "$kt_ar_bad_min" >/dev/null 2>&1 ); then
+  FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+  printf 'FAIL: %s\n' "load_node_env accepted shell metacharacter in KT_WITNESS_MIN_TREE_SIZE" >&2
+else
+  PASS_COUNT=$(( PASS_COUNT + 1 ))
+  printf 'PASS: %s\n' "load_node_env rejects invalid KT_WITNESS_MIN_TREE_SIZE"
+fi
 
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then

@@ -40,10 +40,6 @@ _uki_seal_bin() {
 
 # -- Pure Utilities (Bash 3.2 & 5.x Compatible) ------------------------------
 
-_trim() {
-  printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
-}
-
 _trim_lower() {
   printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]'
 }
@@ -900,19 +896,13 @@ compute_bootstrap_report_data_hex() {
   "$seal_bin" node-bootstrap-report-data "$node_id" "$bootstrap_nonce" "$x25519_pub_b64"
 }
 
-# Fetches one-time node.env into RAM tmpfs using kernel cmdline parameters.
-#
-# Preferred mode (AMD SEV-SNP attestation-gated encrypted bootstrap):
-#   `elektrine.node_id`, `elektrine.control_plane`, `elektrine.bootstrap_nonce`
+# Fetches one-time node.env into RAM tmpfs using measured kernel cmdline parameters
+# (`elektrine.node_id`, `elektrine.control_plane`, `elektrine.bootstrap_nonce`):
 #   Generates an ephemeral X25519 keypair in RAM, binds it with node_id and
 #   bootstrap_nonce into 64-byte SEV-SNP REPORT_DATA, requests a hardware
 #   SEV-SNP attestation report, POSTs it to the control plane, and AES-256-GCM
 #   decrypts the returned `node-bootstrap-box-v1` envelope directly into 0600
 #   RAM tmpfs `node.env` before scrubbing the ephemeral private key.
-#
-# Legacy fallback mode (ONLY when /dev/sev-guest and NODE_SEV_SNP_REPORT_CMD
-# are unavailable OR elektrine.bootstrap_nonce is absent):
-#   `elektrine.node_id`, `elektrine.control_plane`, `elektrine.bootstrap_token`
 bootstrap_node_env_from_cmdline() {
   local env_file="${1:-${NODE_ENV_PATH:-$NODE_ENV_FILE}}"
   local cmdline_path="${2:-${NODE_CMDLINE_PATH:-/proc/cmdline}}"
@@ -928,7 +918,6 @@ bootstrap_node_env_from_cmdline() {
 
   local node_id=""
   local bootstrap_nonce=""
-  local bootstrap_token=""
   local control_plane=""
   local token
   while IFS= read -r token; do
@@ -939,9 +928,6 @@ bootstrap_node_env_from_cmdline() {
         ;;
       elektrine.bootstrap_nonce=*)
         bootstrap_nonce="${token#elektrine.bootstrap_nonce=}"
-        ;;
-      elektrine.bootstrap_token=*)
-        bootstrap_token="${token#elektrine.bootstrap_token=}"
         ;;
       elektrine.control_plane=*)
         control_plane="${token#elektrine.control_plane=}"
@@ -964,34 +950,16 @@ bootstrap_node_env_from_cmdline() {
   fi
 
   local token_re='^[A-Za-z0-9._~+/=-]{8,255}$'
-  local sev_dev="${NODE_SEV_GUEST_DEV:-/dev/sev-guest}"
-  local sev_report_cmd="${NODE_SEV_SNP_REPORT_CMD:-}"
-  local sev_available=0
-  if [[ -c "$sev_dev" || -n "$sev_report_cmd" ]]; then
-    sev_available=1
+  if [[ -z "$bootstrap_nonce" || ! "$bootstrap_nonce" =~ $token_re ]]; then
+    echo "elektrine-node-bootstrap: ERROR missing or invalid elektrine.bootstrap_nonce in ${cmdline_path}" >&2
+    return 1
   fi
 
-  local boot_mode=""
-  if [[ -n "$bootstrap_nonce" ]]; then
-    if [[ ! "$bootstrap_nonce" =~ $token_re ]]; then
-      echo "elektrine-node-bootstrap: ERROR invalid elektrine.bootstrap_nonce in ${cmdline_path}" >&2
-      return 1
-    fi
-    if [[ "$sev_available" -eq 1 ]]; then
-      boot_mode="attested"
-    elif [[ -n "$bootstrap_token" && "$bootstrap_token" =~ $token_re ]]; then
-      echo "elektrine-node-bootstrap: notice SEV-SNP device unavailable; falling back to legacy bootstrap_token" >&2
-      boot_mode="legacy"
-    else
-      echo "elektrine-node-bootstrap: ERROR elektrine.bootstrap_nonce requires ${sev_dev} or NODE_SEV_SNP_REPORT_CMD" >&2
-      return 1
-    fi
-  else
-    if [[ -z "$bootstrap_token" || ! "$bootstrap_token" =~ $token_re ]]; then
-      echo "elektrine-node-bootstrap: ERROR missing or invalid elektrine.bootstrap_token in ${cmdline_path}" >&2
-      return 1
-    fi
-    boot_mode="legacy"
+  local sev_dev="${NODE_SEV_GUEST_DEV:-/dev/sev-guest}"
+  local sev_report_cmd="${NODE_SEV_SNP_REPORT_CMD:-}"
+  if [[ ! -c "$sev_dev" && -z "$sev_report_cmd" ]]; then
+    echo "elektrine-node-bootstrap: ERROR elektrine.bootstrap_nonce requires ${sev_dev} or NODE_SEV_SNP_REPORT_CMD" >&2
+    return 1
   fi
 
   local endpoint="${control_plane}/api/compute/nodes/${node_id}/bootstrap"
@@ -1005,31 +973,23 @@ bootstrap_node_env_from_cmdline() {
     rc=0
     local seal_bin=""
     seal_bin="$(_uki_seal_bin)" || return 1
-      if [[ "$boot_mode" == "attested" ]]; then
-        node_env="$(
-          NODE_BOOT_ENDPOINT="$endpoint" \
-          NODE_BOOT_NODE_ID="$node_id" \
-          NODE_BOOT_NONCE="$bootstrap_nonce" \
-          NODE_BOOT_SEV_DEV="$sev_dev" \
-          NODE_BOOT_SEV_CMD="$sev_report_cmd" \
-          "$seal_bin" node-attested-bootstrap
-        )" || rc=$?
-      else
-        node_env="$(
-          NODE_BOOT_ENDPOINT="$endpoint" \
-          NODE_BOOT_TOKEN="$bootstrap_token" \
-          "$seal_bin" node-legacy-bootstrap
-        )" || rc=$?
-      fi
+    node_env="$(
+      NODE_BOOT_ENDPOINT="$endpoint" \
+      NODE_BOOT_NODE_ID="$node_id" \
+      NODE_BOOT_NONCE="$bootstrap_nonce" \
+      NODE_BOOT_SEV_DEV="$sev_dev" \
+      NODE_BOOT_SEV_CMD="$sev_report_cmd" \
+      "$seal_bin" node-attested-bootstrap
+    )" || rc=$?
 
     if [[ "$rc" -eq 0 && -n "$node_env" ]]; then
       _write_atomic "$env_file" 0600 "$node_env"
-      echo "elektrine-node-bootstrap: bootstrapped ${env_file} from ${control_plane} for ${node_id} (mode=${boot_mode})"
+      echo "elektrine-node-bootstrap: bootstrapped ${env_file} from ${control_plane} for ${node_id} (mode=attested)"
       return 0
     fi
 
     if [[ "$rc" -eq 2 || "$attempt" -ge "$max_attempts" ]]; then
-      echo "elektrine-node-bootstrap: ERROR cmdline bootstrap failed for ${node_id} (mode=${boot_mode}, attempt ${attempt}/${max_attempts})" >&2
+      echo "elektrine-node-bootstrap: ERROR cmdline bootstrap failed for ${node_id} (mode=attested, attempt ${attempt}/${max_attempts})" >&2
       return 1
     fi
 
@@ -1080,10 +1040,14 @@ load_node_env() {
   KT_WITNESS_LOG_ORIGIN=""
   KT_WITNESS_LOG_PUBKEY=""
   KT_WITNESS_LOGS=""
+  KT_WITNESS_MIN_TREE_SIZE=""
+  KT_WITNESS_REQUIRE_EXISTING_STATE=""
+  KT_WITNESS_PEER_FLOOR_URLS=""
 
   local dq_re='^"(.*)"$'
   local sq_re="^'(.*)'$"
   local kt_logs_re='^[A-Za-z0-9._/-]+\|[A-Za-z0-9+/=]+(;[A-Za-z0-9._/-]+\|[A-Za-z0-9+/=]+)*$'
+  local kt_min_tree_re='^([0-9]+|[A-Za-z0-9._/-]+=[0-9]+(;[A-Za-z0-9._/-]+=[0-9]+)*)$'
   local line key val
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
@@ -1107,6 +1071,15 @@ load_node_env() {
         return 1
       fi
       KT_WITNESS_LOGS="$val"
+      continue
+    fi
+
+    if [[ "$key" == "KT_WITNESS_MIN_TREE_SIZE" ]]; then
+      if [[ -n "$val" && ! "$val" =~ $kt_min_tree_re ]]; then
+        echo "elektrine-node-bootstrap: ERROR invalid KT_WITNESS_MIN_TREE_SIZE format" >&2
+        return 1
+      fi
+      KT_WITNESS_MIN_TREE_SIZE="$val"
       continue
     fi
 
@@ -1141,6 +1114,8 @@ load_node_env() {
       MAID_FLEET_REGISTRATION_KEY) MAID_FLEET_REGISTRATION_KEY="$val" ;;
       KT_WITNESS_LOG_ORIGIN) KT_WITNESS_LOG_ORIGIN="$val" ;;
       KT_WITNESS_LOG_PUBKEY) KT_WITNESS_LOG_PUBKEY="$val" ;;
+      KT_WITNESS_REQUIRE_EXISTING_STATE) KT_WITNESS_REQUIRE_EXISTING_STATE="$val" ;;
+      KT_WITNESS_PEER_FLOOR_URLS) KT_WITNESS_PEER_FLOOR_URLS="$val" ;;
       *)
         echo "elektrine-node-bootstrap: ERROR unknown key in ${env_file}: ${key}" >&2
         return 1
@@ -1169,6 +1144,32 @@ load_node_env() {
   if [[ -n "$EDGE_OHTTP_GATEWAY_URL" ]] && ! is_allowed_api_url "$EDGE_OHTTP_GATEWAY_URL"; then
     echo "elektrine-node-bootstrap: ERROR untrusted EDGE_OHTTP_GATEWAY_URL: ${EDGE_OHTTP_GATEWAY_URL}" >&2
     return 1
+  fi
+
+  if [[ -n "$KT_WITNESS_REQUIRE_EXISTING_STATE" ]]; then
+    case "$KT_WITNESS_REQUIRE_EXISTING_STATE" in
+      1|0|true|false|on|off) ;;
+      *)
+        echo "elektrine-node-bootstrap: ERROR invalid KT_WITNESS_REQUIRE_EXISTING_STATE: ${KT_WITNESS_REQUIRE_EXISTING_STATE}" >&2
+        return 1
+        ;;
+    esac
+  fi
+
+  if [[ -n "$KT_WITNESS_PEER_FLOOR_URLS" ]]; then
+    local peer_url=""
+    local -a peer_urls=()
+    IFS=',' read -ra peer_urls <<<"$KT_WITNESS_PEER_FLOOR_URLS"
+    if [[ "${#peer_urls[@]}" -eq 0 ]]; then
+      echo "elektrine-node-bootstrap: ERROR empty KT_WITNESS_PEER_FLOOR_URLS" >&2
+      return 1
+    fi
+    for peer_url in "${peer_urls[@]}"; do
+      if ! is_allowed_api_url "$peer_url"; then
+        echo "elektrine-node-bootstrap: ERROR untrusted KT_WITNESS_PEER_FLOOR_URLS entry: ${peer_url}" >&2
+        return 1
+      fi
+    done
   fi
 
   if [[ -z "$NODE_PUBLIC_ID" || ! "$NODE_PUBLIC_ID" =~ ^[A-Za-z0-9_-]{3,64}$ ]]; then
@@ -1465,6 +1466,18 @@ KT_WITNESS_LOG_PUBKEY=${KT_WITNESS_LOG_PUBKEY}"
     if [[ -n "${KT_WITNESS_LOGS:-}" ]]; then
       kt_body="${kt_body}
 KT_WITNESS_LOGS=${KT_WITNESS_LOGS}"
+    fi
+    if [[ -n "${KT_WITNESS_MIN_TREE_SIZE:-}" ]]; then
+      kt_body="${kt_body}
+KT_WITNESS_MIN_TREE_SIZE=${KT_WITNESS_MIN_TREE_SIZE}"
+    fi
+    if [[ -n "${KT_WITNESS_REQUIRE_EXISTING_STATE:-}" ]]; then
+      kt_body="${kt_body}
+KT_WITNESS_REQUIRE_EXISTING_STATE=${KT_WITNESS_REQUIRE_EXISTING_STATE}"
+    fi
+    if [[ -n "${KT_WITNESS_PEER_FLOOR_URLS:-}" ]]; then
+      kt_body="${kt_body}
+KT_WITNESS_PEER_FLOOR_URLS=${KT_WITNESS_PEER_FLOOR_URLS}"
     fi
     _write_atomic "$kt_env" 0640 "$kt_body"
     chown 0:10001 "$kt_env" 2>/dev/null || true
