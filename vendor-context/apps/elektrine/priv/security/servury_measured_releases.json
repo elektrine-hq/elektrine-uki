@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "default_release": "2026.12.1",
+  "notes": "Precomputed OVMF.amdsev.fd SNP_LAUNCH_UPDATE base digests and QEMU VMSA page SHA-384 digests for Servury Blackbox Measured Boot releases. Enables pure-Elixir deterministic AMD SEV-SNP launch measurement verification for any (release, vcpus, kernel_sha256, initrd_sha256, cmdline) tuple without shipping the 4 MiB OVMF binary.",
+  "releases": {
+    "2026.12.1": {
+      "ovmf_sha256": "f3b1f48e4127802ad5466cdb8a4f7fac91787f21f6f57a0e14ecb78c3675db28",
+      "vcpu_type": "EPYC-Milan",
+      "guest_features": 1,
+      "policy": 196608,
+      "hashes_page_gpa": 8454144,
+      "hashes_page_offset": 3072,
+      "pre_hashes_ld": "c43f2a45162d65bf3201460d474841436567df6b188de7f6da9951e5b303f02e2d0207e6fd539b33d47a7b730d714704",
+      "bsp_vmsa_sha384": "728af287318db5f3fc4d2357a969483c4225956dc555b514a78d64ee372112d13b3dca8afd02cdbd1c55697d8ce087f5",
+      "ap_vmsa_sha384": "24d6d6fe1cc2fd76d9504a2e411e2a1e229a6723c94521c373c21dd97514c44895fc07fea07e04b4186d90160c8dad0b"
+    },
+    "2026.11.3": {
+      "ovmf_sha256": "8731846cdbcbb6aa5c624238b839544b1553f4c5af874450f043321b3ef8958b",
+      "vcpu_type": "EPYC-v4",
+      "guest_features": 1,
+      "policy": 196608,
+      "hashes_page_gpa": 8454144,
+      "hashes_page_offset": 3072,
+      "pre_hashes_ld": "dc8d0831c651ad7a0fc184e3f3d83be8d04a1f92b66d941624ae291e62f8b524e016af73d000fc2af5701c1e25c73a8c",
+      "bsp_vmsa_sha384": "77920c4c629ff47e90c0e174fc1ad0eb6fa664f88cd4739488058a8c6cb1a77b3856f55378e9518d0da99452d51c553a",
+      "ap_vmsa_sha384": "8413b852790765a310d95867a8b00bfca3a802b5a80830044b45e253fe96222657e11e53fcf63eb0e0afd722385bf7b4"
+    },
+    "2026.11.2": {
+      "ovmf_sha256": "8731846cdbcbb6aa5c624238b839544b1553f4c5af874450f043321b3ef8958b",
+      "vcpu_type": "EPYC-v4",
+      "guest_features": 1,
+      "policy": 196608,
+      "hashes_page_gpa": 8454144,
+      "hashes_page_offset": 3072,
+      "pre_hashes_ld": "dc8d0831c651ad7a0fc184e3f3d83be8d04a1f92b66d941624ae291e62f8b524e016af73d000fc2af5701c1e25c73a8c",
+      "bsp_vmsa_sha384": "77920c4c629ff47e90c0e174fc1ad0eb6fa664f88cd4739488058a8c6cb1a77b3856f55378e9518d0da99452d51c553a",
+      "ap_vmsa_sha384": "8413b852790765a310d95867a8b00bfca3a802b5a80830044b45e253fe96222657e11e53fcf63eb0e0afd722385bf7b4"
+    },
+    "2026.11.1": {
+      "ovmf_sha256": "8731846cdbcbb6aa5c624238b839544b1553f4c5af874450f043321b3ef8958b",
+      "vcpu_type": "EPYC-v4",
+      "guest_features": 1,
+      "policy": 196608,
+      "hashes_page_gpa": 8454144,
+      "hashes_page_offset": 3072,
+      "pre_hashes_ld": "dc8d0831c651ad7a0fc184e3f3d83be8d04a1f92b66d941624ae291e62f8b524e016af73d000fc2af5701c1e25c73a8c",
+      "bsp_vmsa_sha384": "77920c4c629ff47e90c0e174fc1ad0eb6fa664f88cd4739488058a8c6cb1a77b3856f55378e9518d0da99452d51c553a",
+      "ap_vmsa_sha384": "8413b852790765a310d95867a8b00bfca3a802b5a80830044b45e253fe96222657e11e53fcf63eb0e0afd722385bf7b4"
+    },
+    "2026.11": {
+      "ovmf_sha256": "8731846cdbcbb6aa5c624238b839544b1553f4c5af874450f043321b3ef8958b",
+      "vcpu_type": "EPYC-v4",
+      "guest_features": 1,
+      "policy": 196608,
+      "hashes_page_gpa": 8454144,
+      "hashes_page_offset": 3072,
+      "pre_hashes_ld": "dc8d0831c651ad7a0fc184e3f3d83be8d04a1f92b66d941624ae291e62f8b524e016af73d000fc2af5701c1e25c73a8c",
+      "bsp_vmsa_sha384": "77920c4c629ff47e90c0e174fc1ad0eb6fa664f88cd4739488058a8c6cb1a77b3856f55378e9518d0da99452d51c553a",
+      "ap_vmsa_sha384": "8413b852790765a310d95867a8b00bfca3a802b5a80830044b45e253fe96222657e11e53fcf63eb0e0afd722385bf7b4"
+    }
+  }
+}

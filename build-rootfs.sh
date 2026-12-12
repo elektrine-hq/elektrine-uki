@@ -24,10 +24,14 @@ else
   DEBIAN_MIRROR="${UKI_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
 fi
 UKI_BOOTSTRAP_PUBKEY="${UKI_BOOTSTRAP_PUBKEY:-}"
+UKI_BUILDER_DEBIAN_SNAPSHOT="${UKI_BUILDER_DEBIAN_SNAPSHOT:-}"
 UKI_VCPU_COUNT="${UKI_VCPU_COUNT:-2}"
 UKI_VCPU_TYPE="${UKI_VCPU_TYPE:-EPYC-v4}"
 UKI_OVMF_SHA256="${UKI_OVMF_SHA256:-}"
 UKI_MTA_TREE_SHA="${UKI_MTA_TREE_SHA:-baked}"
+UKI_MAID_TREE_SHA="${UKI_MAID_TREE_SHA:-baked}"
+UKI_SUITE_TREE_SHA="${UKI_SUITE_TREE_SHA:-baked}"
+UKI_DIR_TREE_SHA="${UKI_DIR_TREE_SHA:-baked}"
 UKI_RSPAMD_SHA="${UKI_RSPAMD_SHA:-static}"
 
 while [[ $# -gt 0 ]]; do
@@ -97,6 +101,7 @@ PACKAGES=(
   util-linux
   openssl
   kmod
+  chrony
 )
 
 if [[ "$PROFILE" == "mx" ]]; then
@@ -308,6 +313,33 @@ MulticastDNS=no
 EOF
 chmod 0644 "${ROOTFS}/etc/systemd/resolved.conf.d/elektrine-dot.conf"
 ln -sf /run/systemd/resolve/stub-resolv.conf "${ROOTFS}/etc/resolv.conf"
+
+# Authenticated Network Time Security (NTS) only — prevents a hostile hypervisor
+# from skewing guest wall-clock time via KVM clock/RTC to bypass TLS expiry or
+# forge KT witness cosignature timestamps. Client-only (port 0, cmdport 0), RAM-only.
+install -d -m 0755 "${ROOTFS}/etc/chrony" "${ROOTFS}/etc/systemd/system/chrony.service.d"
+cat > "${ROOTFS}/etc/chrony/chrony.conf" <<'EOF'
+# Elektrine Measured Boot UKI — NTS-authenticated time sync only.
+server nts.netnod.se iburst nts
+server ptbtime1.ptb.de iburst nts
+server ptbtime2.ptb.de iburst nts
+server ntppool1.time.nl iburst nts
+minsources 2
+makestep 1.0 -1
+driftfile /run/chrony/chrony.drift
+ntsdumpdir /run/chrony
+nocerttimecheck 1
+cmdport 0
+port 0
+EOF
+chmod 0644 "${ROOTFS}/etc/chrony/chrony.conf"
+cat > "${ROOTFS}/etc/systemd/system/chrony.service.d/10-elektrine-ram.conf" <<'EOF'
+[Service]
+RuntimeDirectory=chrony
+RuntimeDirectoryMode=0750
+LimitCORE=0
+EOF
+chmod 0644 "${ROOTFS}/etc/systemd/system/chrony.service.d/10-elektrine-ram.conf"
 cat > "${ROOTFS}/etc/systemd/network/99-elektrine-dhcp.network" <<'EOF'
 [Match]
 Name=eth* en*
@@ -349,7 +381,8 @@ fi
 chroot "$ROOTFS" systemctl enable \
   systemd-networkd.service \
   systemd-networkd-wait-online.service \
-  systemd-resolved.service
+  systemd-resolved.service \
+  chrony.service
 
 if [[ "$PROFILE" == "mx" ]]; then
   # Match UID/GID 10001 used by mta-inbound, mta-outbound, and kt-witness.
@@ -984,8 +1017,11 @@ Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443
 Environment=EDGE_MASQUE_LISTEN_ADDR=[::]:8444
 Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64
 Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
+Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
 EnvironmentFile=-/run/elektrine/role-env/edge.env
 EnvironmentFile=-/etc/elektrine-edge/env
+Environment=EDGE_PRODUCTION=1
+Environment=EDGE_REQUIRE_SIGNED_CONFIG=true
 ExecStartPre=+/bin/sh -c 'if [ -c /dev/sev-guest ]; then chgrp elektrine /dev/sev-guest && chmod 0660 /dev/sev-guest; fi'
 ExecStartPre=+/usr/local/sbin/elektrine-edge-masque-nft
 ExecStart=/usr/local/bin/elektrine-edge
@@ -1096,11 +1132,18 @@ set -euo pipefail
 [[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal && -d /run/caddy ]] || exit 0
 
 status_file="/run/elektrine-uki-mount.status"
+raw_vault_dev=""
 data_dev=""
 if [[ -f "$status_file" ]]; then
+  raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
   data_dev="$(awk -F= '$1=="data_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
 fi
-[[ -n "$data_dev" && "$data_dev" != "MISSING" && -b "$data_dev" ]] || exit 0
+if [[ -z "$raw_vault_dev" || ! -b "$raw_vault_dev" ]]; then
+  raw_vault_dev=""
+fi
+if [[ -z "$raw_vault_dev" && ( -z "$data_dev" || "$data_dev" == "MISSING" || ! -b "$data_dev" ) ]]; then
+  exit 0
+fi
 
 digest="$(find /run/caddy -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')"
 [[ -n "$digest" ]] || exit 0
@@ -1128,16 +1171,21 @@ trap cleanup EXIT
 install -d -m 0700 "${stage_dir}/run"
 cp -a /run/caddy "${stage_dir}/run/caddy"
 
-/usr/local/bin/uki-seal seal --domain caddy-cache --src-dir "$stage_dir" --out "$tmp_vault"
-mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
-mounted_data=1
-if mv -f "$tmp_vault" "${mnt_dir}/elektrine-caddy-cache.bin"; then
-  chmod 0600 "${mnt_dir}/elektrine-caddy-cache.bin" || true
-  sync || true
+if [[ -n "$raw_vault_dev" ]]; then
+  /usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain caddy-cache --src-dir "$stage_dir"
   printf '%s\n' "$digest" > "$stamp"
+else
+  /usr/local/bin/uki-seal seal --domain caddy-cache --src-dir "$stage_dir" --out "$tmp_vault"
+  mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
+  mounted_data=1
+  if mv -f "$tmp_vault" "${mnt_dir}/elektrine-caddy-cache.bin"; then
+    chmod 0600 "${mnt_dir}/elektrine-caddy-cache.bin" || true
+    sync || true
+    printf '%s\n' "$digest" > "$stamp"
+  fi
+  umount "$mnt_dir"
+  mounted_data=0
 fi
-umount "$mnt_dir"
-mounted_data=0
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-seal-caddy-cache"
 
@@ -1689,11 +1737,18 @@ set -euo pipefail
 [[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal && -f /var/lib/kt-witness/state.json ]] || exit 0
 
 status_file="/run/elektrine-uki-mount.status"
+raw_vault_dev=""
 data_dev=""
 if [[ -f "$status_file" ]]; then
+  raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
   data_dev="$(awk -F= '$1=="data_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
 fi
-[[ -n "$data_dev" && "$data_dev" != "MISSING" && -b "$data_dev" ]] || exit 0
+if [[ -z "$raw_vault_dev" || ! -b "$raw_vault_dev" ]]; then
+  raw_vault_dev=""
+fi
+if [[ -z "$raw_vault_dev" && ( -z "$data_dev" || "$data_dev" == "MISSING" || ! -b "$data_dev" ) ]]; then
+  exit 0
+fi
 
 digest="$(sha256sum /var/lib/kt-witness/state.json 2>/dev/null | awk '{print $1}')"
 [[ -n "$digest" ]] || exit 0
@@ -1718,16 +1773,21 @@ trap cleanup EXIT
 install -d -m 0700 "${stage_dir}/var/lib/kt-witness"
 install -m 0600 /var/lib/kt-witness/state.json "${stage_dir}/var/lib/kt-witness/state.json"
 
-/usr/local/bin/uki-seal seal --domain kt-witness-state --src-dir "$stage_dir" --out "$tmp_vault"
-mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
-mounted_data=1
-if mv -f "$tmp_vault" "${mnt_dir}/elektrine-kt-witness-state.bin"; then
-  chmod 0600 "${mnt_dir}/elektrine-kt-witness-state.bin" || true
-  sync || true
+if [[ -n "$raw_vault_dev" ]]; then
+  /usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain kt-witness-state --src-dir "$stage_dir"
   printf '%s\n' "$digest" > "$stamp"
+else
+  /usr/local/bin/uki-seal seal --domain kt-witness-state --src-dir "$stage_dir" --out "$tmp_vault"
+  mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
+  mounted_data=1
+  if mv -f "$tmp_vault" "${mnt_dir}/elektrine-kt-witness-state.bin"; then
+    chmod 0600 "${mnt_dir}/elektrine-kt-witness-state.bin" || true
+    sync || true
+    printf '%s\n' "$digest" > "$stamp"
+  fi
+  umount "$mnt_dir"
+  mounted_data=0
 fi
-umount "$mnt_dir"
-mounted_data=0
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-seal-kt-witness-state"
 
@@ -2061,7 +2121,7 @@ exec switch_root /newroot /sbin/init
 EOF
 chmod 0755 "${STAGE1}/init"
 
-UKI_CMDLINE='console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0 net.ifnames=0 biosdevname=0 rdinit=/init lockdown=confidentiality module.sig_enforce=1 systemd.debug_shell=0 init_on_alloc=1 slab_nomerge oops=panic panic=10'
+UKI_CMDLINE='console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0 net.ifnames=0 biosdevname=0 rdinit=/init lockdown=confidentiality module.sig_enforce=1 systemd.debug_shell=0 init_on_alloc=1 slab_nomerge oops=panic panic=10 random.trust_bootloader=off random.trust_cpu=on'
 printf '%s' "$UKI_CMDLINE" > "${WORK_DIR}/cmdline.txt"
 printf '%s' "$KVER" > "${WORK_DIR}/uname.txt"
 
@@ -2083,6 +2143,11 @@ python3 "${REPO_SRC}/deploy/uki/scripts/assemble_uki.py" \
 
 sha256sum "$EFI_OUT" | awk '{print $1}' > "${EFI_OUT}.sha256"
 
+UKI_BOOTSTRAP_PUBKEY_SHA256=""
+if [[ -f "${ROOTFS}/etc/elektrine/uki-bootstrap-pubkey.ed25519" ]]; then
+  UKI_BOOTSTRAP_PUBKEY_SHA256="$(sha256sum "${ROOTFS}/etc/elektrine/uki-bootstrap-pubkey.ed25519" | awk '{print $1}')"
+fi
+
 python3 - <<'PY' \
   "$EFI_OUT" \
   "${OUT_DIR}/elektrine-${PROFILE}.manifest.json" \
@@ -2093,11 +2158,17 @@ python3 - <<'PY' \
   "${WORK_DIR}/packages.txt" \
   "$ROOTFS" \
   "$UKI_DEBIAN_SNAPSHOT" \
+  "$UKI_BUILDER_DEBIAN_SNAPSHOT" \
   "$SIGNED_BOOTSTRAP_ENFORCED" \
+  "$UKI_BOOTSTRAP_PUBKEY_SHA256" \
   "$UKI_VCPU_COUNT" \
   "$UKI_VCPU_TYPE" \
   "$UKI_OVMF_SHA256" \
-  "${REPO_SRC}/apps/elektrine/priv/security/servury_measured_releases.json"
+  "${REPO_SRC}/apps/elektrine/priv/security/servury_measured_releases.json" \
+  "$UKI_MTA_TREE_SHA" \
+  "$UKI_MAID_TREE_SHA" \
+  "$UKI_SUITE_TREE_SHA" \
+  "$UKI_DIR_TREE_SHA"
 import hashlib, json, os, struct, sys
 
 (
@@ -2110,18 +2181,28 @@ import hashlib, json, os, struct, sys
     packages_path,
     rootfs,
     debian_snapshot,
+    builder_debian_snapshot,
     signed_bootstrap_enforced,
+    bootstrap_pubkey_sha256,
     vcpu_count,
     vcpu_type,
     ovmf_sha256,
     servury_releases_path,
-) = sys.argv[1:15]
+    mta_tree_sha,
+    maid_tree_sha,
+    suite_tree_sha,
+    uki_tree_sha,
+) = sys.argv[1:21]
 
-def compute_servury_measurements(kernel_sha256_hex: str, releases_path: str) -> dict:
+def load_servury_releases(releases_path: str) -> dict:
     if not os.path.isfile(releases_path):
         return {}
     with open(releases_path, "r", encoding="utf-8") as fh:
-        cfg = json.load(fh)
+        return json.load(fh)
+
+def compute_servury_measurements(kernel_sha256_hex: str, cfg: dict) -> dict:
+    if not cfg:
+        return {}
     kernel_hash = bytes.fromhex(kernel_sha256_hex)
     empty_sha256 = hashlib.sha256(b"").digest()
     cmdline_hash = hashlib.sha256(b"\x00").digest()
@@ -2182,6 +2263,11 @@ for rel in [
                 h.update(chunk)
         binaries["/" + rel] = h.hexdigest()
 
+servury_cfg = load_servury_releases(servury_releases_path)
+default_rel = servury_cfg.get("default_release") or ""
+if not ovmf_sha256 and default_rel:
+    ovmf_sha256 = (servury_cfg.get("releases") or {}).get(default_rel, {}).get("ovmf_sha256", "")
+
 efi_name = os.path.basename(efi_path)
 sev_snp_measure_cmd = (
     f"sev-snp-measure --mode snp --vcpus={vcpu_count} "
@@ -2199,6 +2285,9 @@ manifest = {
     "no_jq": True,
     "attested_ram_bootstrap": True,
     "sev_snp_sealed_secrets": True,
+    "require_sev_snp": True,
+    "raw_vault_supported": True,
+    "nts_time_sync": True,
     "signed_bootstrap_enforced": signed_bootstrap_enforced == "true",
     "lockdown": "confidentiality",
     "cmdline": cmdline,
@@ -2209,14 +2298,27 @@ manifest = {
     "vcpu_count": int(vcpu_count),
     "vcpu_type": vcpu_type,
     "sev_snp_measure_cmd": sev_snp_measure_cmd,
+    "reproduce_cmd": f"./reproduce.sh --manifest {os.path.basename(manifest_path)}",
+    "source_trees": {
+        "elektrine_mta": mta_tree_sha,
+        "maid_node": maid_tree_sha,
+        "elektrine_suite": suite_tree_sha,
+        "elektrine_uki": uki_tree_sha,
+    },
     "binaries": binaries,
     "packages": packages,
 }
 if debian_snapshot:
     manifest["debian_snapshot"] = debian_snapshot
+if builder_debian_snapshot:
+    manifest["builder_debian_snapshot"] = builder_debian_snapshot
+if bootstrap_pubkey_sha256:
+    manifest["bootstrap_pubkey_sha256"] = bootstrap_pubkey_sha256
+if default_rel:
+    manifest["servury_default_release"] = default_rel
 if ovmf_sha256:
     manifest["ovmf_sha256"] = ovmf_sha256
-servury_expected = compute_servury_measurements(digest, servury_releases_path)
+servury_expected = compute_servury_measurements(digest, servury_cfg)
 if servury_expected:
     manifest["servury_expected_measurements"] = servury_expected
 

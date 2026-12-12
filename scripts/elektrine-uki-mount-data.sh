@@ -12,6 +12,7 @@ WG_KEY_OUT_DIR="${WG_KEY_OUT_DIR:-/run/elektrine-wg}"
 SYSTEMD_NET_OUT_DIR="${SYSTEMD_NET_OUT_DIR:-/etc/systemd/network}"
 MOUNTED_BY_US=0
 MOUNTED_DEV=""
+RAW_VAULT_DEV=""
 STAGE_DIR=""
 UNSEAL_DIR=""
 BOOTSTRAP_NFT_ACTIVE=0
@@ -254,6 +255,22 @@ sanitize_env_file() {
       CONTROL_PLANE_URL|PHOENIX_BASE_URL|MTA_WEBHOOK_URL|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|ELEKTRINE_API_BASE_URL|NODE_CONTROL_PLANE_URL)
         is_allowed_elektrine_url "$val" || continue
         ;;
+      KT_WITNESS_PEER_FLOOR_URLS)
+        local peer_url="" peer_ok=1
+        local -a peer_list=()
+        IFS=',' read -ra peer_list <<<"$val"
+        if [[ "${#peer_list[@]}" -eq 0 ]]; then
+          peer_ok=0
+        else
+          for peer_url in "${peer_list[@]}"; do
+            if ! is_allowed_elektrine_url "$peer_url"; then
+              peer_ok=0
+              break
+            fi
+          done
+        fi
+        [[ "$peer_ok" -eq 1 ]] || continue
+        ;;
     esac
 
     printf '%s=%s\n' "$key" "$val" >>"$tmp"
@@ -269,8 +286,8 @@ sanitize_env_file() {
 MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_KT_VERIFY_PUBKEY_HEX|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_IDENTITY_ED25519_SEED_HEX|MTA_SEAL_ED25519_SEED_HEX)$'
 MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_ADMIN_ALLOW_WG_MESH|MONARCH_DISABLE_LOOPBACK_CONTROL|ELEKTRINE_HTTP_REQUIRE_HMAC|ELEKTRINE_ORACLE_ONLY|ELEKTRINE_HTTP_API_LISTEN)$'
 MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MANAGE_INTERFACE|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY)$'
-KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_LISTEN)$'
-EDGE_ENV_ALLOW_RE='^(EDGE_SITE_ID|EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_REQUIRE_SIGNED_CONFIG|EDGE_PRODUCTION|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_PLATFORM_CERT_DIR|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS)$'
+KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_LISTEN|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE)$'
+EDGE_ENV_ALLOW_RE='^(EDGE_SITE_ID|EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_PLATFORM_CERT_DIR|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS)$'
 EDGE_INGRESS_ENV_ALLOW_RE='^(INGRESS_GRE_IFACE|INGRESS_LOCAL_PUBLIC_IP|INGRESS_REMOTE_PUBLIC_IP|INGRESS_GRE_MTU|INGRESS_TUNNEL_CIDR|INGRESS_PEER_TUNNEL_IP|INGRESS_LOCAL_TUNNEL_IP)$'
 NODE_ENV_ALLOW_RE='^(NODE_PUBLIC_ID|NODE_HOSTNAME|NODE_ROLES|NODE_RSPAMD_ENABLED|NODE_API_KEY|NODE_WEBHOOK_SECRET|ELEKTRINE_API_BASE_URL|NODE_CONTROL_PLANE_URL|NODE_CONTROL_PLANE_HOST|NODE_ROLE_MASK_DIGEST|NODE_CUSTOM_DOMAIN|NODE_PUBLIC_IFACE|NODE_HEARTBEAT_INTERVAL_SECS|NODE_KT_WITNESS_PUBLIC_KEY|NODE_WG_PUBLIC_KEY|NODE_ONION_ADDRESS|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX|EDGE_OHTTP_GATEWAY_URL|MAID_SERVER_ID|MAID_FLEET_REGISTRATION_KEY|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS)$'
 
@@ -831,9 +848,159 @@ load_secrets_from_mounted_data() {
     return 1
   fi
 
-  # Case 4: Non-SEV-SNP host without vault -> local testing fallback.
-  install_secrets_from_root "$MOUNT_DIR" "$status_file"
-  printf 'secrets_vault=unsealed-no-sev-guest\n' >> "$status_file"
+  # Case 4: Non-SEV-SNP host without hardware /dev/sev-guest -> fail closed by default.
+  # Plaintext disk fallback is only allowed when explicitly opted into for local dev tests.
+  if [[ "${UKI_ALLOW_UNSEALED_FALLBACK:-0}" == "1" ]]; then
+    install_secrets_from_root "$MOUNT_DIR" "$status_file"
+    printf 'secrets_vault=unsealed-no-sev-guest\n' >> "$status_file"
+    return 0
+  fi
+
+  echo "elektrine-uki-mount-data: ERROR refusing plaintext disk secrets without ${SEV_GUEST_DEV} (fail-closed SEV-SNP policy)" >&2
+  printf 'secrets_vault=REFUSED_NO_SEV_GUEST\n' >> "$status_file"
+  return 1
+}
+
+discover_raw_vault_device() {
+  if [[ ! -x "$UKI_SEAL_BIN" ]]; then
+    return 1
+  fi
+  local -a candidates=()
+  if [[ -n "${ELEKTRINE_RAW_VAULT_DEV:-}" && ( -b "${ELEKTRINE_RAW_VAULT_DEV}" || -f "${ELEKTRINE_RAW_VAULT_DEV}" ) ]]; then
+    candidates+=("$ELEKTRINE_RAW_VAULT_DEV")
+  fi
+  if [[ -b /dev/disk/by-partlabel/elektrine-vault ]]; then
+    candidates+=("$(readlink -f /dev/disk/by-partlabel/elektrine-vault)")
+  fi
+  local dev
+  for dev in /dev/vdb /dev/vdb1 /dev/sdb /dev/sdb1 /dev/vda2 /dev/vda1 /dev/sda2 /dev/sda1 /dev/nvme0n1p2 /dev/nvme0n1p1; do
+    [[ -b "$dev" ]] && candidates+=("$dev")
+  done
+  for dev in ${candidates[@]+"${candidates[@]}"}; do
+    if "$UKI_SEAL_BIN" raw-probe --device "$dev" >/dev/null 2>&1; then
+      RAW_VAULT_DEV="$dev"
+      return 0
+    fi
+  done
+  return 1
+}
+
+load_from_raw_vault_device() {
+  local status_file="$1"
+  local ram_root="${ELEKTRINE_RAM_ROOT:-}"
+
+  printf 'raw_vault_dev=%s\n' "$RAW_VAULT_DEV" >> "$status_file"
+  printf 'storage_mode=raw-block-no-ext4\n' >> "$status_file"
+
+  local raw_node_id=""
+  raw_node_id="$("$UKI_SEAL_BIN" raw-meta-get --device "$RAW_VAULT_DEV" --out-network-dir "$SYSTEMD_NET_OUT_DIR" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
+  if [[ -n "$raw_node_id" && -z "${UKI_BOOTSTRAP_NODE_ID:-}" ]]; then
+    UKI_BOOTSTRAP_NODE_ID="$raw_node_id"
+  fi
+
+  if ! is_sev_guest_present; then
+    echo "elektrine-uki-mount-data: ERROR raw vault present on ${RAW_VAULT_DEV} but ${SEV_GUEST_DEV} is unavailable" >&2
+    printf 'secrets_vault=REFUSED_NO_SEV_GUEST\n' >> "$status_file"
+    return 1
+  fi
+
+  UNSEAL_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-unseal.XXXXXX")"
+  chmod 0700 "$UNSEAL_DIR"
+
+  if "$UKI_SEAL_BIN" raw-unseal --device "$RAW_VAULT_DEV" --domain secrets --dest-dir "$UNSEAL_DIR" >/dev/null 2>&1; then
+    install_secrets_from_root "$UNSEAL_DIR" "$status_file"
+    rm -rf "$UNSEAL_DIR" || true
+    UNSEAL_DIR=""
+    printf 'secrets_vault=sealed-raw (sev-snp-vcek-policy-measurement)\n' >> "$status_file"
+  else
+    rm -rf "$UNSEAL_DIR" || true
+    UNSEAL_DIR=""
+    local bootstrap_pubkey="${UKI_BOOTSTRAP_PUBKEY_FILE:-/etc/elektrine/uki-bootstrap-pubkey.ed25519}"
+    if [[ "${UKI_ATTESTED_BOOTSTRAP_DISABLE:-0}" == "1" || ! -f "$bootstrap_pubkey" || -L "$bootstrap_pubkey" ]]; then
+      echo "elektrine-uki-mount-data: ERROR failed to unseal raw vault on ${RAW_VAULT_DEV}" >&2
+      printf 'secrets_vault=FAILED\n' >> "$status_file"
+      return 1
+    fi
+
+    local node_id=""
+    node_id="$(resolve_bootstrap_node_id)"
+    UNSEAL_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-unseal.XXXXXX")"
+    chmod 0700 "$UNSEAL_DIR"
+    local ram_vault=""
+    ram_vault="$(mktemp "${TMPDIR:-/run}/elektrine-sealed-vault.XXXXXX")"
+    chmod 0600 "$ram_vault"
+
+    bring_up_attested_bootstrap_network
+    if ! "$UKI_SEAL_BIN" bootstrap-listen \
+      --node-id "$node_id" \
+      --bootstrap-pubkey "$bootstrap_pubkey" \
+      --out-vault "$ram_vault" \
+      --dest-dir "$UNSEAL_DIR" \
+      --listen "${UKI_BOOTSTRAP_LISTEN:-[::]:8449}" \
+      --timeout-secs "${UKI_BOOTSTRAP_TIMEOUT_SECS:-300}"; then
+      cleanup_attested_bootstrap_net
+      rm -f "$ram_vault" || true
+      rm -rf "$UNSEAL_DIR" || true
+      UNSEAL_DIR=""
+      printf 'secrets_vault=ATTESTED_BOOTSTRAP_FAILED\n' >> "$status_file"
+      return 1
+    fi
+    cleanup_attested_bootstrap_net
+
+    if ! "$UKI_SEAL_BIN" raw-write-vault --device "$RAW_VAULT_DEV" --domain secrets --vault "$ram_vault"; then
+      rm -f "$ram_vault" || true
+      rm -rf "$UNSEAL_DIR" || true
+      UNSEAL_DIR=""
+      printf 'secrets_vault=ATTESTED_BOOTSTRAP_FAILED\n' >> "$status_file"
+      return 1
+    fi
+    rm -f "$ram_vault" || true
+
+    local canonical_id=""
+    canonical_id="$(extract_canonical_node_id_from_dir "$UNSEAL_DIR")"
+    if [[ -n "$canonical_id" ]]; then
+      "$UKI_SEAL_BIN" raw-meta-set --device "$RAW_VAULT_DEV" --node-id "$canonical_id" --network-dir "$SYSTEMD_NET_OUT_DIR" >/dev/null 2>&1 || true
+    fi
+
+    install_secrets_from_root "$UNSEAL_DIR" "$status_file"
+    rm -rf "$UNSEAL_DIR" || true
+    UNSEAL_DIR=""
+    printf 'secrets_vault=attested-ram-bootstrapped-and-sealed-raw (sev-snp-vcek-policy-measurement)\n' >> "$status_file"
+  fi
+
+  # Optional raw-slot Caddy cache restore (zero ext4 mount).
+  local caddy_stage=""
+  caddy_stage="$(mktemp -d "${TMPDIR:-/run}/elektrine-caddy-unseal.XXXXXX")"
+  chmod 0700 "$caddy_stage"
+  if "$UKI_SEAL_BIN" raw-unseal --device "$RAW_VAULT_DEV" --domain caddy-cache --dest-dir "$caddy_stage" >/dev/null 2>&1 \
+    && [[ -d "${caddy_stage}/run/caddy" ]]; then
+    install -d -m 0700 "${ram_root}/run/caddy"
+    cp -a "${caddy_stage}/run/caddy/." "${ram_root}/run/caddy/"
+    if [[ -z "$ram_root" ]]; then
+      chown -R caddy:caddy /run/caddy 2>/dev/null || true
+    fi
+    printf 'caddy_cache=unsealed-raw\n' >> "$status_file"
+  fi
+  rm -rf "$caddy_stage" || true
+
+  # Optional raw-slot KT witness state restore (zero ext4 mount).
+  local kt_stage=""
+  kt_stage="$(mktemp -d "${TMPDIR:-/run}/elektrine-kt-unseal.XXXXXX")"
+  chmod 0700 "$kt_stage"
+  if "$UKI_SEAL_BIN" raw-unseal --device "$RAW_VAULT_DEV" --domain kt-witness-state --dest-dir "$kt_stage" >/dev/null 2>&1 \
+    && [[ -f "${kt_stage}/var/lib/kt-witness/state.json" && ! -L "${kt_stage}/var/lib/kt-witness/state.json" ]]; then
+    local dest_dir="${ram_root}/var/lib/kt-witness"
+    local dest_file="${dest_dir}/state.json"
+    install -d -m 0750 "$dest_dir"
+    cp "${kt_stage}/var/lib/kt-witness/state.json" "$dest_file"
+    chmod 0600 "$dest_file"
+    if [[ -z "$ram_root" ]]; then
+      chown 10001:10001 "$dest_dir" "$dest_file" 2>/dev/null || true
+    fi
+    printf 'kt_witness_state=unsealed-raw\n' >> "$status_file"
+  fi
+  rm -rf "$kt_stage" || true
+
   return 0
 }
 
@@ -879,7 +1046,10 @@ main() {
   udevadm settle --timeout=15 2>/dev/null || true
 
   for attempt in $(seq 1 15); do
-    if mount_data_device; then
+    if discover_raw_vault_device; then
+      break
+    fi
+    if [[ "${UKI_FORBID_EXT4_DATA:-0}" != "1" ]] && mount_data_device; then
       mounted=1
       break
     fi
@@ -890,9 +1060,15 @@ main() {
   : > "$status_file"
   chmod 0644 "$status_file"
 
-  if [[ "$mounted" -eq 1 ]]; then
-    echo "elektrine-uki-mount-data: mounted ${MOUNTED_DEV} (ro)"
+  if [[ -n "$RAW_VAULT_DEV" ]]; then
+    echo "elektrine-uki-mount-data: using raw ELKRAW01 vault device ${RAW_VAULT_DEV} (zero ext4 kernel mount)"
+    if ! load_from_raw_vault_device "$status_file"; then
+      secret_rc=1
+    fi
+  elif [[ "$mounted" -eq 1 ]]; then
+    echo "elektrine-uki-mount-data: mounted ${MOUNTED_DEV} (ro, legacy-ext4)"
     printf 'data_dev=%s\n' "$MOUNTED_DEV" >> "$status_file"
+    printf 'storage_mode=legacy-ext4\n' >> "$status_file"
 
     if [[ -x /usr/local/libexec/elektrine-uki-import-network ]]; then
       /usr/local/libexec/elektrine-uki-import-network "${MOUNT_DIR}" "$SYSTEMD_NET_OUT_DIR" || true
@@ -938,7 +1114,7 @@ main() {
   shopt -s nullglob
   local -a imported_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
   shopt -u nullglob
-  if [[ "${#imported_nets[@]}" -eq 0 ]]; then
+  if [[ "${#imported_nets[@]}" -eq 0 && "${UKI_FORBID_EXT4_DATA:-0}" != "1" ]]; then
     import_cidata_network
     shopt -s nullglob
     imported_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)

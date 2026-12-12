@@ -33,8 +33,13 @@ def main() -> int:
     assert manifest.get("no_jq") is True, manifest
     assert manifest.get("attested_ram_bootstrap") is True, manifest
     assert manifest.get("sev_snp_sealed_secrets") is True, manifest
+    assert manifest.get("require_sev_snp") is True, manifest
+    assert manifest.get("raw_vault_supported") is True, manifest
+    assert manifest.get("nts_time_sync") is True, manifest
     assert manifest.get("lockdown") == "confidentiality", manifest
     assert "lockdown=confidentiality" in manifest.get("cmdline", ""), manifest
+    assert "random.trust_bootloader=off" in manifest.get("cmdline", ""), manifest
+    assert "random.trust_cpu=on" in manifest.get("cmdline", ""), manifest
 
     pkgs = set(manifest.get("packages", []))
     assert pkgs, "manifest packages list must not be empty"

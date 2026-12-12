@@ -101,6 +101,8 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                     "EDGE_CACHE_MAX_BYTES=33554432",
                     "EDGE_CACHE_ENABLED=true",
                     # Must be stripped:
+                    "EDGE_REQUIRE_SIGNED_CONFIG=false",
+                    "EDGE_PRODUCTION=0",
                     "EDGE_LISTEN_ADDR=0.0.0.0:1",
                     "EDGE_SNI_LISTEN_ADDR=0.0.0.0:80",
                     "EDGE_L7_TLS_BACKEND=198.51.100.1:443",
@@ -716,6 +718,9 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "protocols h1 h2",
             "Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443",
             "Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64",
+            "Environment=EDGE_PRODUCTION=1",
+            "Environment=EDGE_REQUIRE_SIGNED_CONFIG=true",
+            "Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe",
             "ech ech.elektrine.com",
             "dns elektrine",
             "/usr/local/sbin/elektrine-edge-export-ech",
@@ -766,6 +771,11 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "--domain caddy-cache",
             "@internal_edge path /_edge/tls/allow /_edge/tls/allow/*",
             "respond @internal_edge 403",
+            "server nts.netnod.se iburst nts",
+            "server ptbtime1.ptb.de iburst nts",
+            "minsources 2",
+            "cmdport 0",
+            "random.trust_bootloader=off random.trust_cpu=on",
         ]:
             self.assertIn(extra_token, build_src, msg=f"missing hardening token {extra_token!r}")
 
@@ -913,6 +923,84 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             )
             res2 = run_bash(cmd2)
             self.assertNotEqual(res2.returncode, 0)
+
+    def test_refuses_plaintext_fallback_without_sev_guest_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            mnt = root / "mnt"
+            ram = root / "ram"
+            (mnt / "etc/elektrine-edge").mkdir(parents=True)
+            ram.mkdir()
+            (mnt / "etc/elektrine-edge/env").write_text("EDGE_SITE_TOKEN=plaintext\n", encoding="utf-8")
+            status = root / "status.txt"
+            status.write_text("", encoding="utf-8")
+
+            cmd = (
+                f'source "{MOUNT_SCRIPT}"\n'
+                'is_sev_guest_present() { return 1; }\n'
+                f'MOUNT_DIR="{mnt}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram}"\n'
+                f'load_secrets_from_mounted_data "{status}"\n'
+            )
+            res = run_bash(cmd)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("secrets_vault=REFUSED_NO_SEV_GUEST", status.read_text(encoding="utf-8"))
+            self.assertFalse((ram / "etc/elektrine-edge/env").exists())
+
+    def test_raw_vault_device_unseals_without_ext4_mount(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ram = root / "ram"
+            net_out = root / "net"
+            ram.mkdir()
+            net_out.mkdir()
+            raw_dev = root / "raw-vault.img"
+            raw_dev.write_bytes(b"ELKRAW01" + b"\x00" * 128)
+
+            fake_seal = root / "uki-seal"
+            fake_seal.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'cmd="$1"; shift\n'
+                'case "$cmd" in\n'
+                "  raw-probe) exit 0 ;;\n"
+                '  raw-meta-get) echo "nl-edge-01" ;;\n'
+                '  raw-unseal) domain=""; dst=""; '
+                'while [[ $# -gt 0 ]]; do case "$1" in --domain) domain="$2"; shift 2;; --dest-dir) dst="$2"; shift 2;; *) shift;; esac; done; '
+                'if [[ "$domain" == "secrets" ]]; then mkdir -p "$dst/etc/elektrine-edge"; printf "EDGE_SITE_NAME=nl-edge-01\\nEDGE_SITE_TOKEN=raw_tok\\n" > "$dst/etc/elektrine-edge/env"; exit 0; fi; '
+                'if [[ "$domain" == "kt-witness-state" ]]; then mkdir -p "$dst/var/lib/kt-witness"; printf \'{"logs":{}}\' > "$dst/var/lib/kt-witness/state.json"; exit 0; fi; '
+                "exit 1 ;;\n"
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_seal.chmod(0o755)
+            status = root / "status.txt"
+            status.write_text("", encoding="utf-8")
+
+            cmd = (
+                f'source "{MOUNT_SCRIPT}"\n'
+                'is_sev_guest_present() { return 0; }\n'
+                f'RAW_VAULT_DEV="{raw_dev}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram}"\n'
+                f'SYSTEMD_NET_OUT_DIR="{net_out}"\n'
+                f'UKI_SEAL_BIN="{fake_seal}"\n'
+                f'load_from_raw_vault_device "{status}"\n'
+            )
+            res = run_bash(cmd)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            st = status.read_text(encoding="utf-8")
+            self.assertIn("storage_mode=raw-block-no-ext4", st)
+            self.assertIn("secrets_vault=sealed-raw", st)
+            self.assertIn("kt_witness_state=unsealed-raw", st)
+            self.assertEqual(
+                (ram / "etc/elektrine-edge/env").read_text(encoding="utf-8"),
+                "EDGE_SITE_NAME=nl-edge-01\nEDGE_SITE_TOKEN=raw_tok\n",
+            )
+            self.assertEqual(
+                (ram / "var/lib/kt-witness/state.json").read_text(encoding="utf-8"),
+                '{"logs":{}}',
+            )
 
 
 if __name__ == "__main__":

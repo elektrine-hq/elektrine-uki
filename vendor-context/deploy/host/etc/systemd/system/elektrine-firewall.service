@@ -1,0 +1,12 @@
+[Unit]
+Description=Elektrine public interface firewall
+Before=docker.service ssh.service
+After=network-pre.target
+Wants=network-pre.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/elektrine-firewall
+ExecReload=/usr/local/sbin/elektrine-firewall
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

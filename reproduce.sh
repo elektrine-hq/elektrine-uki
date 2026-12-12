@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Standalone reproducible builder and verifier for Elektrine Measured Boot UKIs.
+#
+# Assembles the exact Docker build context from the public GitHub repositories
+# (elektrine-uki + vendor-context + elektrine-mta + maid-node + elektrine-suite),
+# builds `elektrine-<profile>.efi` with pinned Debian snapshots, and optionally
+# compares the resulting SHA-256 and AMD SEV-SNP expected launch digests against
+# a published `elektrine-<profile>.manifest.json`.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+PROFILE="mx"
+OUT_DIR="${SCRIPT_DIR}/out"
+MANIFEST_PATH=""
+MTA_REPO="${ELEKTRINE_MTA_REPO:-https://github.com/elektrine-hq/elektrine-mta.git}"
+MAID_REPO="${ELEKTRINE_MAID_REPO:-https://github.com/elektrine-hq/maid-node.git}"
+SUITE_REPO="${ELEKTRINE_SUITE_REPO:-https://github.com/elektrine-hq/elektrine-suite.git}"
+MTA_REF="${ELEKTRINE_MTA_REF:-main}"
+MAID_REF="${ELEKTRINE_MAID_REF:-main}"
+SUITE_REF="${ELEKTRINE_SUITE_REF:-main}"
+KEEP_CONTEXT=0
+
+usage() {
+  cat <<'EOF'
+Usage: ./reproduce.sh [options]
+
+Options:
+  --profile <mx|maid-node|edge|node>  UKI profile to build (default: mx, or read from --manifest)
+  --manifest <path>                   Published elektrine-<profile>.manifest.json to reproduce & verify
+  --out <dir>                         Output directory (default: ./out)
+  --mta-ref <git-ref>                 Branch/tag/commit for elektrine-hq/elektrine-mta (default: main)
+  --maid-ref <git-ref>                Branch/tag/commit for elektrine-hq/maid-node (default: main)
+  --suite-ref <git-ref>               Branch/tag/commit for elektrine-hq/elektrine-suite (default: main)
+  --keep-context                      Preserve temporary build context directory for inspection
+  -h, --help                          Show this help text
+
+Environment overrides:
+  UKI_DEBIAN_SNAPSHOT                 Pinned snapshot.debian.org timestamp for Debian 13 rootfs
+  UKI_BUILDER_DEBIAN_SNAPSHOT         Pinned snapshot.debian.org timestamp for Debian 12 builder tools
+  UKI_BOOTSTRAP_PUBKEY                Ed25519 bootstrap public key baked into the UKI (if enabled)
+  ELEKTRINE_MTA_REPO / ELEKTRINE_MAID_REPO / ELEKTRINE_SUITE_REPO
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile)
+      PROFILE="${2:?missing value for --profile}"
+      shift 2
+      ;;
+    --manifest)
+      MANIFEST_PATH="${2:?missing value for --manifest}"
+      shift 2
+      ;;
+    --out)
+      OUT_DIR="${2:?missing value for --out}"
+      shift 2
+      ;;
+    --mta-ref)
+      MTA_REF="${2:?missing value for --mta-ref}"
+      shift 2
+      ;;
+    --maid-ref)
+      MAID_REF="${2:?missing value for --maid-ref}"
+      shift 2
+      ;;
+    --suite-ref)
+      SUITE_REF="${2:?missing value for --suite-ref}"
+      shift 2
+      ;;
+    --keep-context)
+      KEEP_CONTEXT=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+EXPECTED_SHA=""
+if [[ -n "$MANIFEST_PATH" ]]; then
+  if [[ ! -f "$MANIFEST_PATH" ]]; then
+    echo "Error: manifest not found: ${MANIFEST_PATH}" >&2
+    exit 1
+  fi
+  eval "$(
+    python3 - "$MANIFEST_PATH" <<'PY'
+import json, shlex, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    m = json.load(fh)
+def emit(k, v):
+    if v is not None and str(v) != "":
+        print(f"{k}={shlex.quote(str(v))}")
+emit("M_PROFILE", m.get("profile"))
+emit("M_SHA", m.get("sha256"))
+emit("M_DEBIAN_SNAPSHOT", m.get("debian_snapshot"))
+emit("M_BUILDER_SNAPSHOT", m.get("builder_debian_snapshot"))
+emit("M_OVMF_SHA256", m.get("ovmf_sha256"))
+emit("M_BOOTSTRAP_PUBKEY_SHA256", m.get("bootstrap_pubkey_sha256"))
+trees = m.get("source_trees") or {}
+emit("M_MTA_TREE", trees.get("elektrine_mta"))
+emit("M_MAID_TREE", trees.get("maid_node"))
+emit("M_SUITE_TREE", trees.get("elektrine_suite"))
+emit("M_UKI_TREE", trees.get("elektrine_uki"))
+PY
+  )"
+  [[ -n "${M_PROFILE:-}" ]] && PROFILE="$M_PROFILE"
+  EXPECTED_SHA="${M_SHA:-}"
+  if [[ -z "${UKI_DEBIAN_SNAPSHOT:-}" && -n "${M_DEBIAN_SNAPSHOT:-}" ]]; then
+    export UKI_DEBIAN_SNAPSHOT="$M_DEBIAN_SNAPSHOT"
+  fi
+  if [[ -z "${UKI_BUILDER_DEBIAN_SNAPSHOT:-}" && -n "${M_BUILDER_SNAPSHOT:-}" ]]; then
+    export UKI_BUILDER_DEBIAN_SNAPSHOT="$M_BUILDER_SNAPSHOT"
+  fi
+  if [[ -z "${UKI_OVMF_SHA256:-}" && -n "${M_OVMF_SHA256:-}" ]]; then
+    export UKI_OVMF_SHA256="$M_OVMF_SHA256"
+  fi
+  if [[ -n "${M_BOOTSTRAP_PUBKEY_SHA256:-}" && -z "${UKI_BOOTSTRAP_PUBKEY:-}" ]]; then
+    echo "Notice: manifest was built with baked UKI_BOOTSTRAP_PUBKEY (sha256=${M_BOOTSTRAP_PUBKEY_SHA256})." >&2
+    echo "        Pass UKI_BOOTSTRAP_PUBKEY=<hex-or-base64-pubkey> (matching that digest) to reproduce bit-for-bit." >&2
+  fi
+fi
+
+case "$PROFILE" in
+  mx|maid-node|edge|node) ;;
+  *)
+    echo "Unsupported profile: $PROFILE (expected mx, maid-node, edge, or node)" >&2
+    exit 1
+    ;;
+esac
+
+WORK_CTX="$(mktemp -d "${TMPDIR:-/tmp}/elektrine-uki-repro.XXXXXX")"
+cleanup() {
+  if [[ "$KEEP_CONTEXT" -eq 0 ]]; then
+    rm -rf "$WORK_CTX"
+  else
+    echo "Preserved build context at: ${WORK_CTX}"
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p "${WORK_CTX}/deploy/uki"
+cp -a "${SCRIPT_DIR}/." "${WORK_CTX}/deploy/uki/"
+rm -rf "${WORK_CTX}/deploy/uki/.git" "${WORK_CTX}/deploy/uki/out" "${WORK_CTX}/deploy/uki/vendor-context"
+
+if [[ -d "${SCRIPT_DIR}/vendor-context" ]]; then
+  cp -a "${SCRIPT_DIR}/vendor-context/." "${WORK_CTX}/"
+elif [[ -d "${SCRIPT_DIR}/../../deploy/infra/templates" ]]; then
+  # Running inside monorepo checkout.
+  MONO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+  for rel in \
+    deploy/infra/templates \
+    deploy/host/etc \
+    scripts/deploy/sync_mx_cert.sh \
+    scripts/maid/elektrine-maid-agent.service \
+    apps/elektrine/priv/security/servury_measured_releases.json; do
+    mkdir -p "${WORK_CTX}/$(dirname "$rel")"
+    cp -a "${MONO_ROOT}/${rel}" "${WORK_CTX}/${rel}"
+  done
+else
+  echo "Error: missing vendor-context/ (required for standalone reproduction outside monorepo)." >&2
+  exit 1
+fi
+
+clone_or_copy_repo() {
+  local name="$1"
+  local url="$2"
+  local ref="$3"
+  local dest="${WORK_CTX}/${name}"
+  if [[ -d "${SCRIPT_DIR}/../../${name}" && "${ELEKTRINE_FORCE_REMOTE_CLONE:-0}" != "1" ]]; then
+    cp -a "${SCRIPT_DIR}/../../${name}" "$dest"
+    rm -rf "${dest}/.git" "${dest}/target"
+  else
+    echo "Fetching ${url} (${ref}) -> ${name}"
+    git clone --depth 1 --branch "$ref" "$url" "$dest" 2>/dev/null || {
+      git clone "$url" "$dest"
+      git -C "$dest" checkout "$ref"
+    }
+    rm -rf "${dest}/.git"
+  fi
+}
+
+clone_or_copy_repo "elektrine-mta" "$MTA_REPO" "$MTA_REF"
+clone_or_copy_repo "maid-node" "$MAID_REPO" "$MAID_REF"
+clone_or_copy_repo "elektrine-suite" "$SUITE_REPO" "$SUITE_REF"
+
+mkdir -p "$OUT_DIR"
+export UKI_DEBIAN_SNAPSHOT="${UKI_DEBIAN_SNAPSHOT:-20261201T000000Z}"
+export UKI_BUILDER_DEBIAN_SNAPSHOT="${UKI_BUILDER_DEBIAN_SNAPSHOT:-${UKI_DEBIAN_SNAPSHOT}}"
+export UKI_DEBIAN_SNAPSHOT_STRICT="${UKI_DEBIAN_SNAPSHOT_STRICT:-1}"
+export UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT="${UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT:-1}"
+
+"${WORK_CTX}/deploy/uki/build.sh" --profile "$PROFILE" --out "$OUT_DIR"
+
+BUILT_SHA="$(awk '{print $1}' "${OUT_DIR}/elektrine-${PROFILE}.efi.sha256")"
+echo "Reproduced elektrine-${PROFILE}.efi SHA-256: ${BUILT_SHA}"
+
+if [[ -n "$EXPECTED_SHA" ]]; then
+  if [[ "${BUILT_SHA,,}" == "${EXPECTED_SHA,,}" ]]; then
+    echo "MATCH: reproduced UKI matches published manifest SHA-256 bit-for-bit!"
+  else
+    echo "MISMATCH: expected ${EXPECTED_SHA}, built ${BUILT_SHA}" >&2
+    exit 1
+  fi
+fi

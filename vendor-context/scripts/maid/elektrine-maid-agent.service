@@ -1,0 +1,31 @@
+[Unit]
+Description=Maid fleet node daemon (WireGuard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Node identity and control-plane connection live in this env file.
+# See elektrine-maid-agent.env.example.
+EnvironmentFile=/etc/elektrine-maid-agent.env
+ExecStart=/usr/local/bin/maid-node
+Restart=always
+RestartSec=10
+# Needs NET_ADMIN to own the WireGuard interface and program NAT,
+# NET_BIND_SERVICE when the optional DNS filtering relay binds port 53,
+# and IPC_LOCK + unlimited memlock for mlockall(MCL_CURRENT | MCL_FUTURE).
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_IPC_LOCK
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_IPC_LOCK
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RuntimeDirectory=elektrine-maid
+RuntimeDirectoryMode=0700
+StateDirectory=elektrine-maid
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

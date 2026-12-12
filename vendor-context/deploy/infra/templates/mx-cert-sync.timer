@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically sync renewed TLS certificate chain for Elektrine MX
+
+[Timer]
+OnCalendar=*-*-* 00/6:27:00
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target
