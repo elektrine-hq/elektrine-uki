@@ -293,6 +293,7 @@ table inet elektrine_guard {
 
   chain kt_witness_guard {
     type filter hook input priority -9; policy accept;
+    meta l4proto != tcp return
     tcp dport != 8090 return
     iifname "lo" accept
     iifname "wg-mesh" accept
