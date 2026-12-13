@@ -70,16 +70,10 @@ case "$PROFILE" in
 esac
 
 if [[ -z "$UKI_FORBID_EXT4_DATA" ]]; then
-  if [[ "$PROFILE" == "node" ]]; then
-    # Dedicated Compute `node` UKIs bootstrap purely from measured cmdline / ELKRAW01
-    # and must never mount untrusted host ext4/isofs filesystems in Ring 0.
-    UKI_FORBID_EXT4_DATA="1"
-  else
-    # Fleet profiles (`mx`, `edge`, `maid`) prefer ELKRAW01 raw block devices first
-    # and allow read-only `-t ext4` static-network/sealed-vault hosts unless
-    # UKI_FORBID_EXT4_DATA=1 is explicitly requested.
-    UKI_FORBID_EXT4_DATA="0"
-  fi
+  # All Measured Boot UKI profiles (`mx`, `edge`, `maid`, `node`) enforce zero Ring-0
+  # untrusted filesystem mounts (`UKI_FORBID_EXT4_DATA=1`), booting purely from
+  # ELKRAW01 raw block vaults or measured cmdline / attested RAM bootstrap.
+  UKI_FORBID_EXT4_DATA="1"
 fi
 if [[ "$PROFILE" == "node" ]]; then
   # Dedicated Compute `node` UKIs bootstrap purely from measured cmdline / ELKRAW01
