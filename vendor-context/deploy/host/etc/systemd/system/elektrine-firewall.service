@@ -1,7 +1,6 @@
 [Unit]
 Description=Elektrine public interface firewall
-Before=docker.service ssh.service
-After=network-pre.target
+Before=network-pre.target systemd-networkd.service docker.service ssh.service elektrine-edge-ingress.service elektrine-edge.service elektrine-kt-witness.service elektrine-mta-inbound.service
 Wants=network-pre.target
 [Service]
 Type=oneshot

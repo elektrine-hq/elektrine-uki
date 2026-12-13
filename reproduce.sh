@@ -26,7 +26,7 @@ usage() {
 Usage: ./reproduce.sh [options]
 
 Options:
-  --profile <mx|maid-node|edge|node>  UKI profile to build (default: mx, or read from --manifest)
+  --profile <mx|maid|edge|node>  UKI profile to build (default: mx, or read from --manifest)
   --manifest <path>                   Published elektrine-<profile>.manifest.json to reproduce & verify
   --out <dir>                         Output directory (default: ./out)
   --mta-ref <git-ref>                 Branch/tag/commit for elektrine-hq/elektrine-mta (default: main)
@@ -93,25 +93,32 @@ if [[ -n "$MANIFEST_PATH" ]]; then
   fi
   eval "$(
     python3 - "$MANIFEST_PATH" <<'PY'
-import json, shlex, sys
+import json, re, shlex, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     m = json.load(fh)
-def emit(k, v):
+def emit(k, v, pattern=None):
     if v is not None and str(v) != "":
-        print(f"{k}={shlex.quote(str(v))}")
-emit("M_PROFILE", m.get("profile"))
-emit("M_SHA", m.get("sha256"))
-emit("M_DEBIAN_SNAPSHOT", m.get("debian_snapshot"))
-emit("M_BUILDER_SNAPSHOT", m.get("builder_debian_snapshot"))
-emit("M_OVMF_SHA256", m.get("ovmf_sha256"))
-emit("M_BOOTSTRAP_PUBKEY_SHA256", m.get("bootstrap_pubkey_sha256"))
+        s = str(v)
+        if pattern and not re.fullmatch(pattern, s):
+            raise SystemExit(f"Error: untrusted manifest field {k} failed validation: {s!r}")
+        print(f"{k}={shlex.quote(s)}")
+snap_re = r"[0-9]{8}T[0-9]{6}Z"
+hex64_re = r"[0-9a-fA-F]{64}"
+tree_re = r"[A-Za-z0-9._-]{1,64}"
+emit("M_PROFILE", m.get("profile"), r"(mx|maid|edge|node)")
+emit("M_SHA", m.get("sha256"), hex64_re)
+emit("M_DEBIAN_SNAPSHOT", m.get("debian_snapshot"), snap_re)
+emit("M_BUILDER_SNAPSHOT", m.get("builder_debian_snapshot"), snap_re)
+emit("M_OVMF_SHA256", m.get("ovmf_sha256"), hex64_re)
+emit("M_BOOTSTRAP_PUBKEY_SHA256", m.get("bootstrap_pubkey_sha256"), hex64_re)
 if isinstance(m.get("forbid_ext4_data"), bool):
-    emit("M_FORBID_EXT4_DATA", "1" if m.get("forbid_ext4_data") else "0")
+    emit("M_FORBID_EXT4_DATA", "1" if m.get("forbid_ext4_data") else "0", r"[01]")
 trees = m.get("source_trees") or {}
-emit("M_MTA_TREE", trees.get("elektrine_mta"))
-emit("M_MAID_TREE", trees.get("maid_node"))
-emit("M_SUITE_TREE", trees.get("elektrine_suite"))
-emit("M_UKI_TREE", trees.get("elektrine_uki"))
+emit("M_MTA_TREE", trees.get("elektrine_mta"), tree_re)
+emit("M_MAID_TREE", trees.get("maid_node"), tree_re)
+emit("M_SUITE_TREE", trees.get("elektrine_suite"), tree_re)
+emit("M_UKI_TREE", trees.get("elektrine_uki"), tree_re)
+emit("M_RSPAMD_TREE", trees.get("rspamd_config"), tree_re)
 PY
   )"
   [[ -n "${M_PROFILE:-}" ]] && PROFILE="$M_PROFILE"
@@ -128,6 +135,21 @@ PY
   if [[ -z "${UKI_FORBID_EXT4_DATA:-}" && -n "${M_FORBID_EXT4_DATA:-}" ]]; then
     export UKI_FORBID_EXT4_DATA="$M_FORBID_EXT4_DATA"
   fi
+  if [[ -z "${UKI_MTA_TREE_SHA:-}" && -n "${M_MTA_TREE:-}" ]]; then
+    export UKI_MTA_TREE_SHA="$M_MTA_TREE"
+  fi
+  if [[ -z "${UKI_MAID_TREE_SHA:-}" && -n "${M_MAID_TREE:-}" ]]; then
+    export UKI_MAID_TREE_SHA="$M_MAID_TREE"
+  fi
+  if [[ -z "${UKI_SUITE_TREE_SHA:-}" && -n "${M_SUITE_TREE:-}" ]]; then
+    export UKI_SUITE_TREE_SHA="$M_SUITE_TREE"
+  fi
+  if [[ -z "${UKI_DIR_TREE_SHA:-}" && -n "${M_UKI_TREE:-}" ]]; then
+    export UKI_DIR_TREE_SHA="$M_UKI_TREE"
+  fi
+  if [[ -z "${UKI_RSPAMD_SHA:-}" && -n "${M_RSPAMD_TREE:-}" ]]; then
+    export UKI_RSPAMD_SHA="$M_RSPAMD_TREE"
+  fi
   if [[ -n "${M_BOOTSTRAP_PUBKEY_SHA256:-}" && -z "${UKI_BOOTSTRAP_PUBKEY:-}" ]]; then
     echo "Notice: manifest was built with baked UKI_BOOTSTRAP_PUBKEY (sha256=${M_BOOTSTRAP_PUBKEY_SHA256})." >&2
     echo "        Pass UKI_BOOTSTRAP_PUBKEY=<hex-or-base64-pubkey> (matching that digest) to reproduce bit-for-bit." >&2
@@ -135,9 +157,9 @@ PY
 fi
 
 case "$PROFILE" in
-  mx|maid-node|edge|node) ;;
+  mx|maid|edge|node) ;;
   *)
-    echo "Unsupported profile: $PROFILE (expected mx, maid-node, edge, or node)" >&2
+    echo "Unsupported profile: $PROFILE (expected mx, maid, edge, or node)" >&2
     exit 1
     ;;
 esac
@@ -166,7 +188,8 @@ elif [[ -d "${SCRIPT_DIR}/../../deploy/infra/templates" ]]; then
     deploy/host/etc \
     scripts/deploy/sync_mx_cert.sh \
     scripts/maid/elektrine-maid-agent.service \
-    apps/elektrine/priv/security/servury_measured_releases.json; do
+    apps/elektrine/priv/security/servury_measured_releases.json \
+    apps/elektrine/priv/security/vpsbg_measured_releases.json; do
     mkdir -p "${WORK_CTX}/$(dirname "$rel")"
     cp -a "${MONO_ROOT}/${rel}" "${WORK_CTX}/${rel}"
   done
@@ -203,16 +226,40 @@ export UKI_BUILDER_DEBIAN_SNAPSHOT="${UKI_BUILDER_DEBIAN_SNAPSHOT:-${UKI_DEBIAN_
 export UKI_DEBIAN_SNAPSHOT_STRICT="${UKI_DEBIAN_SNAPSHOT_STRICT:-1}"
 export UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT="${UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT:-1}"
 
+if [[ ! "${UKI_DEBIAN_SNAPSHOT}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+  echo "Error: invalid UKI_DEBIAN_SNAPSHOT: ${UKI_DEBIAN_SNAPSHOT}" >&2
+  exit 1
+fi
+if [[ ! "${UKI_BUILDER_DEBIAN_SNAPSHOT}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+  echo "Error: invalid UKI_BUILDER_DEBIAN_SNAPSHOT: ${UKI_BUILDER_DEBIAN_SNAPSHOT}" >&2
+  exit 1
+fi
+
 "${WORK_CTX}/deploy/uki/build.sh" --profile "$PROFILE" --out "$OUT_DIR"
 
 BUILT_SHA="$(awk '{print $1}' "${OUT_DIR}/elektrine-${PROFILE}.efi.sha256")"
 echo "Reproduced elektrine-${PROFILE}.efi SHA-256: ${BUILT_SHA}"
 
 if [[ -n "$EXPECTED_SHA" ]]; then
-  if [[ "${BUILT_SHA,,}" == "${EXPECTED_SHA,,}" ]]; then
+  BUILT_SHA_LOWER="$(printf '%s' "$BUILT_SHA" | tr '[:upper:]' '[:lower:]')"
+  EXPECTED_SHA_LOWER="$(printf '%s' "$EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$BUILT_SHA_LOWER" == "$EXPECTED_SHA_LOWER" ]]; then
     echo "MATCH: reproduced UKI matches published manifest SHA-256 bit-for-bit!"
   else
     echo "MISMATCH: expected ${EXPECTED_SHA}, built ${BUILT_SHA}" >&2
     exit 1
+  fi
+  if [[ -f "${OUT_DIR}/elektrine-${PROFILE}.manifest.json" && -n "$MANIFEST_PATH" ]]; then
+    python3 - "$MANIFEST_PATH" "${OUT_DIR}/elektrine-${PROFILE}.manifest.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    expected = json.load(fh)
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    built = json.load(fh)
+for key in ("bootstrap_pubkey_sha256", "servury_expected_measurements", "vpsbg_expected_measurements"):
+    if expected.get(key) is not None and built.get(key) != expected.get(key):
+        raise SystemExit(f"MISMATCH: reproduced manifest field {key!r} diverges from published manifest")
+print("MATCH: reproduced manifest measurements and bootstrap pubkey pin verified.")
+PY
   fi
 fi

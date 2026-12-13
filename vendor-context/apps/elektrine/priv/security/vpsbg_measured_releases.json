@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "default_release": "2026.12.1",
+  "notes": "Precomputed OVMF_SEV_MEASUREDBOOT_4M.fd SNP_LAUNCH_UPDATE base digest and QEMU VMSA page SHA-384 digests for VPS.BG Measured Boot (github.com/vpsbg/ovmf-measured-boot, upstream AMDESE/ovmf commit fbe0805b2091393406952e84724188f8c1941837). Enables deterministic offline AMD SEV-SNP launch measurement verification for VPS.BG hosts (e.g. mx.elektrine.com) without TOFU.",
+  "releases": {
+    "2026.12.1": {
+      "ovmf_sha256": "e4ac90be71f3b455922ebc7106c5630536bf67027de585e34319b0a42fcd716e",
+      "source_commit": "fbe0805b2091393406952e84724188f8c1941837",
+      "cpu_generation": "Milan",
+      "vcpu_type": "EPYC-Milan",
+      "guest_features": 1,
+      "policy": 196608,
+      "hashes_page_gpa": 8454144,
+      "hashes_page_offset": 3072,
+      "pre_hashes_ld": "2e0cc469a0423db968d29d1c042426c597c9f5c5c2635a67c0acacc206cc62420a9fede6b354911fa04506b38bd1b60a",
+      "bsp_vmsa_sha384": "728af287318db5f3fc4d2357a969483c4225956dc555b514a78d64ee372112d13b3dca8afd02cdbd1c55697d8ce087f5",
+      "ap_vmsa_sha384": "24d6d6fe1cc2fd76d9504a2e411e2a1e229a6723c94521c373c21dd97514c44895fc07fea07e04b4186d90160c8dad0b"
+    }
+  }
+}

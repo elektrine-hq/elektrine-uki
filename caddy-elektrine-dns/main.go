@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -46,7 +48,12 @@ func (p *ElektrineDNSProvider) Provision(_ caddy.Context) error {
 	if p.SiteToken == "" {
 		p.SiteToken = strings.TrimSpace(os.Getenv("EDGE_SITE_TOKEN"))
 	}
-	p.client = &http.Client{Timeout: 15 * time.Second}
+	p.client = &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	return nil
 }
 
@@ -101,10 +108,35 @@ func (p *ElektrineDNSProvider) DeleteRecords(ctx context.Context, zone string, r
 	return deleted, nil
 }
 
+func validateControlPlaneURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid control_plane_url: %w", err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("control_plane_url missing host")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		if ip := net.ParseIP(host); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("disallowed control_plane_url scheme/host: %s", u.Scheme)
+}
+
 func (p *ElektrineDNSProvider) callACME(ctx context.Context, method, fqdn, value string) error {
 	base := strings.TrimRight(p.ControlPlaneURL, "/")
 	if base == "" || p.SiteToken == "" {
 		return fmt.Errorf("elektrine dns provider missing EDGE_CONTROL_PLANE_URL or EDGE_SITE_TOKEN")
+	}
+	if err := validateControlPlaneURL(base); err != nil {
+		return err
 	}
 	body, err := json.Marshal(map[string]string{
 		"domain": fqdn,

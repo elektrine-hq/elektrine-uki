@@ -9,6 +9,7 @@ ARG UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT="1"
 
 FROM ${GO_IMAGE} AS caddy-builder
 ARG SOURCE_DATE_EPOCH=0
+ENV GOTOOLCHAIN=local
 WORKDIR /build
 COPY deploy/uki/caddy-elektrine-dns/go.mod deploy/uki/caddy-elektrine-dns/go.sum ./
 RUN go mod download
@@ -25,9 +26,10 @@ RUN set -eu; \
       apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config; \
     }; \
     if [ -n "${UKI_BUILDER_DEBIAN_SNAPSHOT}" ]; then \
+      echo "${UKI_BUILDER_DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "ERROR: invalid UKI_BUILDER_DEBIAN_SNAPSHOT" >&2; exit 1; }; \
       cp -a /etc/apt/sources.list.d /tmp/apt-sources.bak 2>/dev/null || true; \
       rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; \
-      printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s bookworm-updates main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
+      printf 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm-updates main\ndeb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
         "${UKI_BUILDER_DEBIAN_SNAPSHOT}" "${UKI_BUILDER_DEBIAN_SNAPSHOT}" "${UKI_BUILDER_DEBIAN_SNAPSHOT}" > /etc/apt/sources.list; \
       printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99-snapshot; \
       if ! install_pkgs; then \
@@ -126,6 +128,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     UKI_BUILDER_DEBIAN_SNAPSHOT=${UKI_BUILDER_DEBIAN_SNAPSHOT}
 
+# Copy CA trust store from the digest-pinned Rust Debian Bookworm stage so
+# uki-builder-base fetches snapshot.debian.org strictly over HTTPS (closing
+# plaintext HTTP APT rollback/freeze attacks on systemd-boot-efi & busybox-static).
+COPY --from=rust-build-tools /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
 RUN set -eu; \
     install_pkgs() { \
       apt-get update && apt-get install -y --no-install-recommends \
@@ -142,9 +149,10 @@ RUN set -eu; \
         debian-archive-keyring; \
     }; \
     if [ -n "${UKI_BUILDER_DEBIAN_SNAPSHOT}" ]; then \
+      echo "${UKI_BUILDER_DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "ERROR: invalid UKI_BUILDER_DEBIAN_SNAPSHOT" >&2; exit 1; }; \
       cp -a /etc/apt/sources.list.d /tmp/apt-sources.bak 2>/dev/null || true; \
       rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; \
-      printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s bookworm-updates main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
+      printf 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm-updates main\ndeb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
         "${UKI_BUILDER_DEBIAN_SNAPSHOT}" "${UKI_BUILDER_DEBIAN_SNAPSHOT}" "${UKI_BUILDER_DEBIAN_SNAPSHOT}" > /etc/apt/sources.list; \
       printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99-snapshot; \
       if ! install_pkgs; then \
@@ -169,12 +177,13 @@ COPY --from=maid-builder /build/target/release/maid-node /usr/local/bin/maid-nod
 COPY --from=uki-seal-builder /build/target/release/uki-seal /usr/local/bin/uki-seal
 COPY deploy/ /src/deploy/
 COPY apps/elektrine/priv/security/servury_measured_releases.json /src/apps/elektrine/priv/security/servury_measured_releases.json
+COPY apps/elektrine/priv/security/vpsbg_measured_releases.json /src/apps/elektrine/priv/security/vpsbg_measured_releases.json
 COPY scripts/ /src/scripts/
 COPY elektrine-mta/config/rspamd/ /src/elektrine-mta/config/rspamd/
 
 RUN mkdir -p /out
 
-FROM uki-builder-base AS uki-builder-maid-node
+FROM uki-builder-base AS uki-builder-maid
 
 FROM uki-builder-base AS uki-builder-mx
 COPY --from=mta-builder /build/target/release/mta-inbound /usr/local/bin/mta-inbound

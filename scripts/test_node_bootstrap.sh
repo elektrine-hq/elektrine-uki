@@ -1203,6 +1203,7 @@ KT_WITNESS_LOGS=elektrine.com/kt/v1|AAAA
 KT_WITNESS_MIN_TREE_SIZE=elektrine.com/kt/v1=128;elektrine.com/kt/v2=64
 KT_WITNESS_REQUIRE_EXISTING_STATE=1
 KT_WITNESS_PEER_FLOOR_URLS=http://100.127.250.2:8090/pubkey,https://elektrine.com/kt
+KT_WITNESS_REQUIRE_PEER_FLOOR=1
 EOF
 load_node_env "$kt_ar_env"
 kt_ar_role_dir="${TMP_ROOT}/role_env_kt_ar"
@@ -1218,6 +1219,8 @@ assert_contains "$(cat "${kt_ar_role_dir}/kt-witness.env")" "KT_WITNESS_REQUIRE_
   "configure_role_runtime_env forwards KT_WITNESS_REQUIRE_EXISTING_STATE"
 assert_contains "$(cat "${kt_ar_role_dir}/kt-witness.env")" "KT_WITNESS_PEER_FLOOR_URLS=http://100.127.250.2:8090/pubkey,https://elektrine.com/kt" \
   "configure_role_runtime_env forwards validated KT_WITNESS_PEER_FLOOR_URLS"
+assert_contains "$(cat "${kt_ar_role_dir}/kt-witness.env")" "KT_WITNESS_REQUIRE_PEER_FLOOR=1" \
+  "configure_role_runtime_env forwards KT_WITNESS_REQUIRE_PEER_FLOOR"
 
 kt_ar_bad="${TMP_ROOT}/kt_antirollback_bad.env"
 cat > "$kt_ar_bad" <<EOF

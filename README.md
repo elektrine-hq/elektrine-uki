@@ -12,7 +12,7 @@ from the measured `.efi` binary with no persistent writable root filesystem.
 
 The UKI binaries are compiled from four public repositories:
 
-- **UKI builder & policy:** [`elektrine-hq/elektrine-uki`](https://github.com/elektrine-hq/elektrine-uki) (this repository, including `vendor-context/` templates and `servury_measured_releases.json`)
+- **UKI builder & policy:** [`elektrine-hq/elektrine-uki`](https://github.com/elektrine-hq/elektrine-uki) (this repository, including `vendor-context/` templates, `servury_measured_releases.json`, and `vpsbg_measured_releases.json`)
 - **Mail, Monarch, Edge & `uki-seal`:** [`elektrine-hq/elektrine-mta`](https://github.com/elektrine-hq/elektrine-mta)
 - **WireGuard VPN exit agent:** [`elektrine-hq/maid-node`](https://github.com/elektrine-hq/maid-node)
 - **Key Transparency C2SP witness (`kt-witness`):** [`elektrine-hq/elektrine-suite`](https://github.com/elektrine-hq/elektrine-suite)
@@ -21,23 +21,35 @@ The UKI binaries are compiled from four public repositories:
 
 - **Read-only kernel & rootfs:** Boots with `lockdown=confidentiality`,
   `module.sig_enforce=1`, `init_on_alloc=1`, `slab_nomerge`, `oops=panic`,
-  `random.trust_bootloader=off`, `random.trust_cpu=on`, `kexec` and SysRq
-  disabled, a read-only `squashfs` root, and `noexec,nosuid,nodev` RAM overlays
-  for runtime state.
-- **Authenticated time (NTS) & signed edge config:** Runs client-only `chrony`
+  `random.trust_bootloader=off`, `random.trust_cpu=on`, `efi=noruntime`,
+  `systemd.import_credentials=no`, `systemd.gpt_auto=0`, `kexec` and SysRq
+  disabled, untrusted systemd generators (`systemd-debug-generator`,
+  `systemd-gpt-auto-generator`, `systemd-import-generator`, etc.) removed,
+  `systemd-firstboot.service` and `swap.target` masked, a read-only `squashfs`
+  root, and `noexec,nosuid,nodev` RAM overlays for runtime state. This closes
+  unmeasured SMBIOS Type 11 / QEMU `fw_cfg` systemd credential injection,
+  `SystemdOptions` EFI variable injection, and host-controlled GPT auto-mount
+  / swap discovery.
+- **Fail-closed authenticated time (NTS) & signed edge config:** Runs client-only `chrony`
   (`port 0`, `cmdport 0`, local Unix socket `/run/chrony/chronyd.sock`, RAM-only
   `/run/chrony`) strictly over TLS-authenticated Network Time Security (NTS)
-  across independent European time authorities (`minsources 2`), ordered before
-  critical daemons via a bounded `elektrine-nts-sync.service` (`chronyc waitsync`),
-  so a hostile hypervisor cannot skew guest wall-clock time via KVM clock/RTC.
-  `uki-seal` also enforces a minimum safe epoch floor on bootstrap envelopes and
-  manifests against virtual-RTC rollback. `elektrine-edge` enforces
-  `EDGE_PRODUCTION=1` and `EDGE_REQUIRE_SIGNED_CONFIG=true` against the pinned
-  control-plane Ed25519 key (cannot be disabled from disk env files).
+  across independent European time authorities (`minsources 2`), required
+  fail-closed before critical daemons (`kt-witness`, `mta-inbound`,
+  `mta-outbound`, `monarch`, `elektrine-edge`, `caddy`, `maid-node`,
+  `elektrine-dns-mirror`, `elektrine-node-bootstrap`) via
+  `Requires=elektrine-nts-sync.service` (`chronyc waitsync 0 0.5 0.0 1`),
+  so a hostile hypervisor cannot skew guest wall-clock time via KVM clock/RTC
+  or bypass NTS by blocking NTP/NTS ports. `uki-seal` also enforces a minimum
+  safe epoch floor (`2026-12-01`) on bootstrap envelopes and manifests against
+  early-boot virtual-RTC rollback. `elektrine-edge` enforces
+  `EDGE_PRODUCTION=1`, `EDGE_REQUIRE_SIGNED_CONFIG=true`, and expiry (`exp`)
+  checks on both config bundles and platform wildcard certificate bundles
+  against the pinned control-plane Ed25519 key (cannot be disabled from disk
+  env files).
 - **No remote shell, interpreter, or pull-updater:** `openssh-server`, `sudo`,
   `cloud-init`, `netplan.io`, `python3`, `python3-yaml`, `curl`, `jq`, and
   agent pull-updaters are excluded from all four profiles (`mx`, `edge`,
-  `maid-node`, `node`); TCP port `22` is unconditionally closed in `nftables`.
+  `maid`, `node`); TCP port `22` is unconditionally closed in `nftables`.
   Boot-time network/WireGuard importers, ECH export, ACME DNS-01 hooks,
   attested RAM bootstrap, raw block vault I/O, and dedicated-node helpers live
   in `/usr/local/bin/uki-seal`.
@@ -50,18 +62,27 @@ The UKI binaries are compiled from four public repositories:
   `chrony`, `elektrine-nts-sync`) run with `PrivateDevices=true` and
   `DevicePolicy=closed` so they cannot see `/dev/sev-guest`, while all attesting
   daemons (`mta-inbound`, `mta-outbound`, `elektrine-edge`, `kt-witness`,
-  `maid-node`) install an irreversible cBPF seccomp filter blocking
-  `SNP_GET_DERIVED_KEY`. `uki-seal` supports an A/B double-buffered raw block
+  `maid-node`) install an irreversible pre-Tokio cBPF seccomp filter blocking
+  `SNP_GET_DERIVED_KEY` (failing closed on SEV-SNP hosts if installation fails),
+  and `maid-node` isolates sibling service secrets via `ProtectSystem=strict` +
+  `InaccessiblePaths=`. `uki-seal` uses an A/B double-buffered raw block
   vault (`ELKRAW01`) read and written purely in userspace at fixed BLAKE3-verified
-  offsets (with raw `ELKMTA01` network metadata re-parsed and canonicalized
-  through `import_network` to block `DNS=`, `UseDNS=yes`, virtual interface
-  matches, and protected routes) so the guest kernel never mounts an untrusted
-  host `ext4` or `isofs` filesystem in Ring 0. Dedicated Compute `node` UKIs
-  unconditionally enforce `UKI_FORBID_EXT4_DATA=1` and strip/blacklist `ext4`,
-  `isofs`, `udf`, `fat`, `exfat`, and `ntfs3` kernel modules (other profiles can
-  also set `UKI_FORBID_EXT4_DATA=1` at build time or `elektrine.forbid_ext4=1`
-  on the measured kernel cmdline). Booting without `/dev/sev-guest` fails closed
-  (`REFUSED_NO_SEV_GUEST`) with no silent plaintext disk fallback.
+  offsets (failing closed without half-slot downgrade if the highest intact
+  sequence frame fails AEAD authentication, and re-parsing raw `ELKMTA01` network
+  metadata through `import_network` to block `DNS=`, `UseDNS=yes` across
+  DHCPv4/DHCPv6/RA, virtual interface matches, and protected CIDR routes,
+  interface `Address=` hijacks, and gateways, while installing explicit
+  `RouteTable=main` routes on `wg-mesh`) so the guest kernel never mounts an
+  untrusted host `ext4` or `isofs` filesystem in Ring 0. All four profiles
+  (`mx`, `edge`, `maid`, `node`) enforce `UKI_FORBID_EXT4_DATA=1` by
+  default, allowlist only `squashfs`, `overlayfs`, and `nls` filesystem modules
+  (stripping and blacklisting `ext4`, `isofs`, `udf`, `fat`, `exfat`, `ntfs3`,
+  `f2fs`, `btrfs`, `xfs`, `erofs`, `bcachefs`, `nfs`, `cifs`, etc. plus
+  host-channel modules `qemu_fw_cfg`, `virtiofs`, `9p`, and `fuse`) so hosts
+  without a pre-initialized `ELKRAW01` disk fall back cleanly to pure-RAM
+  hardware-attested bootstrap over `:8449`. Booting
+  without `/dev/sev-guest` fails closed (`REFUSED_NO_SEV_GUEST`) with no silent
+  plaintext disk fallback.
 - **Hardware-attested RAM bootstrap (`elektrine-uki-bootstrap-v1`):**
   When upgrading to a new UKI launch measurement, the guest generates a
   boot-ephemeral X25519 keypair + 32-byte nonce in mlocked RAM, serves an AMD
@@ -71,14 +92,26 @@ The UKI binaries are compiled from four public repositories:
   bootstrap pubkey, and hardware-seals secrets straight from RAM.
 - **KT witness anti-rollback protection:** `kt-witness` supports explicit
   per-log tree-size floors (`KT_WITNESS_MIN_TREE_SIZE`), fail-closed startup on
-  missing state (`KT_WITNESS_REQUIRE_EXISTING_STATE=1`), and WireGuard-mesh
-  peer witness height seeding (`KT_WITNESS_PEER_FLOOR_URLS`) to defeat host
-  disk snapshot rollback or deletion amnesia.
+  missing state (`KT_WITNESS_REQUIRE_EXISTING_STATE=1`), and retried
+  WireGuard-mesh peer witness height seeding (`KT_WITNESS_PEER_FLOOR_URLS`,
+  with optional fail-closed `KT_WITNESS_REQUIRE_PEER_FLOOR=1` /
+  `--require-peer-floor`) to defeat host disk snapshot rollback or deletion
+  amnesia.
 - **Pinned reproducible builds:** Both the Debian 13 guest rootfs
-  (`UKI_DEBIAN_SNAPSHOT`) and the Debian 12 Docker builder toolchain stages
-  (`UKI_BUILDER_DEBIAN_SNAPSHOT` — freezing `systemd-boot-efi`, `busybox-static`,
-  `squashfs-tools`, `binutils`, and `build-essential`) pin `snapshot.debian.org`
-  and fail closed by default.
+  (`UKI_DEBIAN_SNAPSHOT`, fetched over HTTPS from `snapshot.debian.org`) and
+  the Debian 12 Docker builder toolchain stages (`UKI_BUILDER_DEBIAN_SNAPSHOT`
+  — freezing `systemd-boot-efi`, `busybox-static`, `squashfs-tools`, `binutils`,
+  and `build-essential`) pin `snapshot.debian.org` and fail closed by default.
+  Provider-supplied kernel command-line suggestions in `ProvisionWorker` are
+  restricted to a strict network/console allowlist and can never override
+  hardening flags (`lockdown=confidentiality`, `module.sig_enforce=1`,
+  `systemd.debug_shell=0`, `systemd.import_credentials=no`,
+  `systemd.gpt_auto=0`, `efi=noruntime`, `rdinit=/init`). In production,
+  `DEDICATED_NODE_REQUIRE_PINNED_UKI_SHA256` and
+  `SEV_SNP_REQUIRE_SIGNED_UKI_PINS` default to `true`, so Dedicated Compute
+  nodes refuse unpinned `.sha256` sidecars and `Elektrine.Security.SevSnp`
+  verifies bundled `uki_measurements.json` signatures fail-closed before
+  trusting UKI measurements.
 
 ## Trust boundary (what SEV-SNP UKIs prove and what they do not)
 
@@ -112,8 +145,9 @@ sets derived from the hardware-sealed runtime config):
 - **`edge`** — Confidential Edge & RFC 9458 OHTTP gateway (`elektrine-edge`,
   Caddy with TLS 1.3 RFC 9460 ECH via `{$EDGE_ECH_PUBLIC_NAME:ech.elektrine.com}`
   and RAM-only ACME, `monarch`, `kt-witness`, `elektrine-dns-mirror`, `uki-seal`).
-- **`maid-node`** — Minimal stateless WireGuard exit-node image (`maid-node`,
-  `uki-seal`, dedicated WireGuard-only `nftables` guard blocking TCP 22 and 25).
+- **`maid`** — Minimal stateless WireGuard exit-node image (`elektrine-maid.efi`;
+  bundles `maid-node`, `uki-seal`, and a dedicated WireGuard-only `nftables` guard
+  blocking TCP 22 and 25).
 - **`node`** — Unified multi-role AMD SEV-SNP Elektrine Compute image
   (`elektrine-node.efi`) activating only roles verified against the hardware-bound
   `role_mask_digest` (`elektrine-node-roles-v1:<sorted_roles>:rspamd=<bool>`).
@@ -146,8 +180,9 @@ UKI_BOOTSTRAP_PUBKEY=263252ff52c0e351bf0c0750ee0a4aeb859e2b52190baca128fbb73fed2
 ```
 
 Then recompute the expected AMD SEV-SNP launch digest against the reproducibly
-built OVMF firmware (`ovmf_sha256` recorded in `.manifest.json` and
-`vendor-context/apps/elektrine/priv/security/servury_measured_releases.json`)
+built OVMF firmware (`ovmf_sha256` recorded in `.manifest.json`,
+`vendor-context/apps/elektrine/priv/security/servury_measured_releases.json`, and
+`vendor-context/apps/elektrine/priv/security/vpsbg_measured_releases.json`)
 using the `sev_snp_measure_cmd` in `.manifest.json`, and compare against:
 
 - **Reproducible OVMF firmware builds (both providers):**
@@ -169,8 +204,8 @@ using the `sev_snp_measure_cmd` in `.manifest.json`, and compare against:
   by default via `UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT=1`).
 - `UKI_BOOTSTRAP_PUBKEY` — Bake an Ed25519 public key into the UKI to enforce
   signed hardware-attested RAM bootstrap envelopes.
-- `UKI_FORBID_EXT4_DATA` — Set to `1` to disable legacy `ext4`/`isofs` mounts
-  and strip/blacklist untrusted host block filesystem kernel modules (always `1`
-  for `node` profile).
+- `UKI_FORBID_EXT4_DATA` — Defaults to `1` across all profiles (disables
+  legacy `ext4`/`isofs` mounts and strips/blacklists untrusted host block
+  filesystem kernel modules; unconditionally `1` for `node` profile).
 - `ELEKTRINE_MTA_REF` / `ELEKTRINE_MAID_REF` / `ELEKTRINE_SUITE_REF` — Override
   Git refs for the sibling public repositories during `./reproduce.sh`.

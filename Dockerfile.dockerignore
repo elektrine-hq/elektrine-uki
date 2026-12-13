@@ -8,6 +8,7 @@
 !elektrine-mta/
 !elektrine-suite/
 !apps/elektrine/priv/security/servury_measured_releases.json
+!apps/elektrine/priv/security/vpsbg_measured_releases.json
 
 .git
 **/target/

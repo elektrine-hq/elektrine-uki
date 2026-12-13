@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: deploy/uki/build.sh [--profile mx|maid-node|edge|node] [--out <dir>]"
+      echo "Usage: deploy/uki/build.sh [--profile mx|maid|edge|node] [--out <dir>]"
       exit 0
       ;;
     *)
@@ -37,9 +37,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
-  mx|maid-node|edge|node) ;;
+  mx|maid|edge|node) ;;
   *)
-    echo "Unsupported profile: $PROFILE (expected mx, maid-node, edge, or node)" >&2
+    echo "Unsupported profile: $PROFILE (expected mx, maid, edge, or node)" >&2
     exit 1
     ;;
 esac
@@ -53,6 +53,15 @@ UKI_DIR_TREE_SHA="${UKI_DIR_TREE_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12
 UKI_RSPAMD_SHA="${UKI_RSPAMD_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD:elektrine-mta/config/rspamd 2>/dev/null || echo static)}"
 UKI_BUILDER_DEBIAN_SNAPSHOT="${UKI_BUILDER_DEBIAN_SNAPSHOT:-${UKI_DEBIAN_SNAPSHOT:-20261201T000000Z}}"
 UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT="${UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT:-${UKI_DEBIAN_SNAPSHOT_STRICT:-1}}"
+
+if [[ -n "${UKI_DEBIAN_SNAPSHOT:-}" && ! "${UKI_DEBIAN_SNAPSHOT}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+  echo "ERROR: invalid UKI_DEBIAN_SNAPSHOT (expected YYYYMMDDTHHMMSSZ): ${UKI_DEBIAN_SNAPSHOT}" >&2
+  exit 1
+fi
+if [[ -n "${UKI_BUILDER_DEBIAN_SNAPSHOT:-}" && ! "${UKI_BUILDER_DEBIAN_SNAPSHOT}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+  echo "ERROR: invalid UKI_BUILDER_DEBIAN_SNAPSHOT (expected YYYYMMDDTHHMMSSZ): ${UKI_BUILDER_DEBIAN_SNAPSHOT}" >&2
+  exit 1
+fi
 
 IMAGE_TAG="elektrine-uki-builder:${PROFILE}"
 CID=""
@@ -80,8 +89,8 @@ CID="$(docker create \
   -e "UKI_BUILDER_DEBIAN_SNAPSHOT=${UKI_BUILDER_DEBIAN_SNAPSHOT}" \
   -e "UKI_BOOTSTRAP_PUBKEY=${UKI_BOOTSTRAP_PUBKEY:-}" \
   -e "UKI_FORBID_EXT4_DATA=${UKI_FORBID_EXT4_DATA:-}" \
-  -e "UKI_VCPU_COUNT=${UKI_VCPU_COUNT:-2}" \
-  -e "UKI_VCPU_TYPE=${UKI_VCPU_TYPE:-EPYC-v4}" \
+  -e "UKI_VCPU_COUNT=${UKI_VCPU_COUNT:-1}" \
+  -e "UKI_VCPU_TYPE=${UKI_VCPU_TYPE:-EPYC-Milan}" \
   -e "UKI_OVMF_SHA256=${UKI_OVMF_SHA256:-}" \
   -e "UKI_MTA_TREE_SHA=${UKI_MTA_TREE_SHA}" \
   -e "UKI_MAID_TREE_SHA=${UKI_MAID_TREE_SHA}" \

@@ -942,9 +942,15 @@ bootstrap_node_env_from_cmdline() {
   fi
 
   control_plane="${control_plane%/}"
-  local elektrine_https_re='^https://([A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.)?elektrine\.com(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+  local elektrine_https_re='^https://(api\.|origin\.)?elektrine\.com(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
   local loopback_re='^http://127\.0\.0\.1:[0-9]{1,5}(/[A-Za-z0-9._~/-]*)?$'
-  if [[ -z "$control_plane" ]] || { [[ ! "$control_plane" =~ $elektrine_https_re ]] && [[ ! "$control_plane" =~ $loopback_re ]]; }; then
+  local cp_ok=0
+  if [[ "$control_plane" =~ $elektrine_https_re ]]; then
+    cp_ok=1
+  elif [[ ! -f /etc/elektrine-uki-native && "$control_plane" =~ $loopback_re ]]; then
+    cp_ok=1
+  fi
+  if [[ -z "$control_plane" || "$cp_ok" -ne 1 ]]; then
     echo "elektrine-node-bootstrap: ERROR missing or disallowed elektrine.control_plane: ${control_plane}" >&2
     return 1
   fi
@@ -1043,6 +1049,7 @@ load_node_env() {
   KT_WITNESS_MIN_TREE_SIZE=""
   KT_WITNESS_REQUIRE_EXISTING_STATE=""
   KT_WITNESS_PEER_FLOOR_URLS=""
+  KT_WITNESS_REQUIRE_PEER_FLOOR=""
 
   local dq_re='^"(.*)"$'
   local sq_re="^'(.*)'$"
@@ -1116,6 +1123,7 @@ load_node_env() {
       KT_WITNESS_LOG_PUBKEY) KT_WITNESS_LOG_PUBKEY="$val" ;;
       KT_WITNESS_REQUIRE_EXISTING_STATE) KT_WITNESS_REQUIRE_EXISTING_STATE="$val" ;;
       KT_WITNESS_PEER_FLOOR_URLS) KT_WITNESS_PEER_FLOOR_URLS="$val" ;;
+      KT_WITNESS_REQUIRE_PEER_FLOOR) KT_WITNESS_REQUIRE_PEER_FLOOR="$val" ;;
       *)
         echo "elektrine-node-bootstrap: ERROR unknown key in ${env_file}: ${key}" >&2
         return 1
@@ -1136,6 +1144,21 @@ load_node_env() {
     fi
   fi
 
+  if [[ -n "$NODE_CONTROL_PLANE_HOST" ]]; then
+    if [[ ! "$NODE_CONTROL_PLANE_HOST" =~ ^(api\.|origin\.)?elektrine\.com(:[0-9]{1,5})?$ ]]; then
+      echo "elektrine-node-bootstrap: ERROR untrusted NODE_CONTROL_PLANE_HOST: ${NODE_CONTROL_PLANE_HOST}" >&2
+      return 1
+    fi
+  fi
+
+  if [[ -n "$NODE_CUSTOM_DOMAIN" ]]; then
+    NODE_CUSTOM_DOMAIN="$(_normalize_hostname "$NODE_CUSTOM_DOMAIN")"
+    if [[ ! "$NODE_CUSTOM_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+      echo "elektrine-node-bootstrap: ERROR invalid NODE_CUSTOM_DOMAIN: ${NODE_CUSTOM_DOMAIN}" >&2
+      return 1
+    fi
+  fi
+
   if [[ -n "$NODE_CONTROL_PLANE_URL" ]] && ! is_allowed_api_url "$NODE_CONTROL_PLANE_URL"; then
     echo "elektrine-node-bootstrap: ERROR untrusted NODE_CONTROL_PLANE_URL: ${NODE_CONTROL_PLANE_URL}" >&2
     return 1
@@ -1151,6 +1174,16 @@ load_node_env() {
       1|0|true|false|on|off) ;;
       *)
         echo "elektrine-node-bootstrap: ERROR invalid KT_WITNESS_REQUIRE_EXISTING_STATE: ${KT_WITNESS_REQUIRE_EXISTING_STATE}" >&2
+        return 1
+        ;;
+    esac
+  fi
+
+  if [[ -n "$KT_WITNESS_REQUIRE_PEER_FLOOR" ]]; then
+    case "$KT_WITNESS_REQUIRE_PEER_FLOOR" in
+      1|0|true|false|on|off) ;;
+      *)
+        echo "elektrine-node-bootstrap: ERROR invalid KT_WITNESS_REQUIRE_PEER_FLOOR: ${KT_WITNESS_REQUIRE_PEER_FLOOR}" >&2
         return 1
         ;;
     esac
@@ -1215,6 +1248,9 @@ load_node_env() {
       echo "elektrine-node-bootstrap: ERROR role_mask_digest mismatch (expected=${expected_lower}, computed=${NODE_COMPUTED_ROLE_MASK_DIGEST})" >&2
       return 1
     fi
+  elif [[ -f /etc/elektrine-uki-native ]]; then
+    echo "elektrine-node-bootstrap: ERROR missing required NODE_ROLE_MASK_DIGEST on sealed UKI" >&2
+    return 1
   fi
 
   return 0
@@ -1251,9 +1287,10 @@ ensure_ephemeral_node_tls_cert() {
   if [[ -n "${NODE_CUSTOM_DOMAIN:-}" && "${NODE_CUSTOM_DOMAIN}" != "$cn" ]]; then
     san="${san},DNS:${NODE_CUSTOM_DOMAIN}"
   fi
-  local tmp_cert="${cert_path}.tmp.$$"
-  local tmp_key="${key_path}.tmp.$$"
+  local tmp_cert="" tmp_key=""
   umask 077
+  tmp_cert="$(mktemp "${tls_dir}/.fullchain.tmp.XXXXXX")"
+  tmp_key="$(mktemp "${tls_dir}/.privkey.tmp.XXXXXX")"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -nodes -days "$cert_days" \
     -subj "/CN=${cn}" \
@@ -1388,8 +1425,8 @@ EDGE_SITE_HMAC_SECRET=${EDGE_SITE_HMAC_SECRET}"
       edge_body="${edge_body}
 EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX}"
     fi
-    _write_atomic "$edge_env" 0640 "$edge_body"
-    chown 0:10001 "$edge_env" 2>/dev/null || true
+    _write_atomic "$edge_env" 0600 "$edge_body"
+    chown 0:0 "$edge_env" 2>/dev/null || true
   fi
 
   if role_enabled "$NODE_ROLES" "maid_exit" || role_enabled "$NODE_ROLES" "maid_entry"; then
@@ -1446,8 +1483,8 @@ DNS_MIRROR_LISTEN_V4=0.0.0.0:53"
       dns_body="${dns_body}
 DNS_MIRROR_LISTEN_V6=[${pub_v6}]:53"
     fi
-    _write_atomic "$dns_env" 0640 "$dns_body"
-    chown 0:10001 "$dns_env" 2>/dev/null || true
+    _write_atomic "$dns_env" 0600 "$dns_body"
+    chown 0:0 "$dns_env" 2>/dev/null || true
   fi
 
   if [[ "$has_kt" -eq 1 ]]; then
@@ -1479,8 +1516,12 @@ KT_WITNESS_REQUIRE_EXISTING_STATE=${KT_WITNESS_REQUIRE_EXISTING_STATE}"
       kt_body="${kt_body}
 KT_WITNESS_PEER_FLOOR_URLS=${KT_WITNESS_PEER_FLOOR_URLS}"
     fi
-    _write_atomic "$kt_env" 0640 "$kt_body"
-    chown 0:10001 "$kt_env" 2>/dev/null || true
+    if [[ -n "${KT_WITNESS_REQUIRE_PEER_FLOOR:-}" ]]; then
+      kt_body="${kt_body}
+KT_WITNESS_REQUIRE_PEER_FLOOR=${KT_WITNESS_REQUIRE_PEER_FLOOR}"
+    fi
+    _write_atomic "$kt_env" 0600 "$kt_body"
+    chown 0:0 "$kt_env" 2>/dev/null || true
   fi
 
   if [[ "$has_monarch" -eq 1 ]]; then
@@ -1795,7 +1836,7 @@ collect_live_role_keys() {
     while true; do
       local parsed_monarch="" seal_bin=""
       if seal_bin="$(_uki_seal_bin 2>/dev/null)"; then
-        parsed_monarch="$("$seal_bin" node-fetch-monarch-pubkey "$monarch_url" "${NODE_API_KEY:-}" 2>/dev/null || true)"
+        parsed_monarch="$(NODE_HTTP_BEARER_TOKEN="${NODE_API_KEY:-}" "$seal_bin" node-fetch-monarch-pubkey "$monarch_url" 2>/dev/null || true)"
       fi
       if [[ -n "$parsed_monarch" ]]; then
         NODE_MONARCH_R255_PUBKEY_HEX="$parsed_monarch"
@@ -1814,7 +1855,7 @@ post_node_attestation() {
   for attempt in 1 2 3 4 5; do
     payload="$(NODE_ATT_WRITE_REPORT_DATA="$NODE_REPORT_DATA_FILE" build_attestation_metadata "$NODE_HOSTNAME" "$NODE_ROLES" "$NODE_RSPAMD_ENABLED")" || return 1
     seal_bin="$(_uki_seal_bin)" || return 1
-    if printf '%s' "$payload" | "$seal_bin" node-http-post "$endpoint" "${NODE_API_KEY}" 20 >/dev/null; then
+    if printf '%s' "$payload" | NODE_HTTP_BEARER_TOKEN="${NODE_API_KEY}" "$seal_bin" node-http-post "$endpoint" 20 >/dev/null; then
       echo "elektrine-node-bootstrap: attestation accepted by ${endpoint}"
       return 0
     fi
@@ -1833,7 +1874,7 @@ post_node_heartbeat() {
   payload="$(build_heartbeat_payload "$NODE_ROLES" "$NODE_COMPUTED_ROLE_MASK_DIGEST")" || return 1
 
   seal_bin="$(_uki_seal_bin)" || return 1
-  printf '%s' "$payload" | "$seal_bin" node-http-post "$endpoint" "${NODE_API_KEY}" 15 >/dev/null
+  printf '%s' "$payload" | NODE_HTTP_BEARER_TOKEN="${NODE_API_KEY}" "$seal_bin" node-http-post "$endpoint" 15 >/dev/null
 }
 
 main() {
@@ -1844,8 +1885,8 @@ main() {
       umask 077
       mkdir -p "$NODE_RUN_DIR"
       if [[ "$NODE_RUN_DIR" == "/run/elektrine" ]] && command -v getent >/dev/null 2>&1 && getent group elektrine >/dev/null 2>&1; then
-        chown 10001:10001 "$NODE_RUN_DIR" 2>/dev/null || true
-        chmod 0770 "$NODE_RUN_DIR"
+        chown 0:10001 "$NODE_RUN_DIR" 2>/dev/null || true
+        chmod 1770 "$NODE_RUN_DIR"
       else
         chmod 0755 "$NODE_RUN_DIR"
       fi

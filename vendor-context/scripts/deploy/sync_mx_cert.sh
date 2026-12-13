@@ -16,13 +16,31 @@ CERT_FILE="${CERT_FILE:-${CERT_DIR}/${DOMAIN}.fullchain.pem}"
 KEY_FILE="${KEY_FILE:-${CERT_DIR}/${DOMAIN}.key.pem}"
 MTA_INBOUND_CONTAINER="${MTA_INBOUND_CONTAINER:-elektrine-mta-mx-mta-inbound-1}"
 
+host_re='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$'
+if [[ ! "$DOMAIN" =~ $host_re ]]; then
+  echo "error: invalid DOMAIN: $DOMAIN" >&2
+  exit 1
+fi
+if [[ ! "$SOURCE_HOST" =~ $host_re ]]; then
+  echo "error: invalid SOURCE_HOST: $SOURCE_HOST" >&2
+  exit 1
+fi
+if [[ ! "$SOURCE_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( SOURCE_PORT > 65535 )); then
+  echo "error: invalid SOURCE_PORT: $SOURCE_PORT" >&2
+  exit 1
+fi
+
 log_msg() {
   printf '%s\n' "$*"
   logger -t elektrine-cert-sync "$*" 2>/dev/null || true
 }
 
-if [[ ! -r "$KEY_FILE" ]]; then
-  echo "error: missing local private key: $KEY_FILE" >&2
+if [[ ! -r "$KEY_FILE" || -L "$KEY_FILE" ]]; then
+  echo "error: missing or symlink local private key: $KEY_FILE" >&2
+  exit 1
+fi
+if [[ -L "$CERT_FILE" ]]; then
+  echo "error: refusing symlink CERT_FILE: $CERT_FILE" >&2
   exit 1
 fi
 
@@ -31,11 +49,18 @@ chmod 700 "$tmpdir"
 trap 'rm -rf "$tmpdir"' EXIT
 
 raw_chain="$tmpdir/raw.pem"
-if ! openssl s_client \
-  -connect "${SOURCE_HOST}:${SOURCE_PORT}" \
-  -servername "${SOURCE_HOST}" \
-  -verify_return_error \
-  -showcerts </dev/null 2>/dev/null \
+sclient_cmd=(
+  openssl s_client
+  -connect "${SOURCE_HOST}:${SOURCE_PORT}"
+  -servername "${SOURCE_HOST}"
+  -verify_hostname "${SOURCE_HOST}"
+  -verify_return_error
+  -showcerts
+)
+if command -v timeout >/dev/null 2>&1; then
+  sclient_cmd=(timeout 20 "${sclient_cmd[@]}")
+fi
+if ! "${sclient_cmd[@]}" </dev/null 2>/dev/null \
   | awk '/-----BEGIN CERTIFICATE-----/{p=1} p{print} /-----END CERTIFICATE-----/{p=0}' >"$raw_chain"; then
   echo "error: failed to fetch verified TLS chain from ${SOURCE_HOST}:${SOURCE_PORT}" >&2
   exit 1
@@ -60,13 +85,14 @@ for i in $(seq 2 "$cert_count"); do
   cat "$(printf '%s/cert-%02d.pem' "$tmpdir" "$i")" >>"$chain"
 done
 
-if ! openssl verify -untrusted "$chain" "$leaf" >/dev/null 2>&1; then
-  echo "error: fetched certificate chain failed CA verification" >&2
+if ! openssl verify -verify_hostname "${SOURCE_HOST}" -untrusted "$chain" "$leaf" >/dev/null 2>&1; then
+  echo "error: fetched certificate chain failed CA/hostname verification" >&2
   exit 1
 fi
 
 san_text="$(openssl x509 -in "$leaf" -noout -ext subjectAltName 2>/dev/null || true)"
-if ! grep -Fq "DNS:*.${DOMAIN}" <<<"$san_text"; then
+domain_escaped="${DOMAIN//./\\.}"
+if ! grep -Eq "(^|, |[[:space:]])DNS:\\*\\.${domain_escaped}(,|[[:space:]]|$)" <<<"$san_text"; then
   echo "error: fetched leaf cert SAN does not cover DNS:*.${DOMAIN}" >&2
   exit 1
 fi
@@ -95,10 +121,11 @@ if [[ -f "$CERT_FILE" ]]; then
   installed_group="$(stat -c %g "$CERT_FILE" 2>/dev/null || echo root)"
 fi
 
-cat "$leaf" "$chain" >"$tmpdir/fullchain.new.pem"
-chmod 0644 "$tmpdir/fullchain.new.pem"
-chown "root:${installed_group}" "$tmpdir/fullchain.new.pem" 2>/dev/null || true
-mv -f "$tmpdir/fullchain.new.pem" "$CERT_FILE"
+stage_out="$(mktemp "${CERT_DIR}/.fullchain.new.XXXXXX")"
+cat "$leaf" "$chain" >"$stage_out"
+chmod 0644 "$stage_out"
+chown "root:${installed_group}" "$stage_out" 2>/dev/null || true
+mv -f "$stage_out" "$CERT_FILE"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet elektrine-mta-inbound.service 2>/dev/null; then
   systemctl restart elektrine-mta-inbound.service

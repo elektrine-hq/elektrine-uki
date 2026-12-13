@@ -10,6 +10,7 @@ from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 UKI_DIR = SCRIPTS_DIR.parent
+REPO_ROOT = UKI_DIR.parent.parent
 MOUNT_SCRIPT = SCRIPTS_DIR / "elektrine-uki-mount-data.sh"
 MOUNT_SERVICE = SCRIPTS_DIR / "elektrine-uki-mount-data.service"
 BUILD_ROOTFS = UKI_DIR / "build-rootfs.sh"
@@ -672,6 +673,9 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "lockdown=confidentiality",
             "module.sig_enforce=1",
             "systemd.debug_shell=0",
+            "systemd.import_credentials=no",
+            "systemd.gpt_auto=0",
+            "efi=noruntime",
             "init_on_alloc=1",
             "slab_nomerge",
             "oops=panic panic=10",
@@ -692,7 +696,18 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "debug-shell.service",
             "emergency.service",
             "rescue.service",
+            "systemd-firstboot.service",
+            "swap.target",
             "getty@.service",
+            "systemd-debug-generator",
+            "systemd-gpt-auto-generator",
+            "systemd-import-generator",
+            "systemd-run-generator",
+            "systemd-ssh-generator",
+            "install qemu_fw_cfg /bin/false",
+            "install virtiofs /bin/false",
+            "install f2fs /bin/false",
+            "squashfs|overlayfs|nls",
             "usermod -s /usr/sbin/nologin root",
             "passwd -l root",
             '"${ROOTFS}/usr/bin/su"',
@@ -1026,26 +1041,57 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             self.assertIn("PrivateDevices=true", window, msg=f"{unit_marker} missing PrivateDevices=true")
             self.assertIn("DevicePolicy=closed", window, msg=f"{unit_marker} missing DevicePolicy=closed")
 
-        # Bounded NTS sync must run before critical daemons.
+        # Fail-closed NTS sync must run before and be required by critical daemons.
         self.assertIn("bindcmdaddress /run/chrony/chronyd.sock", src)
-        self.assertIn("ExecStart=-/usr/bin/chronyc waitsync 15 0.5 0.0 1", src)
+        self.assertIn("ExecStart=/usr/bin/chronyc waitsync 0 0.5 0.0 1", src)
+        self.assertIn("TimeoutStartSec=0", src)
+        self.assertNotIn("ExecStart=-/usr/bin/chronyc waitsync", src)
         for daemon_marker in (
             "Description=Elektrine MTA Outbound Daemon",
             "Description=Elektrine MTA Inbound Daemon",
+            "Description=Elektrine Monarch RAM Oracle",
             "Description=Elektrine Key Transparency Witness",
             "Description=Elektrine Confidential SEV-SNP Edge Daemon",
             "Description=Elektrine Dedicated Node Role-Mask Verifier",
+            "Description=Elektrine Grid Authoritative DNSSEC Mirror",
+            "caddy.service.d/10-elektrine-edge.conf",
+            "elektrine-maid-agent.service.d/10-condition.conf",
+            "elektrine-maid-agent.service.d/20-node.conf",
         ):
             idx = src.find(daemon_marker)
             self.assertNotEqual(idx, -1, msg=f"missing {daemon_marker}")
             window = src[idx : idx + 600]
             self.assertIn("elektrine-nts-sync.service", window, msg=f"{daemon_marker} missing NTS sync ordering")
+            self.assertIn(
+                "Requires=elektrine-nts-sync.service",
+                window,
+                msg=f"{daemon_marker} must fail-closed require elektrine-nts-sync.service",
+            )
 
-        # Zero-ext4 mode strips and blacklists ext4/isofs kernel modules.
+        # DHCPv6 DNS must also be disabled (matching DHCPv4 and IPv6AcceptRA) and snapshot mirror uses HTTPS.
+        self.assertIn("[DHCPv6]\nUseDNS=no", src)
+        self.assertIn("https://snapshot.debian.org/archive/debian/", src)
+
+        # Maid agent systemd unit isolates sibling service secrets from UID 0.
+        maid_unit = (REPO_ROOT / "scripts/maid/elektrine-maid-agent.service").read_text(encoding="utf-8")
+        self.assertIn("ProtectSystem=strict", maid_unit)
+        self.assertIn("LimitCORE=0", maid_unit)
+        self.assertIn("InaccessiblePaths=", maid_unit)
+        for secret_path in (
+            "-/opt/elektrine-mta",
+            "-/opt/elektrine-monarch",
+            "-/opt/elektrine/certs",
+            "-/run/elektrine-wg",
+            "-/run/elektrine-uki-mount.status",
+        ):
+            self.assertIn(secret_path, maid_unit)
+
+        # Zero-ext4 is now default across all profiles and strips/blacklists ext4/isofs kernel modules.
         self.assertIn('install ext4 /bin/false', src)
         self.assertIn('install isofs /bin/false', src)
         self.assertIn('"${MOD_ROOT}/fs/ext4"', src)
         self.assertIn('"${MOD_ROOT}/fs/isofs"', src)
+        self.assertIn("vpsbg_measured_releases.json", src)
 
     def test_cmdline_forbid_ext4_and_kt_min_tree_size_and_forbid_legacy_bootstrap(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1055,6 +1101,8 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
 
             res = run_bash(
                 f'source "{MOUNT_SCRIPT}"\n'
+                "UKI_FORBID_EXT4_DATA=0\n"
+                "UKI_FORBID_LEGACY_DISK_BOOTSTRAP=0\n"
                 f'UKI_CMDLINE_FILE="{cmdline}"\n'
                 "resolve_forbid_ext4_policy\n"
                 'printf "ext4=%s legacy=%s\\n" "$UKI_FORBID_EXT4_DATA" "$UKI_FORBID_LEGACY_DISK_BOOTSTRAP"\n'
@@ -1066,6 +1114,8 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             cmdline.write_text("console=ttyS0 elektrine.bootstrap_nonce=abc12345\n", encoding="utf-8")
             res2 = run_bash(
                 f'source "{MOUNT_SCRIPT}"\n'
+                "UKI_FORBID_EXT4_DATA=0\n"
+                "UKI_FORBID_LEGACY_DISK_BOOTSTRAP=0\n"
                 f'UKI_CMDLINE_FILE="{cmdline}"\n'
                 "resolve_forbid_ext4_policy\n"
                 'printf "ext4=%s legacy=%s\\n" "$UKI_FORBID_EXT4_DATA" "$UKI_FORBID_LEGACY_DISK_BOOTSTRAP"\n'
@@ -1082,6 +1132,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
                         "KT_WITNESS_MIN_TREE_SIZE=elektrine.com/kt/v1=120;elektrine.com/kt/v2=45",
                         "KT_WITNESS_REQUIRE_EXISTING_STATE=1",
                         "KT_WITNESS_PEER_FLOOR_URLS=http://100.127.250.2:8090/pubkey,https://elektrine.com/kt",
+                        "KT_WITNESS_REQUIRE_PEER_FLOOR=1",
                     ]
                 )
                 + "\n",
@@ -1097,6 +1148,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
                 "KT_WITNESS_MIN_TREE_SIZE=elektrine.com/kt/v1=120;elektrine.com/kt/v2=45",
                 out_text,
             )
+            self.assertIn("KT_WITNESS_REQUIRE_PEER_FLOOR=1", out_text)
 
             # Malicious semicolon command in KT_WITNESS_MIN_TREE_SIZE must be rejected.
             bad_env = root / "kt-bad.env"
@@ -1131,8 +1183,8 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
 
     def test_universal_uki_cidr_ech_and_dynamic_mx_tls_resolution(self) -> None:
         src = BUILD_ROOTFS.read_text(encoding="utf-8")
-        # Dedicated maid-node firewall exists and blocks TCP 25 without MX IP rules.
-        self.assertIn('elif [[ "$PROFILE" == "maid-node" ]]; then', src)
+        # Dedicated maid firewall exists and blocks TCP 25 without MX IP rules.
+        self.assertIn('elif [[ "$PROFILE" == "maid" ]]; then', src)
         self.assertIn("/usr/local/sbin/elektrine-mx-firewall-sets", src)
         self.assertIn("set kt_witness_allow_v4 { type ipv4_addr; flags interval; }", src)
         self.assertIn("set smtp_exempt_v4 { type ipv4_addr; flags interval; }", src)
@@ -1220,6 +1272,87 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             self.assertEqual(
                 os.readlink(ram / "run/elektrine/mx-tls/privkey.pem"),
                 "/opt/elektrine/certs/custom.example.key.pem",
+            )
+
+    def test_raw_vault_bootstrap_uses_raw_meta_node_id_and_ram_only_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ram = root / "ram"
+            net_out = root / "net"
+            ram.mkdir()
+            net_out.mkdir()
+            pubkey = root / "bootstrap.pub"
+            pubkey.write_text("263252ff52c0e351bf0c0750ee0a4aeb859e2b52190baca128fbb73fed244199\n", encoding="utf-8")
+            raw_dev = root / "raw-vault.img"
+            raw_dev.write_bytes(b"ELKRAW01" + b"\x00" * 128)
+            recorded_args = root / "bootstrap-args.txt"
+
+            fake_seal = root / "uki-seal"
+            fake_seal.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'cmd="$1"; shift\n'
+                'case "$cmd" in\n'
+                "  raw-probe) exit 0 ;;\n"
+                '  raw-meta-get) echo "nl-edge-01" ;;\n'
+                "  raw-unseal) exit 1 ;;\n"
+                "  raw-write-vault) exit 0 ;;\n"
+                "  raw-meta-set) exit 0 ;;\n"
+                "  bootstrap-listen)\n"
+                f'    printf "%s\\n" "$@" > "{recorded_args}"\n'
+                '    dst=""; vault=""\n'
+                '    while [[ $# -gt 0 ]]; do case "$1" in --dest-dir) dst="$2"; shift 2;; --out-vault) vault="$2"; shift 2;; *) shift;; esac; done\n'
+                '    mkdir -p "$dst/etc/elektrine-edge"\n'
+                '    printf "EDGE_SITE_NAME=nl-edge-01\\nEDGE_SITE_TOKEN=tok_raw_boot\\n" > "$dst/etc/elektrine-edge/env"\n'
+                '    printf "sealed-raw" > "$vault"\n'
+                "    exit 0 ;;\n"
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_seal.chmod(0o755)
+            status = root / "status.txt"
+            status.write_text("", encoding="utf-8")
+
+            # Raw vault unseal failure -> attested bootstrap must bind node_id from raw-meta-get (UKI_BOOTSTRAP_NODE_ID).
+            res = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                "is_sev_guest_present() { return 0; }\n"
+                "UKI_BOOTSTRAP_SKIP_NET=1\n"
+                f'RAW_VAULT_DEV="{raw_dev}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram}"\n'
+                f'SYSTEMD_NET_OUT_DIR="{net_out}"\n'
+                f'UKI_SEAL_BIN="{fake_seal}"\n'
+                f'UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
+                f'load_from_raw_vault_device "{status}"\n'
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("--node-id\nnl-edge-01\n", recorded_args.read_text(encoding="utf-8"))
+            self.assertIn("secrets_vault=attested-ram-bootstrapped-and-sealed-raw", status.read_text(encoding="utf-8"))
+
+            # Zero-disk pure-RAM fallback when forbid_ext4=1 and no raw vault device exists.
+            ram2 = root / "ram2"
+            ram2.mkdir()
+            status2 = root / "status2.txt"
+            status2.write_text("", encoding="utf-8")
+            cmdline = root / "cmdline"
+            cmdline.write_text("console=ttyS0 elektrine.node_id=ca-edge-01\n", encoding="utf-8")
+            res2 = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                "is_sev_guest_present() { return 0; }\n"
+                "UKI_BOOTSTRAP_SKIP_NET=1\n"
+                f'ELEKTRINE_RAM_ROOT="{ram2}"\n'
+                f'UKI_SEAL_BIN="{fake_seal}"\n'
+                f'UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline}"\n'
+                f'run_ram_only_attested_bootstrap "{status2}"\n'
+            )
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+            self.assertIn("--node-id\nca-edge-01\n", recorded_args.read_text(encoding="utf-8"))
+            self.assertIn("secrets_vault=attested-ram-bootstrapped-ephemeral (zero-disk)", status2.read_text(encoding="utf-8"))
+            self.assertEqual(
+                (ram2 / "etc/elektrine-edge/env").read_text(encoding="utf-8"),
+                "EDGE_SITE_NAME=nl-edge-01\nEDGE_SITE_TOKEN=tok_raw_boot\n",
             )
 
 

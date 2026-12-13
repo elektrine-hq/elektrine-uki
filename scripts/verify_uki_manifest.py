@@ -37,12 +37,29 @@ def main() -> int:
     assert manifest.get("raw_vault_supported") is True, manifest
     assert isinstance(manifest.get("forbid_ext4_data"), bool), manifest
     assert manifest.get("nts_time_sync") is True, manifest
+    assert manifest.get("no_unmeasured_credentials") is True, manifest
+    assert manifest.get("no_gpt_auto") is True, manifest
     if manifest.get("profile") == "node":
         assert manifest.get("forbid_ext4_data") is True, manifest
     assert manifest.get("lockdown") == "confidentiality", manifest
-    assert "lockdown=confidentiality" in manifest.get("cmdline", ""), manifest
-    assert "random.trust_bootloader=off" in manifest.get("cmdline", ""), manifest
-    assert "random.trust_cpu=on" in manifest.get("cmdline", ""), manifest
+    cmdline = manifest.get("cmdline", "")
+    assert "lockdown=confidentiality" in cmdline, manifest
+    assert "module.sig_enforce=1" in cmdline, manifest
+    assert "systemd.debug_shell=0" in cmdline, manifest
+    assert "systemd.import_credentials=no" in cmdline, manifest
+    assert "systemd.gpt_auto=0" in cmdline, manifest
+    assert "efi=noruntime" in cmdline, manifest
+    assert "random.trust_bootloader=off" in cmdline, manifest
+    assert "random.trust_cpu=on" in cmdline, manifest
+
+    import re
+
+    for snap_key in ("debian_snapshot", "builder_debian_snapshot"):
+        snap_val = manifest.get(snap_key)
+        if snap_val is not None:
+            assert isinstance(snap_val, str) and re.fullmatch(
+                r"[0-9]{8}T[0-9]{6}Z", snap_val
+            ), f"invalid {snap_key}: {snap_val!r}"
 
     pkgs = set(manifest.get("packages", []))
     assert pkgs, "manifest packages list must not be empty"

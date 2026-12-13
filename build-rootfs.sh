@@ -19,14 +19,22 @@ UKI_SEAL_BIN="${UKI_SEAL_BIN:-/usr/local/bin/uki-seal}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
 UKI_DEBIAN_SNAPSHOT="${UKI_DEBIAN_SNAPSHOT:-}"
 if [[ -n "$UKI_DEBIAN_SNAPSHOT" ]]; then
-  DEBIAN_MIRROR="${UKI_DEBIAN_MIRROR:-http://snapshot.debian.org/archive/debian/${UKI_DEBIAN_SNAPSHOT}}"
+  if [[ ! "$UKI_DEBIAN_SNAPSHOT" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+    echo "ERROR: invalid UKI_DEBIAN_SNAPSHOT (expected YYYYMMDDTHHMMSSZ): $UKI_DEBIAN_SNAPSHOT" >&2
+    exit 1
+  fi
+  DEBIAN_MIRROR="${UKI_DEBIAN_MIRROR:-https://snapshot.debian.org/archive/debian/${UKI_DEBIAN_SNAPSHOT}}"
 else
-  DEBIAN_MIRROR="${UKI_DEBIAN_MIRROR:-http://deb.debian.org/debian}"
+  DEBIAN_MIRROR="${UKI_DEBIAN_MIRROR:-https://deb.debian.org/debian}"
 fi
 UKI_BOOTSTRAP_PUBKEY="${UKI_BOOTSTRAP_PUBKEY:-}"
 UKI_BUILDER_DEBIAN_SNAPSHOT="${UKI_BUILDER_DEBIAN_SNAPSHOT:-}"
-UKI_VCPU_COUNT="${UKI_VCPU_COUNT:-2}"
-UKI_VCPU_TYPE="${UKI_VCPU_TYPE:-EPYC-v4}"
+if [[ -n "$UKI_BUILDER_DEBIAN_SNAPSHOT" && ! "$UKI_BUILDER_DEBIAN_SNAPSHOT" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+  echo "ERROR: invalid UKI_BUILDER_DEBIAN_SNAPSHOT (expected YYYYMMDDTHHMMSSZ): $UKI_BUILDER_DEBIAN_SNAPSHOT" >&2
+  exit 1
+fi
+UKI_VCPU_COUNT="${UKI_VCPU_COUNT:-1}"
+UKI_VCPU_TYPE="${UKI_VCPU_TYPE:-EPYC-Milan}"
 UKI_OVMF_SHA256="${UKI_OVMF_SHA256:-}"
 UKI_MTA_TREE_SHA="${UKI_MTA_TREE_SHA:-baked}"
 UKI_MAID_TREE_SHA="${UKI_MAID_TREE_SHA:-baked}"
@@ -53,19 +61,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
-  mx|maid-node|edge|node) ;;
+  mx|maid|edge|node) ;;
   *)
-    echo "Unsupported profile: $PROFILE (expected mx, maid-node, edge, or node)" >&2
+    echo "Unsupported profile: $PROFILE (expected mx, maid, edge, or node)" >&2
     exit 1
     ;;
 esac
 
 if [[ -z "$UKI_FORBID_EXT4_DATA" ]]; then
-  if [[ "$PROFILE" == "node" ]]; then
-    UKI_FORBID_EXT4_DATA="1"
-  else
-    UKI_FORBID_EXT4_DATA="0"
-  fi
+  # Zero-ext4 by default across all profiles: hosts store hardware-sealed vaults
+  # on ELKRAW01 raw block devices or bootstrap purely into RAM, avoiding Ring-0
+  # kernel mounting of untrusted host ext4/isofs filesystems.
+  UKI_FORBID_EXT4_DATA="1"
 fi
 if [[ "$PROFILE" == "node" ]]; then
   # Dedicated Compute `node` UKIs bootstrap purely from measured cmdline / ELKRAW01
@@ -153,7 +160,7 @@ if ! mmdebstrap \
     rm -rf "$ROOTFS"
     mkdir -p "$ROOTFS"
     UKI_DEBIAN_SNAPSHOT=""
-    DEBIAN_MIRROR="http://deb.debian.org/debian"
+    DEBIAN_MIRROR="https://deb.debian.org/debian"
     mmdebstrap \
       --mode=root \
       --variant=minbase \
@@ -379,7 +386,7 @@ for envf in "${ELEKTRINE_MTA_ENV:-/opt/elektrine-mta/mta.env}" "${ELEKTRINE_KT_E
 done
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-mx-firewall-sets"
-elif [[ "$PROFILE" == "maid-node" ]]; then
+elif [[ "$PROFILE" == "maid" ]]; then
   cat > "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft" <<'EOF'
 # Elektrine Maid WireGuard exit-node public interface guard (universal sealed measured UKI).
 table inet elektrine_guard {
@@ -486,15 +493,18 @@ chmod 0644 "${ROOTFS}/etc/systemd/system/chrony.service.d/10-elektrine-ram.conf"
 
 cat > "${ROOTFS}/etc/systemd/system/elektrine-nts-sync.service" <<'EOF'
 [Unit]
-Description=Wait briefly for NTS-authenticated chrony clock sync
+Description=Require NTS-authenticated chrony clock sync before security-critical daemons
 After=network-online.target chrony.service
-Wants=network-online.target chrony.service
+Wants=network-online.target
+Requires=chrony.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Wait up to 15s for chronyd to synchronize against >=2 NTS sources (non-fatal on transient WAN lag).
-ExecStart=-/usr/bin/chronyc waitsync 15 0.5 0.0 1
+TimeoutStartSec=0
+# Fail closed until chronyd authenticates >=2 NTS sources (waits indefinitely across transient WAN blips
+# so a hostile hypervisor blocking NTS cannot start critical daemons on a forged virtual RTC).
+ExecStart=/usr/bin/chronyc waitsync 0 0.5 0.0 1
 LimitCORE=0
 PrivateTmp=true
 ProtectHome=true
@@ -518,6 +528,9 @@ KeepConfiguration=static
 [DHCPv4]
 UseDNS=no
 
+[DHCPv6]
+UseDNS=no
+
 [IPv6AcceptRA]
 UseDNS=no
 EOF
@@ -536,7 +549,7 @@ EOF
   chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-forbid-ext4.conf"
 
   cat > "${ROOTFS}/etc/modprobe.d/91-elektrine-no-untrusted-fs.conf" <<'EOF'
-# Zero-ext4 Measured Boot UKI: block Ring-0 kernel mounting of untrusted host block filesystems.
+# Zero-ext4 Measured Boot UKI: block Ring-0 kernel mounting of untrusted host block/network filesystems.
 install ext4 /bin/false
 install isofs /bin/false
 install udf /bin/false
@@ -545,9 +558,42 @@ install fat /bin/false
 install msdos /bin/false
 install exfat /bin/false
 install ntfs3 /bin/false
+install f2fs /bin/false
+install jfs /bin/false
+install erofs /bin/false
+install bcachefs /bin/false
+install btrfs /bin/false
+install xfs /bin/false
+install nilfs2 /bin/false
+install reiserfs /bin/false
+install minix /bin/false
+install zonefs /bin/false
+install hfs /bin/false
+install hfsplus /bin/false
+install cramfs /bin/false
+install freevxfs /bin/false
+install jffs2 /bin/false
+install nfs /bin/false
+install nfsv3 /bin/false
+install nfsv4 /bin/false
+install cifs /bin/false
+install smb3 /bin/false
+install ceph /bin/false
 EOF
   chmod 0644 "${ROOTFS}/etc/modprobe.d/91-elektrine-no-untrusted-fs.conf"
 fi
+
+cat > "${ROOTFS}/etc/modprobe.d/92-elektrine-no-host-channels.conf" <<'EOF'
+# Block unmeasured hypervisor-to-guest firmware/filesystem channels (QEMU fw_cfg, virtiofs, 9p, FUSE).
+install qemu_fw_cfg /bin/false
+install virtiofs /bin/false
+install 9p /bin/false
+install 9pnet /bin/false
+install 9pnet_virtio /bin/false
+install fuse /bin/false
+install cuse /bin/false
+EOF
+chmod 0644 "${ROOTFS}/etc/modprobe.d/92-elektrine-no-host-channels.conf"
 install -m 0644 "${REPO_SRC}/deploy/host/etc/systemd/system/elektrine-firewall.service" "${ROOTFS}/etc/systemd/system/elektrine-firewall.service"
 install -d -m 0755 "${ROOTFS}/etc/systemd/system/elektrine-firewall.service.d"
 if [[ "$PROFILE" == "mx" ]]; then
@@ -571,7 +617,8 @@ install -m 0644 "${REPO_SRC}/scripts/maid/elektrine-maid-agent.service" "${ROOTF
 cat > "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/10-condition.conf" <<'EOF'
 [Unit]
 ConditionPathExists=/etc/elektrine-maid-agent.env
-After=elektrine-uki-mount-data.service
+After=elektrine-uki-mount-data.service elektrine-nts-sync.service
+Requires=elektrine-nts-sync.service
 
 [Service]
 Environment=RAM_ONLY=true
@@ -641,9 +688,9 @@ EOF
   chmod 0644 "${ROOTFS}/etc/rspamd/override.d/options.inc"
 
   cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-mta.conf" <<'EOF'
-d /run/elektrine 0770 10001 10001 -
-d /run/elektrine/caddy 0750 10001 10001 -
-d /run/elektrine/tls 0750 10001 10001 -
+d /run/elektrine 1770 0 10001 -
+d /run/elektrine/caddy 0750 0 10001 -
+d /run/elektrine/tls 0750 0 10001 -
 d /run/rspamd 0755 _rspamd _rspamd -
 d /var/lib/rspamd 0750 _rspamd elektrine -
 d /var/log/rspamd 0750 _rspamd elektrine -
@@ -669,8 +716,8 @@ Group=elektrine
 SupplementaryGroups=_rspamd
 RuntimeDirectory=rspamd
 ExecStartPre=+/bin/mkdir -p /run/elektrine /var/lib/rspamd /var/log/rspamd
-ExecStartPre=+/bin/chown 10001:10001 /run/elektrine
-ExecStartPre=+/bin/chmod 0770 /run/elektrine
+ExecStartPre=+/bin/chown 0:10001 /run/elektrine
+ExecStartPre=+/bin/chmod 1770 /run/elektrine
 ExecStartPre=+/bin/chown -R _rspamd:elektrine /var/lib/rspamd /var/log/rspamd
 ExecStart=/usr/bin/rspamd -f -c /etc/rspamd/rspamd.conf
 ExecReload=/bin/kill -HUP $MAINPID
@@ -695,7 +742,8 @@ EOF
 Description=Elektrine MTA Outbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
 After=network-online.target systemd-resolved.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-nts-sync.service
-Wants=network-online.target systemd-resolved.service systemd-sysctl.service elektrine-rspamd.service elektrine-nts-sync.service
+Wants=network-online.target systemd-resolved.service systemd-sysctl.service elektrine-rspamd.service
+Requires=elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -703,10 +751,10 @@ Type=simple
 Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
 Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
 Environment=ELEKTRINE_DKIM_SELECTOR=default
+EnvironmentFile=/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
-EnvironmentFile=/opt/elektrine-mta/mta.env
 ExecStart=/usr/local/bin/mta-outbound
 Restart=always
 RestartSec=2
@@ -735,7 +783,8 @@ Description=Elektrine MTA Inbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
 ConditionPathExists=/run/elektrine/mx-tls/fullchain.pem
 After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service elektrine-nts-sync.service
-Wants=network-online.target elektrine-rspamd.service elektrine-mta-outbound.service elektrine-nts-sync.service
+Wants=network-online.target elektrine-rspamd.service elektrine-mta-outbound.service
+Requires=elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -746,8 +795,8 @@ Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
 Environment=ELEKTRINE_TLS_CERT=/run/elektrine/mx-tls/fullchain.pem
 Environment=ELEKTRINE_TLS_KEY=/run/elektrine/mx-tls/privkey.pem
 Environment=ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock
-Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 EnvironmentFile=/opt/elektrine-mta/mta.env
+Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 ExecStart=/usr/local/bin/mta-inbound
 Restart=always
 RestartSec=2
@@ -774,19 +823,20 @@ EOF
 [Unit]
 Description=Elektrine Monarch RAM Oracle
 ConditionPathExists=/opt/elektrine-monarch/monarch.env
-After=network-online.target systemd-sysctl.service elektrine-uki-mount-data.service
+After=network-online.target systemd-sysctl.service elektrine-uki-mount-data.service elektrine-nts-sync.service
 Wants=network-online.target systemd-sysctl.service
+Requires=elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-Environment=ELEKTRINE_ORACLE_ONLY=1
-Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
-Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1
-Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
+Environment=ELEKTRINE_ORACLE_ONLY=1
+Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
+Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1
+Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 ExecStart=/usr/local/bin/monarch daemon
 Restart=always
 RestartSec=3
@@ -816,7 +866,8 @@ EOF
 Description=Elektrine Key Transparency Witness
 ConditionPathExists=/etc/elektrine-kt-witness.env
 After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
-Wants=network-online.target elektrine-nts-sync.service
+Wants=network-online.target
+Requires=elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1210,7 +1261,8 @@ EOF
 [Unit]
 Description=Elektrine Confidential SEV-SNP Edge Daemon
 After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service caddy.service elektrine-nts-sync.service
-Wants=network-online.target caddy.service elektrine-nts-sync.service
+Wants=network-online.target caddy.service
+Requires=elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1225,10 +1277,10 @@ Environment=EDGE_SNI_LISTEN_ADDR=[::]:443
 Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443
 Environment=EDGE_MASQUE_LISTEN_ADDR=[::]:8444
 Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64
-Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
-Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
 EnvironmentFile=-/run/elektrine/role-env/edge.env
 EnvironmentFile=-/etc/elektrine-edge/env
+Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
+Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
 Environment=EDGE_PRODUCTION=1
 Environment=EDGE_REQUIRE_SIGNED_CONFIG=true
 ExecStartPre=+/bin/sh -c 'if [ -c /dev/sev-guest ]; then chgrp elektrine /dev/sev-guest && chmod 0660 /dev/sev-guest; fi'
@@ -1259,7 +1311,8 @@ EOF
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/caddy.service.d"
   cat > "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf" <<'EOF'
 [Unit]
-After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service
+After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service elektrine-nts-sync.service
+Requires=elektrine-nts-sync.service
 
 [Service]
 SupplementaryGroups=elektrine
@@ -1389,7 +1442,7 @@ else
   /usr/local/bin/uki-seal seal --domain caddy-cache --src-dir "$stage_dir" --out "$tmp_vault"
   mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
   mounted_data=1
-  if mv -f "$tmp_vault" "${mnt_dir}/elektrine-caddy-cache.bin"; then
+  if [[ ! -L "${mnt_dir}/elektrine-caddy-cache.bin" && ! -d "${mnt_dir}/elektrine-caddy-cache.bin" ]] && mv -T -f "$tmp_vault" "${mnt_dir}/elektrine-caddy-cache.bin"; then
     chmod 0600 "${mnt_dir}/elektrine-caddy-cache.bin" || true
     sync || true
     printf '%s\n' "$digest" > "$stamp"
@@ -1427,19 +1480,20 @@ EOF
 [Unit]
 Description=Elektrine Monarch RAM Oracle
 ConditionPathExists=/opt/elektrine-monarch/monarch.env
-After=network-online.target systemd-sysctl.service elektrine-uki-mount-data.service
+After=network-online.target systemd-sysctl.service elektrine-uki-mount-data.service elektrine-nts-sync.service
 Wants=network-online.target systemd-sysctl.service
+Requires=elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-Environment=ELEKTRINE_ORACLE_ONLY=1
-Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
-Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1
-Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
+Environment=ELEKTRINE_ORACLE_ONLY=1
+Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
+Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1
+Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 ExecStart=/usr/local/bin/monarch daemon
 Restart=always
 RestartSec=3
@@ -1469,7 +1523,8 @@ EOF
 Description=Elektrine Key Transparency Witness (AMD SEV-SNP Measured Boot UKI)
 ConditionPathExists=/etc/elektrine-kt-witness.env
 After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
-Wants=network-online.target elektrine-nts-sync.service
+Wants=network-online.target
+Requires=elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1606,10 +1661,10 @@ EOF
     chmod 0644 "${ROOTFS}/etc/nftables.d/elektrine-mx-guard.nft"
 
     cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-node.conf" <<'EOF'
-d /run/elektrine 0770 10001 10001 -
-d /run/elektrine/caddy 0750 10001 10001 -
-d /run/elektrine/caddy-control 0750 10001 10001 -
-d /run/elektrine/tls 0750 10001 10001 -
+d /run/elektrine 1770 0 10001 -
+d /run/elektrine/caddy 0750 0 10001 -
+d /run/elektrine/caddy-control 0750 0 10001 -
+d /run/elektrine/tls 0750 0 10001 -
 d /run/rspamd 0755 _rspamd _rspamd -
 d /run/caddy 0700 caddy caddy -
 d /run/caddy-control 0700 caddy caddy -
@@ -1687,8 +1742,8 @@ Group=elektrine
 SupplementaryGroups=_rspamd
 RuntimeDirectory=rspamd
 ExecStartPre=+/bin/mkdir -p /run/elektrine /var/lib/rspamd /var/log/rspamd
-ExecStartPre=+/bin/chown 10001:10001 /run/elektrine
-ExecStartPre=+/bin/chmod 0770 /run/elektrine
+ExecStartPre=+/bin/chown 0:10001 /run/elektrine
+ExecStartPre=+/bin/chmod 1770 /run/elektrine
 ExecStartPre=+/bin/chown -R _rspamd:elektrine /var/lib/rspamd /var/log/rspamd
 ExecStart=/usr/bin/rspamd -f -c /etc/rspamd/rspamd.conf
 ExecReload=/bin/kill -HUP $MAINPID
@@ -1713,7 +1768,8 @@ EOF
 Description=Elektrine MTA Outbound Daemon (Dedicated Node mta_relay role)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
 After=network-online.target systemd-resolved.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-nts-sync.service
-Wants=network-online.target systemd-resolved.service systemd-sysctl.service elektrine-nts-sync.service
+Wants=network-online.target systemd-resolved.service systemd-sysctl.service
+Requires=elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1722,11 +1778,11 @@ Environment=ELEKTRINE_MX_ROLE=dedicated
 Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
 Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
 Environment=ELEKTRINE_DKIM_SELECTOR=default
+EnvironmentFile=-/run/elektrine/role-env/mta.env
+EnvironmentFile=-/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
-EnvironmentFile=-/run/elektrine/role-env/mta.env
-EnvironmentFile=-/opt/elektrine-mta/mta.env
 ExecStart=/usr/local/bin/mta-outbound
 Restart=always
 RestartSec=2
@@ -1754,7 +1810,8 @@ EOF
 Description=Elektrine MTA Inbound Daemon (Dedicated Node mta_relay role)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
 After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-rspamd.service elektrine-mta-outbound.service elektrine-nts-sync.service
-Wants=network-online.target elektrine-mta-outbound.service elektrine-nts-sync.service
+Wants=network-online.target elektrine-mta-outbound.service
+Requires=elektrine-nts-sync.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1763,9 +1820,9 @@ Environment=ELEKTRINE_MX_ROLE=dedicated
 Environment=ELEKTRINE_SMTP_LISTEN_V4=0.0.0.0:25
 Environment=ELEKTRINE_SMTP_LISTEN_V6=[::]:25
 Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
-Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 EnvironmentFile=-/run/elektrine/role-env/mta.env
 EnvironmentFile=-/opt/elektrine-mta/mta.env
+Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 ExecStart=/usr/local/bin/mta-inbound
 Restart=always
 RestartSec=2
@@ -1807,13 +1864,15 @@ EOF
 [Unit]
 ConditionPathExists=
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
+After=elektrine-uki-mount-data.service elektrine-nts-sync.service
+Requires=elektrine-nts-sync.service
 
 [Service]
-Environment=RAM_ONLY=true
-Environment=CREDENTIALS_FILE=/etc/elektrine-maid-credentials.env
 EnvironmentFile=
 EnvironmentFile=-/run/elektrine/role-env/maid.env
 EnvironmentFile=-/etc/elektrine-maid-agent.env
+Environment=RAM_ONLY=true
+Environment=CREDENTIALS_FILE=/etc/elektrine-maid-credentials.env
 EOF
 
     cat > "${ROOTFS}/etc/systemd/system/elektrine-monarch.service.d/20-node.conf" <<'EOF'
@@ -1839,14 +1898,17 @@ EOF
 [Unit]
 Description=Elektrine Grid Authoritative DNSSEC Mirror (RAM-only UKI)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target elektrine-node-bootstrap.service
+After=network-online.target elektrine-node-bootstrap.service elektrine-nts-sync.service
 Wants=network-online.target
+Requires=elektrine-nts-sync.service
 
 [Service]
 Type=simple
 User=10001
 Group=10001
 EnvironmentFile=-/run/elektrine/role-env/dns-mirror.env
+Environment=DNS_MIRROR_ED25519_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
+Environment=DNS_MIRROR_PRODUCTION=1
 ExecStart=/usr/local/bin/elektrine-dns-mirror
 Restart=always
 RestartSec=3s
@@ -1876,7 +1938,8 @@ EOF
 [Unit]
 Description=Elektrine Dedicated Node Role-Mask Verifier, Firewall, and SEV-SNP Attestor
 After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-firewall.service elektrine-nts-sync.service
-Wants=network-online.target elektrine-nts-sync.service
+Wants=network-online.target
+Requires=elektrine-nts-sync.service
 Before=elektrine-uki-boot-status.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
@@ -1999,7 +2062,7 @@ else
   /usr/local/bin/uki-seal seal --domain kt-witness-state --src-dir "$stage_dir" --out "$tmp_vault"
   mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
   mounted_data=1
-  if mv -f "$tmp_vault" "${mnt_dir}/elektrine-kt-witness-state.bin"; then
+  if [[ ! -L "${mnt_dir}/elektrine-kt-witness-state.bin" && ! -d "${mnt_dir}/elektrine-kt-witness-state.bin" ]] && mv -T -f "$tmp_vault" "${mnt_dir}/elektrine-kt-witness-state.bin"; then
     chmod 0600 "${mnt_dir}/elektrine-kt-witness-state.bin" || true
     sync || true
     printf '%s\n' "$digest" > "$stamp"
@@ -2097,7 +2160,7 @@ EOF
 chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-boot-status.service"
 ln -sf /etc/systemd/system/elektrine-uki-boot-status.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/elektrine-uki-boot-status.service"
 
-# Lock root and mask all interactive login, getty, debug, and rescue shells.
+# Lock root and mask all interactive login, getty, debug, rescue, firstboot, and swap units.
 chroot "$ROOTFS" /usr/sbin/usermod -s /usr/sbin/nologin root
 chroot "$ROOTFS" /usr/bin/passwd -l root
 for masked_unit in \
@@ -2109,8 +2172,29 @@ for masked_unit in \
   debug-shell.service \
   emergency.service \
   rescue.service \
+  systemd-firstboot.service \
+  swap.target \
   ctrl-alt-del.target; do
   ln -sf /dev/null "${ROOTFS}/etc/systemd/system/${masked_unit}"
+done
+
+# Strip untrusted systemd generators so an adversarial hypervisor cannot inject
+# units/drop-ins via unmeasured SMBIOS Type 11 / QEMU fw_cfg credentials
+# (systemd.extra-unit.*, systemd.unit-dropin.*), auto-mount/auto-swap host GPT
+# partitions, trigger hibernate resume, or expose vsock/UNIX SSH listeners.
+for gen in \
+  systemd-debug-generator \
+  systemd-gpt-auto-generator \
+  systemd-import-generator \
+  systemd-run-generator \
+  systemd-sysv-generator \
+  systemd-hibernate-resume-generator \
+  systemd-veritysetup-generator \
+  systemd-ssh-generator \
+  systemd-getty-generator; do
+  rm -f \
+    "${ROOTFS}/usr/lib/systemd/system-generators/${gen}" \
+    "${ROOTFS}/lib/systemd/system-generators/${gen}"
 done
 
 # Strip interactive login, privilege-escalation, getty, and remote-shell binaries
@@ -2179,7 +2263,11 @@ if [[ -d "$MOD_ROOT" ]]; then
     "${MOD_ROOT}/fs/btrfs" \
     "${MOD_ROOT}/fs/xfs" \
     "${MOD_ROOT}/fs/ocfs2" \
-    "${MOD_ROOT}/fs/gfs2"
+    "${MOD_ROOT}/fs/gfs2" \
+    "${MOD_ROOT}/fs/9p" \
+    "${MOD_ROOT}/fs/fuse" \
+    "${MOD_ROOT}/net/9p" \
+    "${MOD_ROOT}/drivers/firmware/qemu_fw_cfg"*
   if [[ "$UKI_FORBID_EXT4_DATA" == "1" ]]; then
     rm -rf \
       "${MOD_ROOT}/fs/ext4" \
@@ -2189,6 +2277,20 @@ if [[ -d "$MOD_ROOT" ]]; then
       "${MOD_ROOT}/fs/exfat" \
       "${MOD_ROOT}/fs/ntfs3" \
       "${MOD_ROOT}/drivers/cdrom"
+    # Allowlist only squashfs, overlayfs, and nls under kernel/fs so no other
+    # Ring-0 block or network filesystem driver (f2fs, jfs, erofs, bcachefs,
+    # nfs, etc.) can ever be autoloaded against untrusted host storage.
+    if [[ -d "${MOD_ROOT}/fs" ]]; then
+      shopt -s nullglob
+      for fs_entry in "${MOD_ROOT}/fs"/*; do
+        fs_name="$(basename "$fs_entry")"
+        case "$fs_name" in
+          squashfs|overlayfs|nls) ;;
+          *) rm -rf "$fs_entry" ;;
+        esac
+      done
+      shopt -u nullglob
+    fi
   fi
   chroot "$ROOTFS" depmod -a "$KVER"
 fi
@@ -2304,7 +2406,7 @@ cat > "${STAGE1}/init" <<'EOF'
 set -eu
 export PATH=/bin:/sbin
 
-mount -t proc proc /proc
+mount -t proc -o hidepid=2 proc /proc 2>/dev/null || mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 
@@ -2350,7 +2452,7 @@ exec switch_root /newroot /sbin/init
 EOF
 chmod 0755 "${STAGE1}/init"
 
-UKI_CMDLINE='console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0 net.ifnames=0 biosdevname=0 rdinit=/init lockdown=confidentiality module.sig_enforce=1 systemd.debug_shell=0 init_on_alloc=1 slab_nomerge oops=panic panic=10 random.trust_bootloader=off random.trust_cpu=on'
+UKI_CMDLINE='console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0 net.ifnames=0 biosdevname=0 rdinit=/init lockdown=confidentiality module.sig_enforce=1 systemd.debug_shell=0 systemd.import_credentials=no systemd.gpt_auto=0 efi=noruntime init_on_alloc=1 slab_nomerge oops=panic panic=10 random.trust_bootloader=off random.trust_cpu=on'
 printf '%s' "$UKI_CMDLINE" > "${WORK_DIR}/cmdline.txt"
 printf '%s' "$KVER" > "${WORK_DIR}/uname.txt"
 
@@ -2394,10 +2496,12 @@ python3 - <<'PY' \
   "$UKI_VCPU_TYPE" \
   "$UKI_OVMF_SHA256" \
   "${REPO_SRC}/apps/elektrine/priv/security/servury_measured_releases.json" \
+  "${REPO_SRC}/apps/elektrine/priv/security/vpsbg_measured_releases.json" \
   "$UKI_MTA_TREE_SHA" \
   "$UKI_MAID_TREE_SHA" \
   "$UKI_SUITE_TREE_SHA" \
   "$UKI_DIR_TREE_SHA" \
+  "$UKI_RSPAMD_SHA" \
   "$UKI_FORBID_EXT4_DATA"
 import hashlib, json, os, struct, sys
 
@@ -2418,20 +2522,22 @@ import hashlib, json, os, struct, sys
     vcpu_type,
     ovmf_sha256,
     servury_releases_path,
+    vpsbg_releases_path,
     mta_tree_sha,
     maid_tree_sha,
     suite_tree_sha,
     uki_tree_sha,
+    rspamd_tree_sha,
     forbid_ext4_data,
-) = sys.argv[1:22]
+) = sys.argv[1:24]
 
-def load_servury_releases(releases_path: str) -> dict:
+def load_provider_releases(releases_path: str) -> dict:
     if not os.path.isfile(releases_path):
         return {}
     with open(releases_path, "r", encoding="utf-8") as fh:
         return json.load(fh)
 
-def compute_servury_measurements(kernel_sha256_hex: str, cfg: dict) -> dict:
+def compute_provider_measurements(kernel_sha256_hex: str, cfg: dict) -> dict:
     if not cfg:
         return {}
     kernel_hash = bytes.fromhex(kernel_sha256_hex)
@@ -2494,10 +2600,20 @@ for rel in [
                 h.update(chunk)
         binaries["/" + rel] = h.hexdigest()
 
-servury_cfg = load_servury_releases(servury_releases_path)
+servury_cfg = load_provider_releases(servury_releases_path)
 default_rel = servury_cfg.get("default_release") or ""
-if not ovmf_sha256 and default_rel:
-    ovmf_sha256 = (servury_cfg.get("releases") or {}).get(default_rel, {}).get("ovmf_sha256", "")
+vpsbg_cfg = load_provider_releases(vpsbg_releases_path)
+vpsbg_default_rel = vpsbg_cfg.get("default_release") or ""
+vpsbg_ovmf_sha256 = (
+    (vpsbg_cfg.get("releases") or {}).get(vpsbg_default_rel, {}).get("ovmf_sha256", "")
+    if vpsbg_default_rel
+    else ""
+)
+if not ovmf_sha256:
+    if profile == "mx" and vpsbg_ovmf_sha256:
+        ovmf_sha256 = vpsbg_ovmf_sha256
+    elif default_rel:
+        ovmf_sha256 = (servury_cfg.get("releases") or {}).get(default_rel, {}).get("ovmf_sha256", "")
 
 efi_name = os.path.basename(efi_path)
 sev_snp_measure_cmd = (
@@ -2519,6 +2635,8 @@ manifest = {
     "require_sev_snp": True,
     "raw_vault_supported": True,
     "forbid_ext4_data": forbid_ext4_data == "1",
+    "no_unmeasured_credentials": True,
+    "no_gpt_auto": True,
     "nts_time_sync": True,
     "signed_bootstrap_enforced": signed_bootstrap_enforced == "true",
     "lockdown": "confidentiality",
@@ -2536,6 +2654,7 @@ manifest = {
         "maid_node": maid_tree_sha,
         "elektrine_suite": suite_tree_sha,
         "elektrine_uki": uki_tree_sha,
+        "rspamd_config": rspamd_tree_sha,
     },
     "binaries": binaries,
     "packages": packages,
@@ -2550,9 +2669,16 @@ if default_rel:
     manifest["servury_default_release"] = default_rel
 if ovmf_sha256:
     manifest["ovmf_sha256"] = ovmf_sha256
-servury_expected = compute_servury_measurements(digest, servury_cfg)
+servury_expected = compute_provider_measurements(digest, servury_cfg)
 if servury_expected:
     manifest["servury_expected_measurements"] = servury_expected
+if vpsbg_default_rel:
+    manifest["vpsbg_default_release"] = vpsbg_default_rel
+if vpsbg_ovmf_sha256:
+    manifest["vpsbg_ovmf_sha256"] = vpsbg_ovmf_sha256
+vpsbg_expected = compute_provider_measurements(digest, vpsbg_cfg)
+if vpsbg_expected:
+    manifest["vpsbg_expected_measurements"] = vpsbg_expected
 
 with open(manifest_path, "w", encoding="utf-8") as fh:
     json.dump(manifest, fh, indent=2, sort_keys=True)
