@@ -73,14 +73,16 @@ The UKI binaries are compiled from four public repositories:
   DHCPv4/DHCPv6/RA, virtual interface matches, and protected CIDR routes,
   interface `Address=` hijacks, and gateways, while installing explicit
   `RouteTable=main` routes on `wg-mesh`) so the guest kernel never mounts an
-  untrusted host `ext4` or `isofs` filesystem in Ring 0. All four profiles
-  (`mx`, `edge`, `maid`, `node`) enforce `UKI_FORBID_EXT4_DATA=1` by
-  default, allowlist only `squashfs`, `overlayfs`, and `nls` filesystem modules
-  (stripping and blacklisting `ext4`, `isofs`, `udf`, `fat`, `exfat`, `ntfs3`,
-  `f2fs`, `btrfs`, `xfs`, `erofs`, `bcachefs`, `nfs`, `cifs`, etc. plus
-  host-channel modules `qemu_fw_cfg`, `virtiofs`, `9p`, and `fuse`) so hosts
-  without a pre-initialized `ELKRAW01` disk fall back cleanly to pure-RAM
-  hardware-attested bootstrap over `:8449`. Booting
+  untrusted host `ext4` or `isofs` filesystem in Ring 0 on `ELKRAW01` or
+  Dedicated Compute (`node`) hosts. Dedicated Compute (`node`) unconditionally
+  enforces `UKI_FORBID_EXT4_DATA=1` and allowlists only `squashfs`,
+  `overlayfs`, and `nls` filesystem modules (stripping and blacklisting
+  `ext4`, `isofs`, `udf`, `fat`, `exfat`, `ntfs3`, `f2fs`, `btrfs`, `xfs`,
+  `erofs`, `bcachefs`, `nfs`, `cifs`, etc.); fleet profiles (`mx`, `edge`,
+  `maid`) also strip/blacklist host-channel modules (`qemu_fw_cfg`,
+  `virtiofs`, `9p`, `fuse`) and unused block filesystems (`btrfs`, `xfs`,
+  `ocfs2`, `gfs2`), probe `ELKRAW01` first, and optionally accept
+  `UKI_FORBID_EXT4_DATA=1` once a host disk is migrated off `ext4`. Booting
   without `/dev/sev-guest` fails closed (`REFUSED_NO_SEV_GUEST`) with no silent
   plaintext disk fallback.
 - **Hardware-attested RAM bootstrap (`elektrine-uki-bootstrap-v1`):**
@@ -204,8 +206,9 @@ using the `sev_snp_measure_cmd` in `.manifest.json`, and compare against:
   by default via `UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT=1`).
 - `UKI_BOOTSTRAP_PUBKEY` — Bake an Ed25519 public key into the UKI to enforce
   signed hardware-attested RAM bootstrap envelopes.
-- `UKI_FORBID_EXT4_DATA` — Defaults to `1` across all profiles (disables
-  legacy `ext4`/`isofs` mounts and strips/blacklists untrusted host block
-  filesystem kernel modules; unconditionally `1` for `node` profile).
+- `UKI_FORBID_EXT4_DATA` — Unconditionally `1` for `node` (Dedicated Compute);
+  defaults to `0` for `mx`, `edge`, and `maid` so existing static-IP/sealed-vault
+  `ext4` hosts continue booting while preferring `ELKRAW01` first (set `1` once
+  all hosts for a profile run `ELKRAW01` raw vaults or pure-RAM bootstrap).
 - `ELEKTRINE_MTA_REF` / `ELEKTRINE_MAID_REF` / `ELEKTRINE_SUITE_REF` — Override
   Git refs for the sibling public repositories during `./reproduce.sh`.

@@ -64,7 +64,8 @@ has_elektrine_markers() {
 
 mount_ro() {
   local dev="$1" target="$2"
-  mount -t ext4 -o ro,noload,noexec,nosuid,nodev "$dev" "$target" 2>/dev/null
+  mount -t ext4 -o ro,noload,noexec,nosuid,nodev "$dev" "$target" 2>/dev/null \
+    || mount -t ext4 -o ro,noexec,nosuid,nodev "$dev" "$target" 2>/dev/null
 }
 
 mount_rw() {
@@ -669,6 +670,8 @@ table inet elektrine_bootstrap_guard {
     ct state established,related accept
     ip protocol icmp accept
     ip6 nexthdr icmpv6 accept
+    udp sport 67 udp dport 68 accept
+    udp sport 547 udp dport 546 accept
     ip protocol tcp tcp dport 8449 ct state new update @bootstrap_rate_v4 { ip saddr limit rate over 30/minute burst 60 packets } counter drop
     ip6 nexthdr tcp tcp dport 8449 ct state new update @bootstrap_rate_v6 { ip6 saddr limit rate over 30/minute burst 60 packets } counter drop
     tcp dport 8449 accept

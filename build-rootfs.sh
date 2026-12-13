@@ -69,10 +69,16 @@ case "$PROFILE" in
 esac
 
 if [[ -z "$UKI_FORBID_EXT4_DATA" ]]; then
-  # Zero-ext4 by default across all profiles: hosts store hardware-sealed vaults
-  # on ELKRAW01 raw block devices or bootstrap purely into RAM, avoiding Ring-0
-  # kernel mounting of untrusted host ext4/isofs filesystems.
-  UKI_FORBID_EXT4_DATA="1"
+  if [[ "$PROFILE" == "node" ]]; then
+    # Dedicated Compute `node` UKIs bootstrap purely from measured cmdline / ELKRAW01
+    # and must never mount untrusted host ext4/isofs filesystems in Ring 0.
+    UKI_FORBID_EXT4_DATA="1"
+  else
+    # Fleet profiles (`mx`, `edge`, `maid`) prefer ELKRAW01 raw block devices first
+    # and allow read-only `-t ext4` static-network/sealed-vault hosts unless
+    # UKI_FORBID_EXT4_DATA=1 is explicitly requested.
+    UKI_FORBID_EXT4_DATA="0"
+  fi
 fi
 if [[ "$PROFILE" == "node" ]]; then
   # Dedicated Compute `node` UKIs bootstrap purely from measured cmdline / ELKRAW01
@@ -482,6 +488,10 @@ port 0
 EOF
 chmod 0644 "${ROOTFS}/etc/chrony/chrony.conf"
 cat > "${ROOTFS}/etc/systemd/system/chrony.service.d/10-elektrine-ram.conf" <<'EOF'
+[Unit]
+After=network-online.target systemd-resolved.service
+Wants=network-online.target systemd-resolved.service
+
 [Service]
 RuntimeDirectory=chrony
 RuntimeDirectoryMode=0750
