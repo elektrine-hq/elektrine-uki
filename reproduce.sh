@@ -113,6 +113,8 @@ emit("M_OVMF_SHA256", m.get("ovmf_sha256"), hex64_re)
 emit("M_BOOTSTRAP_PUBKEY_SHA256", m.get("bootstrap_pubkey_sha256"), hex64_re)
 if isinstance(m.get("forbid_ext4_data"), bool):
     emit("M_FORBID_EXT4_DATA", "1" if m.get("forbid_ext4_data") else "0", r"[01]")
+if isinstance(m.get("migrate_ext4_to_raw"), bool):
+    emit("M_MIGRATE_EXT4_TO_RAW", "1" if m.get("migrate_ext4_to_raw") else "0", r"[01]")
 trees = m.get("source_trees") or {}
 emit("M_MTA_TREE", trees.get("elektrine_mta"), tree_re)
 emit("M_MAID_TREE", trees.get("maid_node"), tree_re)
@@ -134,6 +136,9 @@ PY
   fi
   if [[ -z "${UKI_FORBID_EXT4_DATA:-}" && -n "${M_FORBID_EXT4_DATA:-}" ]]; then
     export UKI_FORBID_EXT4_DATA="$M_FORBID_EXT4_DATA"
+  fi
+  if [[ -z "${UKI_MIGRATE_EXT4_TO_RAW:-}" && -n "${M_MIGRATE_EXT4_TO_RAW:-}" ]]; then
+    export UKI_MIGRATE_EXT4_TO_RAW="$M_MIGRATE_EXT4_TO_RAW"
   fi
   if [[ -z "${UKI_MTA_TREE_SHA:-}" && -n "${M_MTA_TREE:-}" ]]; then
     export UKI_MTA_TREE_SHA="$M_MTA_TREE"

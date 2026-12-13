@@ -42,6 +42,7 @@ UKI_SUITE_TREE_SHA="${UKI_SUITE_TREE_SHA:-baked}"
 UKI_DIR_TREE_SHA="${UKI_DIR_TREE_SHA:-baked}"
 UKI_RSPAMD_SHA="${UKI_RSPAMD_SHA:-static}"
 UKI_FORBID_EXT4_DATA="${UKI_FORBID_EXT4_DATA:-}"
+UKI_MIGRATE_EXT4_TO_RAW="${UKI_MIGRATE_EXT4_TO_RAW:-0}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -592,6 +593,13 @@ install smb3 /bin/false
 install ceph /bin/false
 EOF
   chmod 0644 "${ROOTFS}/etc/modprobe.d/91-elektrine-no-untrusted-fs.conf"
+elif [[ "$UKI_MIGRATE_EXT4_TO_RAW" == "1" ]]; then
+  install -d -m 0755 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d"
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/20-migrate-raw.conf" <<'EOF'
+[Service]
+Environment=UKI_MIGRATE_EXT4_TO_RAW=1
+EOF
+  chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/20-migrate-raw.conf"
 fi
 
 cat > "${ROOTFS}/etc/modprobe.d/92-elektrine-no-host-channels.conf" <<'EOF'
@@ -1451,12 +1459,17 @@ if [[ -n "$raw_vault_dev" ]]; then
   printf '%s\n' "$digest" > "$stamp"
 else
   /usr/local/bin/uki-seal seal --domain caddy-cache --src-dir "$stage_dir" --out "$tmp_vault"
-  mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
+  mount -t ext4 -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
   mounted_data=1
-  if [[ ! -L "${mnt_dir}/elektrine-caddy-cache.bin" && ! -d "${mnt_dir}/elektrine-caddy-cache.bin" ]] && mv -T -f "$tmp_vault" "${mnt_dir}/elektrine-caddy-cache.bin"; then
-    chmod 0600 "${mnt_dir}/elektrine-caddy-cache.bin" || true
+  dest_tmp="$(mktemp "${mnt_dir}/.elektrine-caddy-cache.tmp.XXXXXX")"
+  if [[ ! -L "${mnt_dir}/elektrine-caddy-cache.bin" && ! -d "${mnt_dir}/elektrine-caddy-cache.bin" ]] \
+    && cp "$tmp_vault" "$dest_tmp" \
+    && chmod 0600 "$dest_tmp" \
+    && mv -T -f "$dest_tmp" "${mnt_dir}/elektrine-caddy-cache.bin"; then
     sync || true
     printf '%s\n' "$digest" > "$stamp"
+  else
+    rm -f "$dest_tmp" || true
   fi
   umount "$mnt_dir"
   mounted_data=0
@@ -2071,12 +2084,17 @@ if [[ -n "$raw_vault_dev" ]]; then
   printf '%s\n' "$digest" > "$stamp"
 else
   /usr/local/bin/uki-seal seal --domain kt-witness-state --src-dir "$stage_dir" --out "$tmp_vault"
-  mount -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
+  mount -t ext4 -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
   mounted_data=1
-  if [[ ! -L "${mnt_dir}/elektrine-kt-witness-state.bin" && ! -d "${mnt_dir}/elektrine-kt-witness-state.bin" ]] && mv -T -f "$tmp_vault" "${mnt_dir}/elektrine-kt-witness-state.bin"; then
-    chmod 0600 "${mnt_dir}/elektrine-kt-witness-state.bin" || true
+  dest_tmp="$(mktemp "${mnt_dir}/.elektrine-kt-witness-state.tmp.XXXXXX")"
+  if [[ ! -L "${mnt_dir}/elektrine-kt-witness-state.bin" && ! -d "${mnt_dir}/elektrine-kt-witness-state.bin" ]] \
+    && cp "$tmp_vault" "$dest_tmp" \
+    && chmod 0600 "$dest_tmp" \
+    && mv -T -f "$dest_tmp" "${mnt_dir}/elektrine-kt-witness-state.bin"; then
     sync || true
     printf '%s\n' "$digest" > "$stamp"
+  else
+    rm -f "$dest_tmp" || true
   fi
   umount "$mnt_dir"
   mounted_data=0
@@ -2513,7 +2531,8 @@ python3 - <<'PY' \
   "$UKI_SUITE_TREE_SHA" \
   "$UKI_DIR_TREE_SHA" \
   "$UKI_RSPAMD_SHA" \
-  "$UKI_FORBID_EXT4_DATA"
+  "$UKI_FORBID_EXT4_DATA" \
+  "$UKI_MIGRATE_EXT4_TO_RAW"
 import hashlib, json, os, struct, sys
 
 (
@@ -2540,7 +2559,8 @@ import hashlib, json, os, struct, sys
     uki_tree_sha,
     rspamd_tree_sha,
     forbid_ext4_data,
-) = sys.argv[1:24]
+    migrate_ext4_to_raw,
+) = sys.argv[1:25]
 
 def load_provider_releases(releases_path: str) -> dict:
     if not os.path.isfile(releases_path):
@@ -2646,6 +2666,7 @@ manifest = {
     "require_sev_snp": True,
     "raw_vault_supported": True,
     "forbid_ext4_data": forbid_ext4_data == "1",
+    "migrate_ext4_to_raw": forbid_ext4_data != "1" and migrate_ext4_to_raw == "1",
     "no_unmeasured_credentials": True,
     "no_gpt_auto": True,
     "nts_time_sync": True,

@@ -1067,10 +1067,26 @@ discover_raw_vault_device() {
   if [[ -b /dev/disk/by-partlabel/elektrine-vault ]]; then
     candidates+=("$(readlink -f /dev/disk/by-partlabel/elektrine-vault)")
   fi
-  local dev
+  local dev existing seen
   for dev in /dev/vdb /dev/vdb1 /dev/sdb /dev/sdb1 /dev/vda2 /dev/vda1 /dev/sda2 /dev/sda1 /dev/nvme0n1p2 /dev/nvme0n1p1; do
     [[ -b "$dev" ]] && candidates+=("$dev")
   done
+  if command -v lsblk >/dev/null 2>&1; then
+    while IFS= read -r dev; do
+      [[ -b "$dev" ]] || continue
+      case "$dev" in
+        /dev/loop*|/dev/ram*|/dev/dm-verity*|/dev/zram*|/dev/sr*) continue ;;
+      esac
+      seen=0
+      for existing in ${candidates[@]+"${candidates[@]}"}; do
+        if [[ "$existing" == "$dev" ]]; then
+          seen=1
+          break
+        fi
+      done
+      [[ "$seen" -eq 0 ]] && candidates+=("$dev")
+    done < <(lsblk -pnro NAME,TYPE 2>/dev/null | awk '$2=="part" || $2=="disk" {print $1}')
+  fi
   for dev in ${candidates[@]+"${candidates[@]}"}; do
     if "$UKI_SEAL_BIN" raw-probe --device "$dev" >/dev/null 2>&1; then
       RAW_VAULT_DEV="$dev"
@@ -1233,6 +1249,144 @@ restore_sealed_kt_witness_state() {
   rm -rf "$kt_stage" || true
 }
 
+migrate_mounted_ext4_to_raw_vault() {
+  local status_file="$1"
+  local dev="${MOUNTED_DEV:-}"
+  local vault_file="${MOUNT_DIR}/elektrine-sealed-secrets.bin"
+  local caddy_vault="${MOUNT_DIR}/elektrine-caddy-cache.bin"
+  local kt_vault="${MOUNT_DIR}/elektrine-kt-witness-state.bin"
+
+  if ! is_sev_guest_present || [[ ! -x "$UKI_SEAL_BIN" ]]; then
+    return 0
+  fi
+  if [[ -z "$dev" || ! -b "$dev" ]]; then
+    return 0
+  fi
+  case "$dev" in
+    /dev/loop*|/dev/ram*|/dev/dm-verity*|/dev/zram*|/dev/sr*)
+      return 0
+      ;;
+  esac
+  if [[ ! -f "$vault_file" || -L "$vault_file" ]]; then
+    return 0
+  fi
+
+  local dev_bytes=0
+  if command -v blockdev >/dev/null 2>&1; then
+    dev_bytes="$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)"
+  fi
+  if [[ ! "$dev_bytes" =~ ^[0-9]+$ ]] || (( dev_bytes < 26214400 )); then
+    echo "elektrine-uki-mount-data: WARNING skipping ELKRAW01 migration on ${dev} (size=${dev_bytes} < 25 MiB)" >&2
+    printf 'raw_migration=skipped-too-small\n' >> "$status_file"
+    return 0
+  fi
+
+  local canonical_id=""
+  canonical_id="$(resolve_bootstrap_node_id)"
+  if [[ "$canonical_id" == "unassigned" ]]; then
+    canonical_id=""
+  fi
+
+  shopt -s nullglob
+  local -a pre_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
+  shopt -u nullglob
+
+  local mig_dir=""
+  mig_dir="$(mktemp -d "${TMPDIR:-/run}/elektrine-raw-migrate.XXXXXX")"
+  chmod 0700 "$mig_dir"
+  mkdir -p "${mig_dir}/verify" "${mig_dir}/verify-raw" "${mig_dir}/verify-net" "${mig_dir}/verify-caddy" "${mig_dir}/verify-kt"
+  chmod 0700 "${mig_dir}/verify" "${mig_dir}/verify-raw" "${mig_dir}/verify-net" "${mig_dir}/verify-caddy" "${mig_dir}/verify-kt"
+
+  if ! cp "$vault_file" "${mig_dir}/secrets.bin" || ! chmod 0600 "${mig_dir}/secrets.bin"; then
+    rm -rf "$mig_dir" || true
+    printf 'raw_migration=skipped-copy-failed\n' >> "$status_file"
+    return 0
+  fi
+  if ! "$UKI_SEAL_BIN" unseal --vault "${mig_dir}/secrets.bin" --dest-dir "${mig_dir}/verify" >/dev/null 2>&1; then
+    echo "elektrine-uki-mount-data: WARNING refusing ELKRAW01 migration; pre-check unseal failed" >&2
+    rm -rf "$mig_dir" || true
+    printf 'raw_migration=skipped-preverify-failed\n' >> "$status_file"
+    return 0
+  fi
+  if [[ -z "$canonical_id" ]]; then
+    canonical_id="$(extract_canonical_node_id_from_dir "${mig_dir}/verify")"
+  fi
+
+  local have_caddy=0 have_kt=0
+  if [[ -f "$caddy_vault" && ! -L "$caddy_vault" ]] && cp "$caddy_vault" "${mig_dir}/caddy.bin" 2>/dev/null; then
+    chmod 0600 "${mig_dir}/caddy.bin" || true
+    if "$UKI_SEAL_BIN" unseal --domain caddy-cache --vault "${mig_dir}/caddy.bin" --dest-dir "${mig_dir}/verify-caddy" >/dev/null 2>&1; then
+      have_caddy=1
+    fi
+  fi
+  if [[ -f "$kt_vault" && ! -L "$kt_vault" ]] && cp "$kt_vault" "${mig_dir}/kt.bin" 2>/dev/null; then
+    chmod 0600 "${mig_dir}/kt.bin" || true
+    if "$UKI_SEAL_BIN" unseal --domain kt-witness-state --vault "${mig_dir}/kt.bin" --dest-dir "${mig_dir}/verify-kt" >/dev/null 2>&1; then
+      have_kt=1
+    fi
+  fi
+
+  if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
+    if ! umount "$MOUNT_DIR" 2>/dev/null; then
+      echo "elektrine-uki-mount-data: WARNING skipping ELKRAW01 migration; failed to unmount ${MOUNT_DIR}" >&2
+      rm -rf "$mig_dir" || true
+      printf 'raw_migration=skipped-umount-failed\n' >> "$status_file"
+      return 0
+    fi
+    MOUNTED_BY_US=0
+  fi
+
+  echo "elektrine-uki-mount-data: migrating ${dev} from legacy ext4 to ELKRAW01 raw block vault (node_id=${canonical_id:-none}, net_units=${#pre_nets[@]})"
+  if ! "$UKI_SEAL_BIN" raw-init --device "$dev" --force >/dev/null 2>&1; then
+    echo "elektrine-uki-mount-data: ERROR raw-init failed on ${dev}" >&2
+    rm -rf "$mig_dir" || true
+    printf 'raw_migration=FAILED-init\n' >> "$status_file"
+    return 0
+  fi
+
+  local -a meta_args=(raw-meta-set --device "$dev" --network-dir "$SYSTEMD_NET_OUT_DIR")
+  if [[ -n "$canonical_id" ]]; then
+    meta_args+=(--node-id "$canonical_id")
+  fi
+  if ! "$UKI_SEAL_BIN" "${meta_args[@]}" >/dev/null 2>&1 \
+    || ! "$UKI_SEAL_BIN" raw-write-vault --device "$dev" --domain secrets --vault "${mig_dir}/secrets.bin" >/dev/null 2>&1; then
+    echo "elektrine-uki-mount-data: ERROR raw-meta-set/raw-write-vault failed on ${dev}" >&2
+    rm -rf "$mig_dir" || true
+    printf 'raw_migration=FAILED-write\n' >> "$status_file"
+    return 0
+  fi
+
+  if [[ "$have_caddy" -eq 1 ]]; then
+    "$UKI_SEAL_BIN" raw-write-vault --device "$dev" --domain caddy-cache --vault "${mig_dir}/caddy.bin" >/dev/null 2>&1 || true
+  fi
+  if [[ "$have_kt" -eq 1 ]]; then
+    "$UKI_SEAL_BIN" raw-write-vault --device "$dev" --domain kt-witness-state --vault "${mig_dir}/kt.bin" >/dev/null 2>&1 || true
+  fi
+
+  if "$UKI_SEAL_BIN" raw-probe --device "$dev" >/dev/null 2>&1 \
+    && "$UKI_SEAL_BIN" raw-unseal --device "$dev" --domain secrets --dest-dir "${mig_dir}/verify-raw" >/dev/null 2>&1 \
+    && "$UKI_SEAL_BIN" raw-meta-get --device "$dev" --out-network-dir "${mig_dir}/verify-net" >/dev/null 2>&1; then
+    shopt -s nullglob
+    local -a verified_nets=("${mig_dir}/verify-net"/10-elektrine-disk-*.network)
+    shopt -u nullglob
+    if [[ "${#pre_nets[@]}" -gt 0 && "${#verified_nets[@]}" -eq 0 ]]; then
+      echo "elektrine-uki-mount-data: WARNING ELKRAW01 readback missing network units on ${dev}" >&2
+      printf 'raw_migration=WARN-no-net-readback\n' >> "$status_file"
+    else
+      RAW_VAULT_DEV="$dev"
+      echo "elektrine-uki-mount-data: migrated and verified ELKRAW01 raw block vault on ${dev} (net_units=${#verified_nets[@]})"
+      printf 'raw_vault_dev=%s\n' "$dev" >> "$status_file"
+      printf 'raw_migration=migrated-and-verified\n' >> "$status_file"
+    fi
+  else
+    echo "elektrine-uki-mount-data: ERROR ELKRAW01 readback verification failed on ${dev}" >&2
+    printf 'raw_migration=FAILED-verify\n' >> "$status_file"
+  fi
+
+  rm -rf "$mig_dir" || true
+  return 0
+}
+
 resolve_forbid_ext4_policy() {
   if [[ "${UKI_FORBID_EXT4_DATA:-0}" == "1" ]]; then
     UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1
@@ -1345,6 +1499,11 @@ main() {
 
     # Optional SEV-SNP sealed KT witness tree-head state (prevents split-view amnesia across UKI reboots).
     restore_sealed_kt_witness_state "$status_file"
+
+    # Optional verified one-time in-guest migration from legacy ext4 to ELKRAW01 raw block storage.
+    if [[ "${UKI_MIGRATE_EXT4_TO_RAW:-0}" == "1" && "$secret_rc" -eq 0 ]]; then
+      migrate_mounted_ext4_to_raw_vault "$status_file"
+    fi
   else
     if [[ "$cmdline_node_bootstrap" -eq 1 ]]; then
       echo "elektrine-uki-mount-data: skipping legacy ext4/isofs disk probe (dedicated node cmdline bootstrap)"
