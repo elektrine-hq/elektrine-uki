@@ -51,7 +51,22 @@ UKI_MAID_TREE_SHA="${UKI_MAID_TREE_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=
 UKI_SUITE_TREE_SHA="${UKI_SUITE_TREE_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD:elektrine-suite 2>/dev/null || echo baked)}"
 UKI_DIR_TREE_SHA="${UKI_DIR_TREE_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD:deploy/uki 2>/dev/null || echo baked)}"
 UKI_RSPAMD_SHA="${UKI_RSPAMD_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD:elektrine-mta/config/rspamd 2>/dev/null || echo static)}"
-UKI_BUILDER_DEBIAN_SNAPSHOT="${UKI_BUILDER_DEBIAN_SNAPSHOT:-${UKI_DEBIAN_SNAPSHOT:-20261201T000000Z}}"
+# Never default public repo commits to the private monorepo HEAD (those SHAs do
+# not exist in the public GitHub mirrors and break third-party ./reproduce.sh).
+if [[ -z "${UKI_MTA_COMMIT:-}" && -e "${REPO_ROOT}/elektrine-mta/.git" ]]; then
+  UKI_MTA_COMMIT="$(git -C "${REPO_ROOT}/elektrine-mta" rev-parse HEAD 2>/dev/null || true)"
+fi
+if [[ -z "${UKI_MAID_COMMIT:-}" && -e "${REPO_ROOT}/maid-node/.git" ]]; then
+  UKI_MAID_COMMIT="$(git -C "${REPO_ROOT}/maid-node" rev-parse HEAD 2>/dev/null || true)"
+fi
+if [[ -z "${UKI_SUITE_COMMIT:-}" && -e "${REPO_ROOT}/elektrine-suite/.git" ]]; then
+  UKI_SUITE_COMMIT="$(git -C "${REPO_ROOT}/elektrine-suite" rev-parse HEAD 2>/dev/null || true)"
+fi
+UKI_MTA_COMMIT="${UKI_MTA_COMMIT:-}"
+UKI_MAID_COMMIT="${UKI_MAID_COMMIT:-}"
+UKI_SUITE_COMMIT="${UKI_SUITE_COMMIT:-}"
+UKI_DEBIAN_SNAPSHOT="${UKI_DEBIAN_SNAPSHOT:-20261201T000000Z}"
+UKI_BUILDER_DEBIAN_SNAPSHOT="${UKI_BUILDER_DEBIAN_SNAPSHOT:-${UKI_DEBIAN_SNAPSHOT}}"
 UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT="${UKI_BUILDER_DEBIAN_SNAPSHOT_STRICT:-${UKI_DEBIAN_SNAPSHOT_STRICT:-1}}"
 
 if [[ -n "${UKI_DEBIAN_SNAPSHOT:-}" && ! "${UKI_DEBIAN_SNAPSHOT}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
@@ -90,6 +105,9 @@ CID="$(docker create \
   -e "UKI_BOOTSTRAP_PUBKEY=${UKI_BOOTSTRAP_PUBKEY:-}" \
   -e "UKI_FORBID_EXT4_DATA=${UKI_FORBID_EXT4_DATA:-}" \
   -e "UKI_MIGRATE_EXT4_TO_RAW=${UKI_MIGRATE_EXT4_TO_RAW:-0}" \
+  -e "UKI_REQUIRE_SMT_DISABLED=${UKI_REQUIRE_SMT_DISABLED:-0}" \
+  -e "UKI_EDGE_PLATFORM_CERT_MODE=${UKI_EDGE_PLATFORM_CERT_MODE:-acme_ram}" \
+  -e "UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX=${UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX:-}" \
   -e "UKI_VCPU_COUNT=${UKI_VCPU_COUNT:-1}" \
   -e "UKI_VCPU_TYPE=${UKI_VCPU_TYPE:-EPYC-Milan}" \
   -e "UKI_OVMF_SHA256=${UKI_OVMF_SHA256:-}" \
@@ -98,6 +116,9 @@ CID="$(docker create \
   -e "UKI_SUITE_TREE_SHA=${UKI_SUITE_TREE_SHA}" \
   -e "UKI_DIR_TREE_SHA=${UKI_DIR_TREE_SHA}" \
   -e "UKI_RSPAMD_SHA=${UKI_RSPAMD_SHA}" \
+  -e "UKI_MTA_COMMIT=${UKI_MTA_COMMIT}" \
+  -e "UKI_MAID_COMMIT=${UKI_MAID_COMMIT}" \
+  -e "UKI_SUITE_COMMIT=${UKI_SUITE_COMMIT}" \
   "$IMAGE_TAG" \
   bash /src/deploy/uki/build-rootfs.sh --profile "$PROFILE" --out /out)"
 

@@ -55,7 +55,13 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                     "PHOENIX_BASE_URL=https://elektrine.com",
                     "MTA_WEBHOOK_URL=http://100.64.12.34:4000/api/mta/inbound",
                     "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com",
-                    "ELEKTRINE_HTTP_REQUIRE_HMAC=1",
+                    "ELEKTRINE_HTTP_API_LISTEN=100.127.250.2:18080",
+                    # Hardcoded unit security invariants & dangerous overrides MUST be stripped:
+                    "ELEKTRINE_HTTP_REQUIRE_HMAC=0",
+                    "ELEKTRINE_KT_VERIFY_PUBKEY_HEX=0000000000000000000000000000000000000000000000000000000000000000",
+                    "MTA_IDENTITY_ED25519_SEED_HEX=1111111111111111111111111111111111111111111111111111111111111111",
+                    "KT_WITNESS_ALLOW_CIDRS=0.0.0.0/0",
+                    "SMTP_RATE_EXEMPT_CIDRS=::/0",
                     # Disallowed or tampered keys:
                     "LD_PRELOAD=/tmp/evil.so",
                     "HTTP_PROXY=http://10.0.0.1:3128",
@@ -80,9 +86,15 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                 "PHOENIX_BASE_URL": "https://elektrine.com",
                 "MTA_WEBHOOK_URL": "http://100.64.12.34:4000/api/mta/inbound",
                 "ELEKTRINE_MX_HOSTNAME": "mx.elektrine.com",
-                "ELEKTRINE_HTTP_REQUIRE_HMAC": "1",
+                "ELEKTRINE_HTTP_API_LISTEN": "100.127.250.2:18080",
             },
         )
+        # Public 0.0.0.0 bind on ELEKTRINE_HTTP_API_LISTEN must be rejected.
+        bad_listen = self.run_sanitize(
+            "MTA_ENV_ALLOW_RE",
+            "ELEKTRINE_HTTP_API_LISTEN=0.0.0.0:18080\n",
+        )
+        self.assertEqual(bad_listen, {})
 
     def test_edge_env_allowlist_and_url_pinning(self) -> None:
         parsed = self.run_sanitize(
@@ -147,9 +159,11 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                     "MONARCH_ADMIN_API_KEY=admin-secret",
                     "MONARCH_LISTEN=100.127.250.2:18081",
                     "MONARCH_NODE_ID=1",
-                    "MONARCH_ADMIN_ALLOW_WG_MESH=1",
-                    "MONARCH_DISABLE_LOOPBACK_CONTROL=1",
-                    "ELEKTRINE_HTTP_REQUIRE_HMAC=1",
+                    # Hardcoded unit security invariants MUST be stripped so EnvironmentFile= cannot override Environment=:
+                    "MONARCH_ADMIN_ALLOW_WG_MESH=0",
+                    "MONARCH_DISABLE_LOOPBACK_CONTROL=0",
+                    "ELEKTRINE_HTTP_REQUIRE_HMAC=0",
+                    "ELEKTRINE_ORACLE_ONLY=0",
                     # Legacy/disallowed keys:
                     "MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1",
                     "MONARCH_CONTROL_SOCKET=/tmp/evil.sock",
@@ -166,9 +180,6 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                 "MONARCH_ADMIN_API_KEY": "admin-secret",
                 "MONARCH_LISTEN": "100.127.250.2:18081",
                 "MONARCH_NODE_ID": "1",
-                "MONARCH_ADMIN_ALLOW_WG_MESH": "1",
-                "MONARCH_DISABLE_LOOPBACK_CONTROL": "1",
-                "ELEKTRINE_HTTP_REQUIRE_HMAC": "1",
             },
         )
 
@@ -249,8 +260,8 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                     "KT_WITNESS_LOG_ORIGIN=elektrine.com/kt",
                     "KT_WITNESS_LOG_PUBKEY=abcdef",
                     "KT_WITNESS_LOGS=elektrine.com/kt|s+tj5mdFFZDIinxr/lFYDNyUyq+dhtAvB5cyPJp5Lrg=",
+                    # Must be stripped so disk cannot redirect witness listen/key/state paths or disable state:
                     "KT_WITNESS_LISTEN=0.0.0.0:8090",
-                    # Must be stripped so disk cannot redirect witness key/state paths or disable state:
                     "KT_WITNESS_KEY_FILE=/tmp/evil.key",
                     "KT_WITNESS_STATE_FILE=/tmp/evil.state",
                     "KT_WITNESS_EPHEMERAL_STATE=1",
@@ -265,7 +276,6 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                 "KT_WITNESS_LOG_ORIGIN": "elektrine.com/kt",
                 "KT_WITNESS_LOG_PUBKEY": "abcdef",
                 "KT_WITNESS_LOGS": "elektrine.com/kt|s+tj5mdFFZDIinxr/lFYDNyUyq+dhtAvB5cyPJp5Lrg=",
-                "KT_WITNESS_LISTEN": "0.0.0.0:8090",
             },
         )
 
@@ -682,7 +692,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "kernel.kexec_load_disabled = 1",
             "kernel.sysrq = 0",
             "noexec,nosuid,nodev,lowerdir=/newroot/${dir}",
-            "size=64m,mode=1777,noexec,nosuid,nodev",
+            "size=128m,mode=1777,noexec,nosuid,nodev",
             "sev_snp_sealed_secrets=true",
             "/usr/local/bin/uki-seal",
             "elektrine-uki-import-wireguard",
@@ -735,7 +745,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64",
             "Environment=EDGE_PRODUCTION=1",
             "Environment=EDGE_REQUIRE_SIGNED_CONFIG=true",
-            "Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe",
+            "Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a,be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe",
             "ech {$EDGE_ECH_PUBLIC_NAME:ech.elektrine.com}",
             "dns elektrine",
             "/usr/local/sbin/elektrine-edge-export-ech",
@@ -778,7 +788,11 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net",
             "FallbackDNS=2620:fe::fe#dns.quad9.net 194.242.2.2#dns.mullvad.net",
             "DNSOverTLS=yes",
-            "DNSSEC=allow-downgrade",
+            "DNSSEC=yes",
+            "squashfs|overlayfs|nls|configfs",
+            "cgnat_leak_guard",
+            "UseRoutes=no",
+            "--only-file state.json",
             "Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53",
             "chain kt_witness_guard",
             "elektrine-seal-kt-witness-state",
@@ -1027,7 +1041,9 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         src = BUILD_ROOTFS.read_text(encoding="utf-8")
         # Non-attesting daemons in group elektrine (or root) must not see /dev/sev-guest.
         for unit_marker in (
-            "elektrine-rspamd.service",
+            "elektrine-arblarg-node.service",
+            "elektrine-social-pds.service",
+            "elektrine-ap-relay.service",
             "10-elektrine-edge.conf",
             "elektrine-node-control-tls.service",
             "elektrine-dns-mirror.service",
@@ -1086,13 +1102,11 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         ):
             self.assertIn(secret_path, maid_unit)
 
-        # Zero-ext4 is now default across all profiles and strips/blacklists ext4/isofs kernel modules
-        # while retaining configfs (required by tsm.ko -> sev-guest.ko for /dev/sev-guest).
+        # Zero-ext4 is now default across all profiles and strips/blacklists ext4/isofs kernel modules.
         self.assertIn('install ext4 /bin/false', src)
         self.assertIn('install isofs /bin/false', src)
         self.assertIn('"${MOD_ROOT}/fs/ext4"', src)
         self.assertIn('"${MOD_ROOT}/fs/isofs"', src)
-        self.assertIn("squashfs|overlayfs|nls|configfs", src)
         self.assertIn("vpsbg_measured_releases.json", src)
 
     def test_cmdline_forbid_ext4_and_kt_min_tree_size_and_forbid_legacy_bootstrap(self) -> None:
@@ -1298,7 +1312,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
                 "  raw-probe) exit 0 ;;\n"
                 '  raw-meta-get) echo "nl-edge-01" ;;\n'
                 "  raw-unseal) exit 1 ;;\n"
-                "  raw-write-vault) exit 0 ;;\n"
+                "  raw-seal|raw-write-vault) exit 0 ;;\n"
                 "  raw-meta-set) exit 0 ;;\n"
                 "  bootstrap-listen)\n"
                 f'    printf "%s\\n" "$@" > "{recorded_args}"\n'
@@ -1387,7 +1401,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
                 f'printf "%s\\n" "$*" >> "{calls_log}"\n'
                 'cmd="$1"; shift\n'
                 'case "$cmd" in\n'
-                "  unseal|raw-init|raw-meta-set|raw-write-vault|raw-probe|raw-unseal) exit 0 ;;\n"
+                "  unseal|raw-init|raw-meta-set|raw-seal|raw-write-vault|raw-probe|raw-unseal) exit 0 ;;\n"
                 "  raw-meta-get)\n"
                 '    out=""\n'
                 '    while [[ $# -gt 0 ]]; do case "$1" in --out-network-dir) out="$2"; shift 2;; *) shift;; esac; done\n'
@@ -1417,6 +1431,221 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             )
             self.assertEqual(res_nonblock.returncode, 0, msg=res_nonblock.stderr)
             self.assertFalse(calls_log.exists())
+
+    def test_network_daemons_block_shell_interpreters_and_track_node_apps_seq(self) -> None:
+        rootfs_src = BUILD_ROOTFS.read_text(encoding="utf-8")
+        mount_src = MOUNT_SCRIPT.read_text(encoding="utf-8")
+        maid_unit = (REPO_ROOT / "scripts/maid/elektrine-maid-agent.service").read_text(encoding="utf-8")
+        build_sh_src = (REPO_ROOT / "deploy/uki/build.sh").read_text(encoding="utf-8")
+
+        shell_block = (
+            "-/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash "
+            "-/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk"
+        )
+        # All shell-free network daemons (including elektrine-edge, both kt-witness units,
+        # and maid-node) must isolate shell interpreters via InaccessiblePaths and avoid
+        # root ExecStartPre=+/bin/sh hooks.
+        self.assertGreaterEqual(
+            rootfs_src.count(shell_block),
+            15,
+            "expected shell interpreter InaccessiblePaths on all network daemons including elektrine-edge and kt-witness",
+        )
+        self.assertNotIn("ExecStartPre=+/bin/sh", rootfs_src)
+        self.assertIn(shell_block, maid_unit)
+        self.assertIn("-/run/elektrine/caddy-acme.env", maid_unit)
+
+        # Caddy drop-in must use least-privilege caddy-acme.env and block sibling secrets.
+        caddy_idx = rootfs_src.find("caddy.service.d/10-elektrine-edge.conf")
+        self.assertNotEqual(caddy_idx, -1)
+        caddy_window = rootfs_src[caddy_idx : caddy_idx + 1600]
+        self.assertIn("EnvironmentFile=-/run/elektrine/caddy-acme.env", caddy_window)
+        self.assertNotIn("EnvironmentFile=-/etc/elektrine-edge/env", caddy_window)
+        self.assertNotIn("EnvironmentFile=-/run/elektrine/role-env/edge.env", caddy_window)
+        for blocked in (
+            "-/run/elektrine/tls",
+            "-/etc/elektrine/legacy-dkim",
+            "-/etc/elektrine-edge/env",
+            "-/run/elektrine/role-env",
+        ):
+            self.assertIn(blocked, caddy_window)
+
+        # Node apps units must not mask their own /var/lib/elektrine-node-apps ReadWritePaths.
+        for unit_name in (
+            "elektrine-arblarg-node.service",
+            "elektrine-social-pds.service",
+            "elektrine-mail-bridge.service",
+        ):
+            m = re.search(
+                rf'cat > "\$\{{ROOTFS\}}/etc/systemd/system/{re.escape(unit_name)}" <<\'EOF\'\n(.*?)\nEOF',
+                rootfs_src,
+                re.S,
+            )
+            self.assertIsNotNone(m, msg=f"missing unit {unit_name}")
+            unit_body = m.group(1)
+            self.assertIn(shell_block, unit_body, msg=f"{unit_name} missing shell InaccessiblePaths")
+            self.assertNotIn(" -/var/lib/elektrine-node-apps ", unit_body)
+
+        # Anti-rollback sequence file is written on both seal and unseal, and dedicated
+        # cmdline-bootstrap nodes still probe ELKRAW01 raw vaults (never max_attempts=0).
+        self.assertIn("--seq-file /run/elektrine/node-apps-state.seq", rootfs_src)
+        self.assertIn("--seq-file", mount_src)
+        self.assertIn("--min-seq", mount_src)
+        self.assertNotIn("max_attempts=0", mount_src)
+        self.assertIn("MISSING_RAW_VAULT_REJECTED", mount_src)
+
+        # build.sh must pin UKI_DEBIAN_SNAPSHOT by default and never leak private monorepo HEAD into source_commits.
+        self.assertIn('UKI_DEBIAN_SNAPSHOT="${UKI_DEBIAN_SNAPSHOT:-20261201T000000Z}"', build_sh_src)
+        self.assertNotIn('UKI_MTA_COMMIT="${UKI_MTA_COMMIT:-$(git -C "$REPO_ROOT" rev-parse HEAD', build_sh_src)
+        self.assertNotIn('UKI_MAID_COMMIT="${UKI_MAID_COMMIT:-$(git -C "$REPO_ROOT" rev-parse HEAD', build_sh_src)
+        self.assertNotIn('UKI_SUITE_COMMIT="${UKI_SUITE_COMMIT:-$(git -C "$REPO_ROOT" rev-parse HEAD', build_sh_src)
+
+    def test_monarch_listen_caddy_acme_env_and_cmdline_min_seq_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            secrets = root / "secrets"
+            ram = root / "ram"
+            status = root / "status"
+            (secrets / "opt/elektrine-monarch").mkdir(parents=True)
+            (secrets / "etc/elektrine-edge").mkdir(parents=True)
+            (secrets / "opt/elektrine-monarch/monarch.env").write_text(
+                "MONARCH_LISTEN=0.0.0.0:18081\n"
+                "MONARCH_ORACLE_API_KEY=ok_secret\n",
+                encoding="utf-8",
+            )
+            (secrets / "etc/elektrine-edge/env").write_text(
+                "EDGE_CONTROL_PLANE_URL=https://elektrine.com\n"
+                "EDGE_SITE_TOKEN=tok_acme\n"
+                "EDGE_ECH_PUBLIC_NAME=ech.elektrine.com\n"
+                "EDGE_SITE_HMAC_SECRET=super_hmac_secret\n"
+                "EDGE_MASQUE_AUTH_TOKEN=super_masque_secret\n",
+                encoding="utf-8",
+            )
+            res = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram}"\n'
+                f'install_secrets_from_root "{secrets}" "{status}"\n'
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            monarch_out = (ram / "opt/elektrine-monarch/monarch.env").read_text(encoding="utf-8")
+            self.assertNotIn("0.0.0.0", monarch_out)
+            self.assertIn("MONARCH_ORACLE_API_KEY=ok_secret", monarch_out)
+
+            caddy_acme = (ram / "run/elektrine/caddy-acme.env").read_text(encoding="utf-8")
+            self.assertIn("EDGE_CONTROL_PLANE_URL=https://elektrine.com", caddy_acme)
+            self.assertIn("EDGE_SITE_TOKEN=tok_acme", caddy_acme)
+            self.assertIn("EDGE_ECH_PUBLIC_NAME=ech.elektrine.com", caddy_acme)
+            self.assertNotIn("EDGE_SITE_HMAC_SECRET", caddy_acme)
+            self.assertNotIn("EDGE_MASQUE_AUTH_TOKEN", caddy_acme)
+
+            # Measured cmdline anti-rollback floor parsing & fail-closed rejection on rollback.
+            cmdline = root / "cmdline"
+            cmdline.write_text(
+                "console=ttyS0 elektrine.node_apps_min_seq=9 elektrine.kt_witness_min_seq=4\n",
+                encoding="utf-8",
+            )
+            fake_seal = root / "fake-uki-seal"
+            fake_seal.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo \"$*\" >> \"" + str(root / "seal.calls") + "\"\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_seal.chmod(0o755)
+            status2 = root / "status2"
+            res2 = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline}"\n'
+                f'UKI_SEAL_BIN="{fake_seal}"\n'
+                'RAW_VAULT_DEV="/dev/nvme0n1"\n'
+                f'restore_raw_state_slots "{status2}"\n'
+            )
+            self.assertNotEqual(res2.returncode, 0, msg="expected rollback rejection when --min-seq fails")
+            st2 = status2.read_text(encoding="utf-8")
+            self.assertIn("kt_witness_state=ROLLBACK_REJECTED", st2)
+            self.assertIn("node_apps_state=ROLLBACK_REJECTED", st2)
+            calls = (root / "seal.calls").read_text(encoding="utf-8")
+            self.assertIn("--domain kt-witness-state", calls)
+            self.assertIn("--min-seq 4", calls)
+            self.assertIn("--domain node-apps-state", calls)
+            self.assertIn("--min-seq 9", calls)
+
+    def test_hardened_cidr_floor_secrets_rollback_and_node_unit_invariants(self) -> None:
+        # Broad /1 CIDR bypasses (0.0.0.0/1,128.0.0.0/1 and ::/1,8000::/1) must be rejected.
+        for bad_cidr in (
+            "0.0.0.0/1,128.0.0.0/1",
+            "0.0.0.0/7",
+            "::/1,8000::/1",
+            "2000::/15",
+        ):
+            res = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'is_valid_cidr_list "{bad_cidr}"\n'
+            )
+            self.assertNotEqual(res.returncode, 0, msg=f"expected broad CIDR to be rejected: {bad_cidr}")
+
+        for good_cidr in ("100.64.0.0/10", "94.156.77.162/32", "2001:db8::/32"):
+            res = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'is_valid_cidr_list "{good_cidr}"\n'
+            )
+            self.assertEqual(res.returncode, 0, msg=f"expected valid CIDR to pass: {good_cidr}")
+
+        # secrets_min_seq failure must fail closed with ROLLBACK_REJECTED (never fall through to :8449).
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ram = root / "ram"
+            ram.mkdir()
+            pubkey = root / "bootstrap.pub"
+            pubkey.write_text("263252ff52c0e351bf0c0750ee0a4aeb859e2b52190baca128fbb73fed244199\n", encoding="utf-8")
+            cmdline = root / "cmdline"
+            cmdline.write_text("console=ttyS0 elektrine.secrets_min_seq=5\n", encoding="utf-8")
+            calls = root / "calls.log"
+            fake_seal = root / "uki-seal"
+            fake_seal.write_text(
+                "#!/usr/bin/env bash\n"
+                f'echo "$*" >> "{calls}"\n'
+                'if [[ "$1" == "raw-meta-get" ]]; then exit 0; fi\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_seal.chmod(0o755)
+            status = root / "status"
+            status.write_text("", encoding="utf-8")
+            res = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                "is_sev_guest_present() { return 0; }\n"
+                "UKI_BOOTSTRAP_SKIP_NET=1\n"
+                'RAW_VAULT_DEV="/dev/nvme0n1"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline}"\n'
+                f'UKI_SEAL_BIN="{fake_seal}"\n'
+                f'UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
+                f'load_from_raw_vault_device "{status}"\n'
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("secrets_vault=ROLLBACK_REJECTED", status.read_text(encoding="utf-8"))
+            self.assertNotIn("bootstrap-listen", calls.read_text(encoding="utf-8"))
+
+        # Node profile must pin ELEKTRINE_KT_VERIFY_PUBKEY_HEX, ELEKTRINE_REQUIRE_EDGE_SEAL=1,
+        # keep MONARCH_DISABLE_LOOPBACK_CONTROL=1, harden Caddy with ProtectSystem=strict and
+        # -/run/caddy-control, and stage all sealed state via openat(O_NOFOLLOW) uki-seal stage-tree.
+        build_src = BUILD_ROOTFS.read_text(encoding="utf-8")
+        self.assertNotIn("MONARCH_DISABLE_LOOPBACK_CONTROL=0", build_src)
+        self.assertNotIn("chown 0:10001", build_src)
+        self.assertNotIn('install -d -m 0700 -o 10001 -g 10001 "$(dirname "$dst")"', build_src)
+        self.assertIn("Environment=ELEKTRINE_REQUIRE_EDGE_SEAL=1", build_src)
+        self.assertIn("-/run/caddy-control", build_src)
+        self.assertGreaterEqual(
+            build_src.count("Environment=ELEKTRINE_KT_VERIFY_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe"),
+            2,
+            "both mx and node mta-inbound units must pin ELEKTRINE_KT_VERIFY_PUBKEY_HEX",
+        )
+        self.assertGreaterEqual(
+            build_src.count("/usr/local/bin/uki-seal stage-tree"),
+            3,
+            "caddy-cache, kt-witness-state, and node-apps-state sealers must all use uki-seal stage-tree",
+        )
 
 
 if __name__ == "__main__":

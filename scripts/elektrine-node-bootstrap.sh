@@ -153,7 +153,7 @@ validate_roles() {
     norm="$(_trim_lower "$item")"
     [[ -z "$norm" ]] && continue
     case "$norm" in
-      maid_exit|maid_entry|mta_relay|edge_proxy|kt_witness|ohttp_relay|monarch_oracle|dns_secondary)
+      maid_exit|maid_entry|mta_relay|edge_proxy|kt_witness|ohttp_relay|monarch_oracle|dns_secondary|arblarg_node|social_pds|ap_relay|mail_bridge)
         valid_roles+=("$norm")
         ;;
       *)
@@ -277,7 +277,7 @@ render_nftables_rules() {
     return 1
   fi
 
-  local has_maid=0 has_maid_entry=0 has_mta=0 has_edge=0 has_kt=0 has_ohttp=0 has_monarch=0 has_dns=0
+  local has_maid=0 has_maid_entry=0 has_mta=0 has_edge=0 has_kt=0 has_ohttp=0 has_monarch=0 has_dns=0 has_arblarg=0 has_social=0 has_ap_relay=0 has_bridge=0
   role_enabled "$roles" "maid_exit" && has_maid=1
   role_enabled "$roles" "maid_entry" && has_maid_entry=1
   role_enabled "$roles" "mta_relay" && has_mta=1
@@ -286,6 +286,10 @@ render_nftables_rules() {
   role_enabled "$roles" "ohttp_relay" && has_ohttp=1
   role_enabled "$roles" "monarch_oracle" && has_monarch=1
   role_enabled "$roles" "dns_secondary" && has_dns=1
+  role_enabled "$roles" "arblarg_node" && has_arblarg=1
+  role_enabled "$roles" "social_pds" && has_social=1
+  role_enabled "$roles" "ap_relay" && has_ap_relay=1
+  role_enabled "$roles" "mail_bridge" && has_bridge=1
 
   local -a tcp_ports=()
   local -a udp_ports=()
@@ -294,10 +298,15 @@ render_nftables_rules() {
     tcp_ports+=(25 8443)
   fi
 
-  if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
+  if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 || "$has_arblarg" -eq 1 || "$has_social" -eq 1 || "$has_ap_relay" -eq 1 ]]; then
     tcp_ports+=(80 443)
     udp_ports+=(443)
   fi
+  if [[ "$has_arblarg" -eq 1 && "$(normalize_bool "${ARBLARG_VOICE_RELAY:-false}")" == "true" ]]; then
+    udp_ports+=(3478)
+  fi
+  # mail_bridge intentionally opens ZERO public ports (WireGuard/loopback only).
+  : "$has_bridge"
 
   if [[ "$has_maid" -eq 1 || "$has_maid_entry" -eq 1 ]]; then
     udp_ports+=(51820)
@@ -486,7 +495,7 @@ resolve_role_units() {
   rspamd_bool="$(normalize_bool "$rspamd_raw")"
 
   local -a units=()
-  local has_edge=0 has_ohttp=0 has_mta=0 has_kt=0 has_monarch=0 has_dns=0 has_maid=0 has_maid_entry=0 need_control_tls=0 need_edge_caddy=0
+  local has_edge=0 has_ohttp=0 has_mta=0 has_kt=0 has_monarch=0 has_dns=0 has_maid=0 has_maid_entry=0 has_arblarg=0 has_social=0 has_ap_relay=0 has_bridge=0 need_control_tls=0 need_edge_caddy=0
   role_enabled "$roles" "edge_proxy" && has_edge=1
   role_enabled "$roles" "ohttp_relay" && has_ohttp=1
   role_enabled "$roles" "mta_relay" && has_mta=1
@@ -495,17 +504,20 @@ resolve_role_units() {
   role_enabled "$roles" "dns_secondary" && has_dns=1
   role_enabled "$roles" "maid_exit" && has_maid=1
   role_enabled "$roles" "maid_entry" && has_maid_entry=1
+  role_enabled "$roles" "arblarg_node" && has_arblarg=1
+  role_enabled "$roles" "social_pds" && has_social=1
+  role_enabled "$roles" "ap_relay" && has_ap_relay=1
+  role_enabled "$roles" "mail_bridge" && has_bridge=1
   if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
     need_control_tls=1
   fi
-  if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
+  if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 || "$has_arblarg" -eq 1 || "$has_social" -eq 1 || "$has_ap_relay" -eq 1 ]]; then
     need_edge_caddy=1
   fi
 
   if [[ "$has_mta" -eq 1 ]]; then
-    if [[ "$rspamd_bool" == "true" ]]; then
-      units+=(elektrine-rspamd.service)
-    fi
+    # Spam, malware, DNSBL, and SPF/DKIM/DMARC filtering run natively in-process
+    # inside mta-inbound / mta-outbound via pure-Rust mta-filter (no Rspamd unit).
     units+=(elektrine-mta-outbound.service elektrine-mta-inbound.service)
   fi
 
@@ -538,6 +550,26 @@ resolve_role_units() {
 
   if [[ "$has_monarch" -eq 1 ]]; then
     units+=(elektrine-monarch.service)
+  fi
+
+  if [[ "$has_arblarg" -eq 1 ]]; then
+    units+=(elektrine-arblarg-node.service)
+  fi
+
+  if [[ "$has_social" -eq 1 ]]; then
+    units+=(elektrine-social-pds.service)
+  fi
+
+  if [[ "$has_arblarg" -eq 1 || "$has_social" -eq 1 ]]; then
+    units+=(elektrine-seal-node-apps-state.timer elektrine-seal-node-apps-shutdown.service)
+  fi
+
+  if [[ "$has_ap_relay" -eq 1 ]]; then
+    units+=(elektrine-ap-relay.service)
+  fi
+
+  if [[ "$has_bridge" -eq 1 ]]; then
+    units+=(elektrine-mail-bridge.service)
   fi
 
   local u
@@ -579,6 +611,14 @@ resolve_primary_role_binary() {
   fi
   if role_enabled "$norm_roles" "monarch_oracle"; then
     candidate="${bin_dir}/monarch"
+    [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+  fi
+  if role_enabled "$norm_roles" "arblarg_node" || role_enabled "$norm_roles" "social_pds" || role_enabled "$norm_roles" "ap_relay"; then
+    candidate="${bin_dir}/elektrine-node-apps"
+    [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
+  fi
+  if role_enabled "$norm_roles" "mail_bridge"; then
+    candidate="${bin_dir}/elektrined"
     [[ -f "$candidate" ]] && { printf '%s\n' "$candidate"; return 0; }
   fi
   if [[ -f "${bin_dir}/uki-seal" ]]; then
@@ -628,6 +668,37 @@ detect_rlimit_core_zero() {
 #   $1: hostname (fallback: $NODE_HOSTNAME)
 #   $2: roles CSV (fallback: $NODE_ROLES)
 #   $3: rspamd_enabled (fallback: $NODE_RSPAMD_ENABLED or false)
+ensure_attestation_ed25519_key() {
+  local key_pem="$1"
+  if [[ -L "$key_pem" ]]; then
+    echo "elektrine-node-bootstrap: ERROR refusing symlink attestation key ${key_pem}" >&2
+    return 1
+  fi
+  if [[ -e "$key_pem" && ! -f "$key_pem" ]]; then
+    echo "elektrine-node-bootstrap: ERROR attestation key path is not a regular file: ${key_pem}" >&2
+    return 1
+  fi
+  if [[ ! -f "$key_pem" ]]; then
+    local key_dir tmp_key
+    key_dir="$(dirname "$key_pem")"
+    mkdir -p "$key_dir"
+    umask 077
+    tmp_key="$(mktemp "${key_dir}/.attest-ed25519.tmp.XXXXXX")"
+    chmod 0600 "$tmp_key"
+    chown 0:0 "$tmp_key" 2>/dev/null || true
+    openssl genpkey -algorithm ED25519 -out "$tmp_key" >/dev/null 2>&1 || {
+      rm -f "$tmp_key"
+      return 1
+    }
+    chmod 0600 "$tmp_key"
+    chown 0:0 "$tmp_key" 2>/dev/null || true
+    mv -f "$tmp_key" "$key_pem"
+  else
+    chmod 0600 "$key_pem"
+    chown 0:0 "$key_pem" 2>/dev/null || true
+  fi
+}
+
 build_attestation_metadata() {
   local raw_hostname="${1:-${NODE_HOSTNAME:-}}"
   local raw_roles="${2:-${NODE_ROLES:-}}"
@@ -660,11 +731,7 @@ build_attestation_metadata() {
     key_pem="${ephemeral_tmp}/attest-ed25519.pem"
   fi
 
-  if [[ ! -f "$key_pem" ]]; then
-    umask 077
-    openssl genpkey -algorithm ED25519 -out "$key_pem" >/dev/null 2>&1
-    chmod 0600 "$key_pem"
-  fi
+  ensure_attestation_ed25519_key "$key_pem" || return 1
 
   local boot_id="${NODE_BOOT_ID:-}"
   if [[ -z "$boot_id" ]]; then
@@ -798,6 +865,12 @@ build_attestation_metadata() {
   local mlockall_active
   mlockall_active="$(detect_managed_daemons_mlockall)"
 
+  local node_apps_seq=""
+  local seq_file="${NODE_APPS_STATE_SEQ_FILE:-${NODE_RUN_DIR}/node-apps-state.seq}"
+  if [[ -r "$seq_file" && ! -L "$seq_file" ]]; then
+    node_apps_seq="$(tr -dc '0-9' < "$seq_file" 2>/dev/null || true)"
+  fi
+
   local json_out="" seal_bin=""
   seal_bin="$(_uki_seal_bin)" || return 1
   json_out="$(
@@ -826,6 +899,7 @@ build_attestation_metadata() {
       NODE_ATT_KERNEL_LOCKDOWN="$lockdown_mode" \
       NODE_ATT_ECH_CFG="$ech_cfg" \
       NODE_ATT_OHTTP_CFG="$ohttp_cfg" \
+      NODE_ATT_NODE_APPS_STATE_SEQ="$node_apps_seq" \
       NODE_ATT_PROC_MOUNTS_FILE="$proc_mounts_file" \
       NODE_ATT_PROC_MEMINFO_FILE="$proc_meminfo_file" \
       NODE_ATT_PROC_NET_DIR="${NODE_PROC_NET_DIR:-${proc_root}/net}" \
@@ -869,6 +943,12 @@ build_heartbeat_payload() {
     uptime_secs="$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo 0)"
   fi
 
+  local node_apps_seq=""
+  local seq_file="${NODE_APPS_STATE_SEQ_FILE:-${NODE_RUN_DIR}/node-apps-state.seq}"
+  if [[ -r "$seq_file" && ! -L "$seq_file" ]]; then
+    node_apps_seq="$(tr -dc '0-9' < "$seq_file" 2>/dev/null || true)"
+  fi
+
   local seal_bin=""
   seal_bin="$(_uki_seal_bin)" || return 1
     NODE_HB_ROLES="$norm_roles" \
@@ -877,6 +957,7 @@ build_heartbeat_payload() {
     NODE_HB_ONION="$onion_address" \
     NODE_HB_ECH="$ech_cfg" \
     NODE_HB_OHTTP="$ohttp_cfg" \
+    NODE_HB_NODE_APPS_STATE_SEQ="$node_apps_seq" \
     NODE_HB_NET_DIR="${NODE_SYS_CLASS_NET:-/sys/class/net}" \
     "$seal_bin" node-build-heartbeat
 }
@@ -900,7 +981,7 @@ compute_bootstrap_report_data_hex() {
 # (`elektrine.node_id`, `elektrine.control_plane`, `elektrine.bootstrap_nonce`):
 #   Generates an ephemeral X25519 keypair in RAM, binds it with node_id and
 #   bootstrap_nonce into 64-byte SEV-SNP REPORT_DATA, requests a hardware
-#   SEV-SNP attestation report, POSTs it to the control plane, and AES-256-GCM
+#   SEV-SNP attestation report, POSTs it to the origin, and AES-256-GCM
 #   decrypts the returned `node-bootstrap-box-v1` envelope directly into 0600
 #   RAM tmpfs `node.env` before scrubbing the ephemeral private key.
 bootstrap_node_env_from_cmdline() {
@@ -1020,6 +1101,20 @@ load_node_env() {
     return 1
   fi
 
+  # Compiled-Rust pre-parse gate: rejects symlinks, oversized files, NUL bytes,
+  # shell metacharacters, unknown keys, untrusted URLs, invalid roles, and
+  # constant-time role_mask_digest mismatches before root bash reads a line.
+  local seal_bin=""
+  if seal_bin="$(_uki_seal_bin 2>/dev/null)"; then
+    if ! "$seal_bin" node-verify-env --input "$env_file" >/dev/null; then
+      echo "elektrine-node-bootstrap: ERROR uki-seal node-verify-env rejected ${env_file}" >&2
+      return 1
+    fi
+  elif [[ -f /etc/elektrine-uki-native ]]; then
+    echo "elektrine-node-bootstrap: ERROR uki-seal binary missing on sealed UKI" >&2
+    return 1
+  fi
+
   NODE_PUBLIC_ID=""
   NODE_HOSTNAME=""
   NODE_ROLES=""
@@ -1035,6 +1130,7 @@ load_node_env() {
   NODE_TLS_CERT_SHA256=""
   NODE_HEARTBEAT_INTERVAL_SECS="60"
   NODE_KT_WITNESS_PUBLIC_KEY=""
+  NODE_MONARCH_R255_PUBKEY_HEX=""
   NODE_WG_PUBLIC_KEY=""
   NODE_ONION_ADDRESS=""
   EDGE_SITE_TOKEN=""
@@ -1049,7 +1145,21 @@ load_node_env() {
   KT_WITNESS_MIN_TREE_SIZE=""
   KT_WITNESS_REQUIRE_EXISTING_STATE=""
   KT_WITNESS_PEER_FLOOR_URLS=""
+  KT_WITNESS_PEER_PUBKEYS=""
   KT_WITNESS_REQUIRE_PEER_FLOOR=""
+  NODE_APP_RETENTION=""
+  NODE_THEME_JSON=""
+  ARBLARG_DOMAIN=""
+  ARBLARG_RETENTION_HOURS=""
+  ARBLARG_PERSISTENT_IDENTITY=""
+  ARBLARG_VOICE_RELAY=""
+  SOCIAL_PDS_DOMAIN=""
+  SOCIAL_PDS_HANDLE=""
+  SOCIAL_PDS_HANDLE_DOMAIN=""
+  SOCIAL_PDS_CHAR_LIMIT=""
+  AP_RELAY_TOKEN=""
+  MAIL_BRIDGE_BIND_MODE=""
+  MAIL_BRIDGE_LEASE_URL=""
 
   local dq_re='^"(.*)"$'
   local sq_re="^'(.*)'$"
@@ -1072,12 +1182,16 @@ load_node_env() {
       val="${BASH_REMATCH[1]}"
     fi
 
-    if [[ "$key" == "KT_WITNESS_LOGS" ]]; then
+    if [[ "$key" == "KT_WITNESS_LOGS" || "$key" == "KT_WITNESS_PEER_PUBKEYS" ]]; then
       if [[ -n "$val" && ! "$val" =~ $kt_logs_re ]]; then
-        echo "elektrine-node-bootstrap: ERROR invalid KT_WITNESS_LOGS format" >&2
+        echo "elektrine-node-bootstrap: ERROR invalid ${key} format" >&2
         return 1
       fi
-      KT_WITNESS_LOGS="$val"
+      if [[ "$key" == "KT_WITNESS_LOGS" ]]; then
+        KT_WITNESS_LOGS="$val"
+      else
+        KT_WITNESS_PEER_PUBKEYS="$val"
+      fi
       continue
     fi
 
@@ -1115,7 +1229,10 @@ load_node_env() {
       NODE_ONION_ADDRESS) NODE_ONION_ADDRESS="$val" ;;
       EDGE_SITE_TOKEN) EDGE_SITE_TOKEN="$val" ;;
       EDGE_SITE_HMAC_SECRET) EDGE_SITE_HMAC_SECRET="$val" ;;
-      EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX) EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX="$val" ;;
+      # Accepted for backward compatibility with older bootstrap payloads,
+      # but intentionally ignored: the origin Ed25519 pubkey is pinned
+      # inside the measured systemd units and must never be overridden.
+      EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX) : ;;
       EDGE_OHTTP_GATEWAY_URL) EDGE_OHTTP_GATEWAY_URL="$val" ;;
       MAID_SERVER_ID) MAID_SERVER_ID="$val" ;;
       MAID_FLEET_REGISTRATION_KEY) MAID_FLEET_REGISTRATION_KEY="$val" ;;
@@ -1124,6 +1241,19 @@ load_node_env() {
       KT_WITNESS_REQUIRE_EXISTING_STATE) KT_WITNESS_REQUIRE_EXISTING_STATE="$val" ;;
       KT_WITNESS_PEER_FLOOR_URLS) KT_WITNESS_PEER_FLOOR_URLS="$val" ;;
       KT_WITNESS_REQUIRE_PEER_FLOOR) KT_WITNESS_REQUIRE_PEER_FLOOR="$val" ;;
+      NODE_APP_RETENTION) NODE_APP_RETENTION="$val" ;;
+      NODE_THEME_JSON) NODE_THEME_JSON="$val" ;;
+      ARBLARG_DOMAIN) ARBLARG_DOMAIN="$val" ;;
+      ARBLARG_RETENTION_HOURS) ARBLARG_RETENTION_HOURS="$val" ;;
+      ARBLARG_PERSISTENT_IDENTITY) ARBLARG_PERSISTENT_IDENTITY="$val" ;;
+      ARBLARG_VOICE_RELAY) ARBLARG_VOICE_RELAY="$val" ;;
+      SOCIAL_PDS_DOMAIN) SOCIAL_PDS_DOMAIN="$val" ;;
+      SOCIAL_PDS_HANDLE) SOCIAL_PDS_HANDLE="$val" ;;
+      SOCIAL_PDS_HANDLE_DOMAIN) SOCIAL_PDS_HANDLE_DOMAIN="$val" ;;
+      SOCIAL_PDS_CHAR_LIMIT) SOCIAL_PDS_CHAR_LIMIT="$val" ;;
+      AP_RELAY_TOKEN) AP_RELAY_TOKEN="$val" ;;
+      MAIL_BRIDGE_BIND_MODE) MAIL_BRIDGE_BIND_MODE="$val" ;;
+      MAIL_BRIDGE_LEASE_URL) MAIL_BRIDGE_LEASE_URL="$val" ;;
       *)
         echo "elektrine-node-bootstrap: ERROR unknown key in ${env_file}: ${key}" >&2
         return 1
@@ -1169,6 +1299,11 @@ load_node_env() {
     return 1
   fi
 
+  if [[ -n "$MAIL_BRIDGE_LEASE_URL" ]] && ! is_allowed_api_url "$MAIL_BRIDGE_LEASE_URL"; then
+    echo "elektrine-node-bootstrap: ERROR untrusted MAIL_BRIDGE_LEASE_URL: ${MAIL_BRIDGE_LEASE_URL}" >&2
+    return 1
+  fi
+
   if [[ -n "$KT_WITNESS_REQUIRE_EXISTING_STATE" ]]; then
     case "$KT_WITNESS_REQUIRE_EXISTING_STATE" in
       1|0|true|false|on|off) ;;
@@ -1200,6 +1335,18 @@ load_node_env() {
     for peer_url in "${peer_urls[@]}"; do
       if ! is_allowed_api_url "$peer_url"; then
         echo "elektrine-node-bootstrap: ERROR untrusted KT_WITNESS_PEER_FLOOR_URLS entry: ${peer_url}" >&2
+        return 1
+      fi
+    done
+  fi
+
+  if [[ -n "$KT_WITNESS_PEER_PUBKEYS" ]]; then
+    local peer_pk=""
+    local -a peer_pks=()
+    IFS=';' read -ra peer_pks <<<"$KT_WITNESS_PEER_PUBKEYS"
+    for peer_pk in "${peer_pks[@]}"; do
+      if [[ ! "$peer_pk" =~ ^[A-Za-z0-9._/-]{1,128}\|[A-Za-z0-9+/=]{40,64}$ ]]; then
+        echo "elektrine-node-bootstrap: ERROR invalid KT_WITNESS_PEER_PUBKEYS entry" >&2
         return 1
       fi
     done
@@ -1387,10 +1534,6 @@ configure_role_runtime_env() {
 
   if [[ "$has_mta" -eq 1 ]]; then
     local mta_env="${NODE_ROLE_ENV_DIR}/mta.env"
-    local rspamd_socket=""
-    if [[ "$(normalize_bool "${NODE_RSPAMD_ENABLED:-false}")" == "true" ]]; then
-      rspamd_socket="/run/elektrine/rspamd.sock"
-    fi
     local mta_body
     mta_body="PHOENIX_BASE_URL=${ELEKTRINE_API_BASE_URL%/}
 MTA_WEBHOOK_URL=${ELEKTRINE_API_BASE_URL%/}/api/mta/inbound
@@ -1400,7 +1543,8 @@ MTA_OUTBOUND_API_KEY=${NODE_API_KEY}
 ELEKTRINE_MX_HOSTNAME=${NODE_HOSTNAME}
 ELEKTRINE_MX_ROLE=dedicated
 ELEKTRINE_PRIMARY_DOMAIN=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}
-ELEKTRINE_RSPAMD_SOCKET=${rspamd_socket}
+ELEKTRINE_FILTER_MODE=builtin
+ELEKTRINE_RSPAMD_SOCKET=
 ELEKTRINE_TLS_CERT=${tls_cert}
 ELEKTRINE_TLS_KEY=${tls_key}"
     _write_atomic "$mta_env" 0600 "$mta_body"
@@ -1421,12 +1565,37 @@ EDGE_PRODUCTION=1"
       edge_body="${edge_body}
 EDGE_SITE_HMAC_SECRET=${EDGE_SITE_HMAC_SECRET}"
     fi
-    if [[ -n "${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX:-}" ]]; then
-      edge_body="${edge_body}
-EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX}"
-    fi
+    # EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX is pinned inside elektrine-edge.service
+    # and must never be overridden via EnvironmentFile=.
     _write_atomic "$edge_env" 0600 "$edge_body"
     chown 0:0 "$edge_env" 2>/dev/null || true
+
+    # Least-privilege ACME-only env file for caddy.service (excludes HMAC/MASQUE secrets).
+    # Preserve the existing inode on bootstrap retry (no rename(2) over an already
+    # InaccessiblePaths-masked file, which would lazily detach bind mounts in running units).
+    local caddy_acme_env="${NODE_CADDY_ACME_ENV:-$(dirname "$NODE_ROLE_ENV_DIR")/caddy-acme.env}"
+    local caddy_acme_body
+    caddy_acme_body="EDGE_CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
+EDGE_SITE_TOKEN=${edge_token}"
+    if [[ -n "${EDGE_ECH_PUBLIC_NAME:-}" ]]; then
+      caddy_acme_body="${caddy_acme_body}
+EDGE_ECH_PUBLIC_NAME=${EDGE_ECH_PUBLIC_NAME}"
+    fi
+    if [[ -L "$caddy_acme_env" ]]; then
+      echo "elektrine-node-bootstrap: ERROR refusing symlink ${caddy_acme_env}" >&2
+      return 1
+    elif [[ -f "$caddy_acme_env" ]]; then
+      chmod 0600 "$caddy_acme_env"
+      chown 0:0 "$caddy_acme_env" 2>/dev/null || true
+      printf '%s\n' "$caddy_acme_body" > "$caddy_acme_env"
+    else
+      _write_atomic "$caddy_acme_env" 0600 "$caddy_acme_body"
+      chown 0:0 "$caddy_acme_env" 2>/dev/null || true
+    fi
+
+    if [[ -x /usr/local/sbin/elektrine-edge-masque-nft ]]; then
+      /usr/local/sbin/elektrine-edge-masque-nft 2>/dev/null || true
+    fi
   fi
 
   if role_enabled "$NODE_ROLES" "maid_exit" || role_enabled "$NODE_ROLES" "maid_entry"; then
@@ -1454,6 +1623,79 @@ MAID_FLEET_REGISTRATION_KEY=${MAID_FLEET_REGISTRATION_KEY}"
     _write_atomic "$maid_env" 0600 "$maid_body"
   fi
 
+  local resolved_raw_vault_dev="${ELEKTRINE_RAW_VAULT_DEV:-}"
+  if [[ -z "$resolved_raw_vault_dev" ]]; then
+    local mount_status_file="${NODE_UKI_MOUNT_STATUS_FILE:-/run/elektrine-uki-mount.status}"
+    if [[ -r "$mount_status_file" ]]; then
+      resolved_raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$mount_status_file" 2>/dev/null || true)"
+    fi
+  fi
+
+  if role_enabled "$NODE_ROLES" "arblarg_node"; then
+    local arblarg_env="${NODE_ROLE_ENV_DIR}/arblarg.env"
+    local arblarg_body
+    arblarg_body="ARBLARG_DOMAIN=${ARBLARG_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
+ARBLARG_ADMIN_TOKEN=${NODE_API_KEY}
+ARBLARG_RETENTION_HOURS=${ARBLARG_RETENTION_HOURS:-24}
+ARBLARG_PERSISTENT_IDENTITY=${ARBLARG_PERSISTENT_IDENTITY:-true}
+ARBLARG_VOICE_RELAY=${ARBLARG_VOICE_RELAY:-false}
+NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
+NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
+NODE_HOSTNAME=${NODE_HOSTNAME}
+NODE_THEME_JSON=${NODE_THEME_JSON:-}"
+    _write_atomic "$arblarg_env" 0600 "$arblarg_body"
+    chown 0:0 "$arblarg_env" 2>/dev/null || true
+  fi
+
+  if role_enabled "$NODE_ROLES" "social_pds"; then
+    local social_env="${NODE_ROLE_ENV_DIR}/social-pds.env"
+    local social_body
+    social_body="SOCIAL_PDS_DOMAIN=${SOCIAL_PDS_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
+SOCIAL_PDS_HANDLE=${SOCIAL_PDS_HANDLE:-me}
+SOCIAL_PDS_HANDLE_DOMAIN=${SOCIAL_PDS_HANDLE_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
+SOCIAL_PDS_CHAR_LIMIT=${SOCIAL_PDS_CHAR_LIMIT:-5000}
+SOCIAL_PDS_ADMIN_TOKEN=${NODE_API_KEY}
+NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
+NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
+NODE_HOSTNAME=${NODE_HOSTNAME}
+NODE_THEME_JSON=${NODE_THEME_JSON:-}"
+    _write_atomic "$social_env" 0600 "$social_body"
+    chown 0:0 "$social_env" 2>/dev/null || true
+  fi
+
+  if role_enabled "$NODE_ROLES" "ap_relay"; then
+    local ap_env="${NODE_ROLE_ENV_DIR}/ap-relay.env"
+    local ap_body
+    ap_body="AP_RELAY_TOKEN=${AP_RELAY_TOKEN:-${NODE_API_KEY}}
+NODE_HOSTNAME=${NODE_HOSTNAME}"
+    _write_atomic "$ap_env" 0600 "$ap_body"
+    chown 0:0 "$ap_env" 2>/dev/null || true
+  fi
+
+  if role_enabled "$NODE_ROLES" "mail_bridge"; then
+    local bridge_env="${NODE_ROLE_ENV_DIR}/mail-bridge.env"
+    local wg_iface="${MAIL_BRIDGE_WG_IFACE:-wg0}"
+    local wg_ip=""
+    if command -v ip >/dev/null 2>&1; then
+      wg_ip="$(ip -4 -o addr show dev "$wg_iface" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+    fi
+    if [[ -z "$wg_ip" ]]; then
+      wg_ip="${MAIL_BRIDGE_WG_IP:-127.0.0.1}"
+    fi
+    local bridge_body
+    bridge_body="ELEKTRINE_API_BASE_URL=${ELEKTRINE_API_BASE_URL%/}
+ELEKTRINE_VAULT_PATH=/var/lib/elektrine-node-apps/mail-bridge
+ELEKTRINE_IMAP_BIND=${wg_ip}:1143
+ELEKTRINE_SMTP_BIND=${wg_ip}:1025
+ELEKTRINE_WEBDAV_BIND=${wg_ip}:8081
+MAIL_BRIDGE_BIND_MODE=${MAIL_BRIDGE_BIND_MODE:-wireguard_only}
+MAIL_BRIDGE_LEASE_URL=${MAIL_BRIDGE_LEASE_URL:-}
+NODE_API_KEY=${NODE_API_KEY}
+NODE_HOSTNAME=${NODE_HOSTNAME}"
+    _write_atomic "$bridge_env" 0600 "$bridge_body"
+    chown 0:0 "$bridge_env" 2>/dev/null || true
+  fi
+
   if role_enabled "$NODE_ROLES" "dns_secondary"; then
     local dns_env="${NODE_ROLE_ENV_DIR}/dns-mirror.env"
     local pub_iface="${NODE_PUBLIC_IFACE:-$(detect_public_iface)}"
@@ -1468,10 +1710,8 @@ DNS_MIRROR_NODE_PUBLIC_ID=${NODE_PUBLIC_ID}
 DNS_MIRROR_API_KEY=${NODE_API_KEY}
 DNS_MIRROR_PRODUCTION=1
 DNS_MIRROR_POLL_INTERVAL_SECS=30"
-    if [[ -n "${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX:-}" ]]; then
-      dns_body="${dns_body}
-DNS_MIRROR_ED25519_PUBKEY_HEX=${EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX}"
-    fi
+    # DNS_MIRROR_ED25519_PUBKEY_HEX is pinned inside elektrine-dns-mirror.service
+    # and must never be overridden via EnvironmentFile=.
     if [[ -n "$pub_v4" ]]; then
       dns_body="${dns_body}
 DNS_MIRROR_LISTEN_V4=${pub_v4}:53"
@@ -1515,6 +1755,10 @@ KT_WITNESS_REQUIRE_EXISTING_STATE=${KT_WITNESS_REQUIRE_EXISTING_STATE}"
     if [[ -n "${KT_WITNESS_PEER_FLOOR_URLS:-}" ]]; then
       kt_body="${kt_body}
 KT_WITNESS_PEER_FLOOR_URLS=${KT_WITNESS_PEER_FLOOR_URLS}"
+    fi
+    if [[ -n "${KT_WITNESS_PEER_PUBKEYS:-}" ]]; then
+      kt_body="${kt_body}
+KT_WITNESS_PEER_PUBKEYS=${KT_WITNESS_PEER_PUBKEYS}"
     fi
     if [[ -n "${KT_WITNESS_REQUIRE_PEER_FLOOR:-}" ]]; then
       kt_body="${kt_body}
@@ -1561,6 +1805,8 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
+  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
+  respond @monarch_denied 403
   @monarch_paths path /oracle /oracle/* /v1/oracle/* /api/v1/blind/*
   handle @monarch_paths {
     reverse_proxy 127.0.0.1:18081
@@ -1593,6 +1839,8 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
+  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
+  respond @monarch_denied 403
   @monarch_paths path /oracle /oracle/* /v1/oracle/* /api/v1/blind/*
   handle @monarch_paths {
     reverse_proxy 127.0.0.1:18081
@@ -1615,6 +1863,8 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
+  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
+  respond @monarch_denied 403
   handle {
     reverse_proxy 127.0.0.1:18081
   }
@@ -1641,6 +1891,8 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
+  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
+  respond @monarch_denied 403
   reverse_proxy 127.0.0.1:18081
 }"
     fi
@@ -1729,6 +1981,82 @@ import /run/elektrine-edge/certs/platform-tls*.caddy"
     chown 0:10001 "${edge_caddy_dir}/node-edge.caddy" 2>/dev/null || true
   else
     rm -f "${edge_caddy_dir}/node-edge.caddy"
+  fi
+
+  local has_arblarg=0 has_social=0 has_ap_relay=0
+  role_enabled "$NODE_ROLES" "arblarg_node" && has_arblarg=1
+  role_enabled "$NODE_ROLES" "social_pds" && has_social=1
+  role_enabled "$NODE_ROLES" "ap_relay" && has_ap_relay=1
+
+  if [[ "$has_arblarg" -eq 1 || "$has_social" -eq 1 || "$has_ap_relay" -eq 1 ]]; then
+    mkdir -p "$edge_caddy_dir"
+    chmod 0750 "$edge_caddy_dir"
+    chown 0:10001 "$edge_caddy_dir" 2>/dev/null || true
+
+    local site_addrs=""
+    local listen_suffix=""
+    local bind_line=""
+    if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
+      listen_suffix=":18443"
+      bind_line="  bind 127.0.0.1"
+    fi
+    if [[ -n "${NODE_HOSTNAME:-}" ]]; then
+      site_addrs="https://${NODE_HOSTNAME}${listen_suffix}"
+    fi
+    if [[ -n "${NODE_CUSTOM_DOMAIN:-}" && "${NODE_CUSTOM_DOMAIN}" != "${NODE_HOSTNAME:-}" ]]; then
+      if [[ -n "$site_addrs" ]]; then
+        site_addrs="${site_addrs}, https://${NODE_CUSTOM_DOMAIN}${listen_suffix}"
+      else
+        site_addrs="https://${NODE_CUSTOM_DOMAIN}${listen_suffix}"
+      fi
+    fi
+    if [[ -z "$site_addrs" ]]; then
+      site_addrs="https://${listen_suffix}"
+    fi
+
+    local routes=""
+    if [[ "$has_arblarg" -eq 1 ]]; then
+      routes="${routes}
+  @arblarg_paths path /.well-known/_arblarg /.well-known/_arblarg/* /_arblarg/* /invite/*
+  handle @arblarg_paths {
+    reverse_proxy 127.0.0.1:18410
+  }"
+    fi
+    if [[ "$has_social" -eq 1 ]]; then
+      routes="${routes}
+  @social_paths path /.well-known/webfinger /.well-known/nodeinfo /.well-known/atproto-did /.well-known/did.json /nodeinfo/* /users/* /inbox /@* /xrpc/* /api/v1/* /feed.xml
+  handle @social_paths {
+    reverse_proxy 127.0.0.1:18420
+  }"
+    fi
+    if [[ "$has_ap_relay" -eq 1 ]]; then
+      routes="${routes}
+  @ap_relay_paths path /v1/fetch
+  handle @ap_relay_paths {
+    reverse_proxy 127.0.0.1:18430
+  }"
+    fi
+
+    local default_upstream="127.0.0.1:18430"
+    if [[ "$has_social" -eq 1 ]]; then
+      default_upstream="127.0.0.1:18420"
+    elif [[ "$has_arblarg" -eq 1 ]]; then
+      default_upstream="127.0.0.1:18410"
+    fi
+
+    local apps_caddy_snippet="${site_addrs} {
+${bind_line}
+  log {
+    output discard
+  }${routes}
+  handle {
+    reverse_proxy ${default_upstream}
+  }
+}"
+    _write_atomic "${edge_caddy_dir}/node-apps.caddy" 0640 "$apps_caddy_snippet"
+    chown 0:10001 "${edge_caddy_dir}/node-apps.caddy" 2>/dev/null || true
+  else
+    rm -f "${edge_caddy_dir}/node-apps.caddy"
   fi
 }
 
@@ -1883,10 +2211,15 @@ main() {
   case "$cmd" in
     bootstrap)
       umask 077
+      local mount_status="${UKI_MOUNT_STATUS_FILE:-/run/elektrine-uki-mount.status}"
+      if [[ -f "$mount_status" ]] && grep -Eq '(ROLLBACK_REJECTED|MISSING_RAW_VAULT_REJECTED)' "$mount_status" 2>/dev/null; then
+        echo "elektrine-node-bootstrap: ERROR refusing bootstrap after ELKRAW01 anti-rollback rejection in ${mount_status}" >&2
+        return 1
+      fi
       mkdir -p "$NODE_RUN_DIR"
       if [[ "$NODE_RUN_DIR" == "/run/elektrine" ]] && command -v getent >/dev/null 2>&1 && getent group elektrine >/dev/null 2>&1; then
         chown 0:10001 "$NODE_RUN_DIR" 2>/dev/null || true
-        chmod 1770 "$NODE_RUN_DIR"
+        chmod 0750 "$NODE_RUN_DIR"
       else
         chmod 0755 "$NODE_RUN_DIR"
       fi
@@ -1903,6 +2236,10 @@ main() {
 
       apply_node_firewall
       configure_role_runtime_env
+      # Pre-generate the node attestation Ed25519 key BEFORE starting any role
+      # daemon (especially UID 0 maid-node) so systemd InaccessiblePaths always
+      # overmounts an existing file in every role unit's mount namespace.
+      ensure_attestation_ed25519_key "$NODE_ATTEST_KEY_PEM"
       start_enabled_role_units
       wait_for_role_units
       collect_live_role_keys

@@ -19,6 +19,9 @@ SUITE_REPO="${ELEKTRINE_SUITE_REPO:-https://github.com/elektrine-hq/elektrine-su
 MTA_REF="${ELEKTRINE_MTA_REF:-main}"
 MAID_REF="${ELEKTRINE_MAID_REF:-main}"
 SUITE_REF="${ELEKTRINE_SUITE_REF:-main}"
+OVMF_PATH=""
+VCPUS="${UKI_VCPU_COUNT:-1}"
+VCPU_TYPE="${UKI_VCPU_TYPE:-EPYC-Milan}"
 KEEP_CONTEXT=0
 
 usage() {
@@ -29,6 +32,9 @@ Options:
   --profile <mx|maid|edge|node>  UKI profile to build (default: mx, or read from --manifest)
   --manifest <path>                   Published elektrine-<profile>.manifest.json to reproduce & verify
   --out <dir>                         Output directory (default: ./out)
+  --ovmf <path/to/OVMF.fd>            Independent OVMF firmware image for local sev-snp-measure verification
+  --vcpus <n>                         vCPU count for --ovmf sev-snp-measure (default: 1)
+  --vcpu-type <type>                  vCPU model for --ovmf sev-snp-measure (default: EPYC-Milan)
   --mta-ref <git-ref>                 Branch/tag/commit for elektrine-hq/elektrine-mta (default: main)
   --maid-ref <git-ref>                Branch/tag/commit for elektrine-hq/maid-node (default: main)
   --suite-ref <git-ref>               Branch/tag/commit for elektrine-hq/elektrine-suite (default: main)
@@ -55,6 +61,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --out)
       OUT_DIR="${2:?missing value for --out}"
+      shift 2
+      ;;
+    --ovmf)
+      OVMF_PATH="${2:?missing value for --ovmf}"
+      shift 2
+      ;;
+    --vcpus)
+      VCPUS="${2:?missing value for --vcpus}"
+      shift 2
+      ;;
+    --vcpu-type)
+      VCPU_TYPE="${2:?missing value for --vcpu-type}"
       shift 2
       ;;
     --mta-ref)
@@ -115,16 +133,33 @@ if isinstance(m.get("forbid_ext4_data"), bool):
     emit("M_FORBID_EXT4_DATA", "1" if m.get("forbid_ext4_data") else "0", r"[01]")
 if isinstance(m.get("migrate_ext4_to_raw"), bool):
     emit("M_MIGRATE_EXT4_TO_RAW", "1" if m.get("migrate_ext4_to_raw") else "0", r"[01]")
+if isinstance(m.get("require_smt_disabled"), bool):
+    emit("M_REQUIRE_SMT_DISABLED", "1" if m.get("require_smt_disabled") else "0", r"[01]")
+emit("M_EDGE_PLATFORM_CERT_MODE", m.get("edge_platform_cert_mode"), r"(acme_ram|synced)")
 trees = m.get("source_trees") or {}
 emit("M_MTA_TREE", trees.get("elektrine_mta"), tree_re)
 emit("M_MAID_TREE", trees.get("maid_node"), tree_re)
 emit("M_SUITE_TREE", trees.get("elektrine_suite"), tree_re)
 emit("M_UKI_TREE", trees.get("elektrine_uki"), tree_re)
 emit("M_RSPAMD_TREE", trees.get("rspamd_config"), tree_re)
+commits = m.get("source_commits") or {}
+commit_re = r"[0-9a-fA-F]{7,40}"
+emit("M_MTA_COMMIT", commits.get("elektrine_mta"), commit_re)
+emit("M_MAID_COMMIT", commits.get("maid_node"), commit_re)
+emit("M_SUITE_COMMIT", commits.get("elektrine_suite"), commit_re)
 PY
   )"
   [[ -n "${M_PROFILE:-}" ]] && PROFILE="$M_PROFILE"
   EXPECTED_SHA="${M_SHA:-}"
+  if [[ "$MTA_REF" == "main" && -n "${M_MTA_COMMIT:-}" ]]; then
+    MTA_REF="$M_MTA_COMMIT"
+  fi
+  if [[ "$MAID_REF" == "main" && -n "${M_MAID_COMMIT:-}" ]]; then
+    MAID_REF="$M_MAID_COMMIT"
+  fi
+  if [[ "$SUITE_REF" == "main" && -n "${M_SUITE_COMMIT:-}" ]]; then
+    SUITE_REF="$M_SUITE_COMMIT"
+  fi
   if [[ -z "${UKI_DEBIAN_SNAPSHOT:-}" && -n "${M_DEBIAN_SNAPSHOT:-}" ]]; then
     export UKI_DEBIAN_SNAPSHOT="$M_DEBIAN_SNAPSHOT"
   fi
@@ -139,6 +174,12 @@ PY
   fi
   if [[ -z "${UKI_MIGRATE_EXT4_TO_RAW:-}" && -n "${M_MIGRATE_EXT4_TO_RAW:-}" ]]; then
     export UKI_MIGRATE_EXT4_TO_RAW="$M_MIGRATE_EXT4_TO_RAW"
+  fi
+  if [[ -z "${UKI_REQUIRE_SMT_DISABLED:-}" && -n "${M_REQUIRE_SMT_DISABLED:-}" ]]; then
+    export UKI_REQUIRE_SMT_DISABLED="$M_REQUIRE_SMT_DISABLED"
+  fi
+  if [[ -z "${UKI_EDGE_PLATFORM_CERT_MODE:-}" && -n "${M_EDGE_PLATFORM_CERT_MODE:-}" ]]; then
+    export UKI_EDGE_PLATFORM_CERT_MODE="$M_EDGE_PLATFORM_CERT_MODE"
   fi
   if [[ -z "${UKI_MTA_TREE_SHA:-}" && -n "${M_MTA_TREE:-}" ]]; then
     export UKI_MTA_TREE_SHA="$M_MTA_TREE"
@@ -213,10 +254,25 @@ clone_or_copy_repo() {
     rm -rf "${dest}/.git" "${dest}/target"
   else
     echo "Fetching ${url} (${ref}) -> ${name}"
+    if [[ -n "$MANIFEST_PATH" && "$ref" == "main" ]]; then
+      echo "WARNING: --manifest did not specify a pinned commit for ${name} and no --${name%%-*}-ref was passed; cloning floating 'main'." >&2
+    fi
     git clone --depth 1 --branch "$ref" "$url" "$dest" 2>/dev/null || {
       git clone "$url" "$dest"
-      git -C "$dest" checkout "$ref"
+      if ! git -C "$dest" checkout "$ref"; then
+        echo "ERROR: ref '${ref}' does not exist in ${url}. Pass --${name%%-*}-ref <ref> (a commit/tag present in ${url}) to override." >&2
+        exit 1
+      fi
     }
+    local cloned_sha=""
+    cloned_sha="$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)"
+    if [[ -n "$cloned_sha" ]]; then
+      case "$name" in
+        elektrine-mta) export UKI_MTA_COMMIT="${UKI_MTA_COMMIT:-$cloned_sha}" ;;
+        maid-node) export UKI_MAID_COMMIT="${UKI_MAID_COMMIT:-$cloned_sha}" ;;
+        elektrine-suite) export UKI_SUITE_COMMIT="${UKI_SUITE_COMMIT:-$cloned_sha}" ;;
+      esac
+    fi
     rm -rf "${dest}/.git"
   fi
 }
@@ -267,4 +323,52 @@ for key in ("bootstrap_pubkey_sha256", "servury_expected_measurements", "vpsbg_e
 print("MATCH: reproduced manifest measurements and bootstrap pubkey pin verified.")
 PY
   fi
+fi
+
+if [[ -n "$OVMF_PATH" ]]; then
+  if [[ ! -f "$OVMF_PATH" ]]; then
+    echo "Error: --ovmf file not found: ${OVMF_PATH}" >&2
+    exit 1
+  fi
+  ACTUAL_OVMF_SHA="$(sha256sum "$OVMF_PATH" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  echo "Independent OVMF SHA-256: ${ACTUAL_OVMF_SHA}"
+  if [[ -n "${M_OVMF_SHA256:-}" ]]; then
+    EXPECTED_OVMF_SHA="$(printf '%s' "$M_OVMF_SHA256" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$ACTUAL_OVMF_SHA" != "$EXPECTED_OVMF_SHA" ]]; then
+      echo "MISMATCH: OVMF SHA-256 (${ACTUAL_OVMF_SHA}) != manifest ovmf_sha256 (${EXPECTED_OVMF_SHA})" >&2
+      exit 1
+    fi
+    echo "MATCH: OVMF SHA-256 matches published manifest."
+  fi
+  if command -v sev-snp-measure >/dev/null 2>&1; then
+    MEASURED_LD="$(sev-snp-measure --mode snp --vcpus="$VCPUS" --vcpu-type="$VCPU_TYPE" --ovmf="$OVMF_PATH" --kernel="${OUT_DIR}/elektrine-${PROFILE}.efi" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    echo "Independent sev-snp-measure (${VCPU_TYPE}, vcpus=${VCPUS}): ${MEASURED_LD}"
+    if [[ -n "$MANIFEST_PATH" ]]; then
+      python3 - "$MANIFEST_PATH" "$MEASURED_LD" "$VCPUS" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+measured = sys.argv[2].strip().lower()
+vcpus = str(sys.argv[3])
+known = set()
+for table_key in ("servury_expected_measurements", "vpsbg_expected_measurements"):
+    tbl = manifest.get(table_key) or {}
+    if isinstance(tbl, dict):
+        for rel_map in tbl.values():
+            if isinstance(rel_map, dict) and vcpus in rel_map:
+                known.add(str(rel_map[vcpus]).strip().lower())
+if known and measured not in known:
+    raise SystemExit(
+        f"MISMATCH: independent sev-snp-measure ({measured}) is not in manifest expected measurements for vcpus={vcpus} ({sorted(known)})"
+    )
+if known:
+    print(f"MATCH: independent sev-snp-measure matches manifest expected measurement for vcpus={vcpus}!")
+PY
+    fi
+  else
+    echo "Notice: install sev-snp-measure to compute independent SEV-SNP launch digest against ${OVMF_PATH}." >&2
+  fi
+else
+  echo "Notice: --ovmf not provided; expected measurements in the manifest rely on provider pre-hashes in vendor-context." >&2
+  echo "        Pass --ovmf /path/to/OVMF.fd to verify launch digests independently of Elektrine's vendor-context." >&2
 fi

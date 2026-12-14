@@ -89,7 +89,7 @@ COPY elektrine-suite/ /build/elektrine-suite/
 COPY elektrine-mta/crates/elektrine-core/ /build/elektrine-mta/crates/elektrine-core/
 
 RUN find crates ../elektrine-mta/crates/elektrine-core -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
- && cargo build --locked --release --bin kt-witness
+ && cargo build --locked --release --bin kt-witness --bin elektrined
 
 FROM ${RUST_IMAGE} AS uki-seal-builder
 ARG SOURCE_DATE_EPOCH=0
@@ -117,7 +117,7 @@ COPY elektrine-mta/Cargo.toml elektrine-mta/Cargo.lock ./
 COPY elektrine-mta/crates/ ./crates/
 
 RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
- && cargo build --locked --release --bin elektrine-edge --bin monarch --bin elektrine-dns-mirror
+ && cargo build --locked --release --bin elektrine-edge --bin monarch --bin elektrine-dns-mirror --bin elektrine-node-apps
 
 FROM ${DEBIAN_IMAGE} AS uki-builder-base
 ARG SOURCE_DATE_EPOCH=0
@@ -179,7 +179,6 @@ COPY deploy/ /src/deploy/
 COPY apps/elektrine/priv/security/servury_measured_releases.json /src/apps/elektrine/priv/security/servury_measured_releases.json
 COPY apps/elektrine/priv/security/vpsbg_measured_releases.json /src/apps/elektrine/priv/security/vpsbg_measured_releases.json
 COPY scripts/ /src/scripts/
-COPY elektrine-mta/config/rspamd/ /src/elektrine-mta/config/rspamd/
 
 RUN mkdir -p /out
 
@@ -195,7 +194,9 @@ FROM uki-builder-base AS uki-builder-edge
 COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
 COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch
 COPY --from=edge-builder /build/target/release/elektrine-dns-mirror /usr/local/bin/elektrine-dns-mirror
+COPY --from=edge-builder /build/target/release/elektrine-node-apps /usr/local/bin/elektrine-node-apps
 COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness /usr/local/bin/kt-witness
+COPY --from=kt-witness-builder /build/elektrine-suite/target/release/elektrined /usr/local/bin/elektrined
 COPY --from=caddy-builder /out/caddy-v2 /usr/local/bin/caddy-v2
 
 FROM uki-builder-base AS uki-builder-node
@@ -204,7 +205,9 @@ COPY --from=mta-builder /build/target/release/mta-outbound /usr/local/bin/mta-ou
 COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
 COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch
 COPY --from=edge-builder /build/target/release/elektrine-dns-mirror /usr/local/bin/elektrine-dns-mirror
+COPY --from=edge-builder /build/target/release/elektrine-node-apps /usr/local/bin/elektrine-node-apps
 COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness /usr/local/bin/kt-witness
+COPY --from=kt-witness-builder /build/elektrine-suite/target/release/elektrined /usr/local/bin/elektrined
 COPY --from=caddy-builder /out/caddy-v2 /usr/local/bin/caddy-v2
 COPY deploy/uki/scripts/elektrine-node-bootstrap.sh /usr/local/sbin/elektrine-node-bootstrap
 RUN chmod 0755 /usr/local/sbin/elektrine-node-bootstrap

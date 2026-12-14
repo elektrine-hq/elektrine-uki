@@ -255,7 +255,8 @@ assert_contains "$units_kt" "elektrine-seal-kt-witness-state.timer" "kt_witness 
 assert_contains "$units_kt" "elektrine-node-control-tls.service" "kt_witness enables isolated control TLS wrapper for :8443"
 
 units_mta_rspamd="$(resolve_role_units "mta_relay" "true")"
-assert_contains "$units_mta_rspamd" "elektrine-rspamd.service" "mta_relay with rspamd=true starts rspamd"
+assert_contains "$units_mta_rspamd" "elektrine-mta-inbound.service" "mta_relay with spam filter=true starts mta-inbound"
+assert_not_contains "$units_mta_rspamd" "elektrine-rspamd.service" "mta_relay uses builtin mta-filter (never starts legacy rspamd)"
 
 units_maid_rspamd="$(resolve_role_units "maid_exit" "true")"
 assert_eq "elektrine-maid-agent.service" "$units_maid_rspamd" \
@@ -293,6 +294,56 @@ nft_entry="$(render_nftables_rules "maid_entry")"
 assert_contains "$nft_entry" 'iifname "eth0" udp dport { 51820 } accept' "maid_entry opens UDP 51820"
 assert_contains "$nft_entry" 'iifname "wg*" oifname "wgt*" accept' "maid_entry forwards client wg* strictly into wgt* exit trunks"
 assert_not_contains "$nft_entry" 'iifname "wg*" oifname "eth0" accept' "maid_entry forbids direct open-web egress out eth0"
+
+units_arblarg="$(resolve_role_units "arblarg_node" "false")"
+assert_contains "$units_arblarg" "elektrine-arblarg-node.service" "arblarg_node enables elektrine-arblarg-node.service"
+assert_contains "$units_arblarg" "elektrine-seal-node-apps-state.timer" "arblarg_node enables root node-apps-state seal timer"
+assert_contains "$units_arblarg" "caddy.service" "arblarg_node enables caddy.service for HTTPS"
+nft_arblarg="$(render_nftables_rules "arblarg_node")"
+assert_contains "$nft_arblarg" 'iifname "eth0" tcp dport { 80, 443 } accept' "arblarg_node opens HTTP/HTTPS"
+assert_not_contains "$nft_arblarg" "3478" "arblarg_node keeps UDP 3478 closed when voice_relay=false"
+assert_contains "$nft_arblarg" "tcp dport 25 counter drop" "arblarg_node blocks TCP 25"
+nft_arblarg_voice="$(ARBLARG_VOICE_RELAY=true render_nftables_rules "arblarg_node")"
+assert_contains "$nft_arblarg_voice" "3478" "arblarg_node opens UDP 3478 when ARBLARG_VOICE_RELAY=true"
+
+units_social="$(resolve_role_units "social_pds" "false")"
+assert_contains "$units_social" "elektrine-social-pds.service" "social_pds enables elektrine-social-pds.service"
+assert_contains "$units_social" "caddy.service" "social_pds enables caddy.service for HTTPS"
+
+units_ap_relay="$(resolve_role_units "ap_relay" "false")"
+assert_contains "$units_ap_relay" "elektrine-ap-relay.service" "ap_relay enables elektrine-ap-relay.service"
+assert_contains "$units_ap_relay" "caddy.service" "ap_relay enables caddy.service"
+
+units_bridge="$(resolve_role_units "mail_bridge" "false")"
+assert_contains "$units_bridge" "elektrine-mail-bridge.service" "mail_bridge enables elektrine-mail-bridge.service"
+assert_not_contains "$units_bridge" "caddy.service" "mail_bridge alone does not start public caddy.service"
+nft_bridge="$(render_nftables_rules "mail_bridge")"
+assert_not_contains "$nft_bridge" 'iifname "eth0" tcp dport' "mail_bridge alone opens zero public TCP ports"
+assert_contains "$nft_bridge" "tcp dport 25 counter drop" "mail_bridge blocks TCP 25"
+assert_contains "$nft_bridge" "tcp dport 22 counter drop" "mail_bridge blocks TCP 22"
+
+apps_caddy_dir="${TMP_ROOT}/apps_caddy"
+apps_env_dir="${TMP_ROOT}/apps_role_env"
+mkdir -p "$apps_caddy_dir" "$apps_env_dir"
+(
+  NODE_ROLES="ap_relay,arblarg_node,social_pds"
+  NODE_PUBLIC_ID="nod_apps01"
+  NODE_HOSTNAME="apps01.nodes.elektrine.net"
+  NODE_CUSTOM_DOMAIN="guild.example.org"
+  NODE_API_KEY="node-secret-apps"
+  ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_ROLE_ENV_DIR="$apps_env_dir"
+  NODE_CADDY_SNIPPET_DIR="$apps_caddy_dir"
+  NODE_RUN_DIR="${TMP_ROOT}/apps_run"
+  mkdir -p "$NODE_RUN_DIR"
+  configure_role_runtime_env
+)
+assert_eq "$([[ -f "${apps_caddy_dir}/node-apps.caddy" ]] && echo yes || echo no)" "yes" "arblarg/social/ap_relay writes node-apps.caddy"
+apps_caddy_content="$(cat "${apps_caddy_dir}/node-apps.caddy")"
+assert_contains "$apps_caddy_content" "https://apps01.nodes.elektrine.net, https://guild.example.org" "node-apps.caddy binds both node hostname and custom domain"
+assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18410" "node-apps.caddy routes arblarg_node"
+assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18420" "node-apps.caddy routes social_pds"
+assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18430" "node-apps.caddy routes ap_relay"
 
 # -- 5. Signed Attestation Metadata & SEV-SNP REPORT_DATA Binding ------------
 
@@ -593,8 +644,8 @@ assert_contains "$edge_generated" "EDGE_OHTTP_GATEWAY_URL=https://elektrine.com/
   "configure_role_runtime_env writes default EDGE_OHTTP_GATEWAY_URL"
 assert_contains "$edge_generated" "EDGE_SITE_HMAC_SECRET=edge_hmac_secret_val" \
   "configure_role_runtime_env forwards EDGE_SITE_HMAC_SECRET"
-assert_contains "$edge_generated" "EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
-  "configure_role_runtime_env forwards EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX"
+assert_not_contains "$edge_generated" "EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=" \
+  "configure_role_runtime_env does NOT override unit-pinned EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX"
 assert_contains "$maid_generated" "API_KEY=secret_node_api_key" \
   "configure_role_runtime_env writes API_KEY for maid_exit"
 assert_contains "$maid_generated" "DNS_FILTERING_RELAY=1" \
@@ -990,7 +1041,7 @@ if command -v elixir >/dev/null 2>&1; then
     "compute_bootstrap_report_data_hex matches Elixir SHA-512 REPORT_DATA bit-for-bit"
 fi
 
-# -- 8. Control Plane API Endpoint Assertions --------------------------------
+# -- 8. Origin API Endpoint Assertions --------------------------------
 
 bootstrap_src="$(cat "$BOOTSTRAP_SH")"
 assert_contains "$bootstrap_src" '/api/compute/nodes/${node_id}/bootstrap' \
@@ -1085,11 +1136,11 @@ assert_contains "$(cat "${ohttp_caddy_dir}/node-edge.caddy")" "https://${NODE_HO
 assert_contains "$(cat "${ohttp_caddy_dir}/node-8443.caddy")" "auto_https off" \
   "node-8443.caddy runs standalone with auto_https off"
 
-# 9e. mta.env clears ELEKTRINE_RSPAMD_SOCKET when rspamd=false and enables it when rspamd=true
-assert_contains "$(cat "${mta_only_env_dir}/mta.env")" "ELEKTRINE_RSPAMD_SOCKET=" \
-  "mta.env explicitly sets empty ELEKTRINE_RSPAMD_SOCKET when rspamd=false"
+# 9e. mta.env always enables builtin pure-Rust mta-filter (never uses legacy rspamd socket)
+assert_contains "$(cat "${mta_only_env_dir}/mta.env")" "ELEKTRINE_FILTER_MODE=builtin" \
+  "mta.env always enables builtin pure-Rust mta-filter for mta_relay"
 assert_not_contains "$(cat "${mta_only_env_dir}/mta.env")" "ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock" \
-  "mta.env does not enable rspamd socket when rspamd=false"
+  "mta.env never sets legacy rspamd socket"
 
 mta_rspamd_env_dir="${TMP_ROOT}/role_env_mta_rspamd"
 NODE_ROLES="mta_relay"
@@ -1101,8 +1152,8 @@ NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
 NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
   configure_role_runtime_env
 NODE_RSPAMD_ENABLED="false"
-assert_contains "$(cat "${mta_rspamd_env_dir}/mta.env")" "ELEKTRINE_RSPAMD_SOCKET=/run/elektrine/rspamd.sock" \
-  "mta.env enables rspamd socket when NODE_RSPAMD_ENABLED=true"
+assert_contains "$(cat "${mta_rspamd_env_dir}/mta.env")" "ELEKTRINE_FILTER_MODE=builtin" \
+  "mta.env sets ELEKTRINE_FILTER_MODE=builtin when NODE_RSPAMD_ENABLED=true"
 
 # 9f. tls_spki_sha256 and kernel_lockdown bound in signed attestation + ephemeral cert rotation
 expected_spki_sha="$(_cert_spki_sha256_hex "${mta_only_tls_dir}/fullchain.pem")"
@@ -1259,6 +1310,46 @@ else
   PASS_COUNT=$(( PASS_COUNT + 1 ))
   printf 'PASS: %s\n' "load_node_env rejects invalid KT_WITNESS_MIN_TREE_SIZE"
 fi
+
+# -- Least-privilege caddy-acme.env & raw_vault_dev fallback from mount status ---
+iso_digest="$(compute_role_mask_digest "edge_proxy,arblarg_node,social_pds" "false")"
+iso_env="${TMP_ROOT}/iso_caddy_nvme.env"
+cat > "$iso_env" <<EOF
+NODE_PUBLIC_ID=nod_iso0001
+NODE_HOSTNAME=iso.nodes.elektrine.com
+NODE_ROLES=edge_proxy,arblarg_node,social_pds
+NODE_RSPAMD_ENABLED=false
+NODE_API_KEY=dnk_iso_key
+NODE_ROLE_MASK_DIGEST=${iso_digest}
+ELEKTRINE_API_BASE_URL=https://elektrine.com
+EDGE_SITE_TOKEN=edge_tok_iso
+EDGE_SITE_HMAC_SECRET=hmac_secret_must_stay_out_of_caddy
+EOF
+iso_status="${TMP_ROOT}/mount.status"
+printf 'raw_vault_dev=/dev/nvme1n1\nstorage_mode=cmdline-ram-only-with-raw-vault\n' > "$iso_status"
+load_node_env "$iso_env"
+iso_run_dir="${TMP_ROOT}/run_iso"
+iso_role_dir="${iso_run_dir}/role-env"
+mkdir -p "$iso_run_dir"
+ELEKTRINE_RAW_VAULT_DEV="" \
+NODE_RUN_DIR="$iso_run_dir" \
+NODE_ROLE_ENV_DIR="$iso_role_dir" \
+NODE_UKI_MOUNT_STATUS_FILE="$iso_status" \
+NODE_TLS_DIR="${TMP_ROOT}/tls_iso" \
+NODE_CADDY_SNIPPET_DIR="${TMP_ROOT}/caddy_iso" \
+NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  configure_role_runtime_env
+assert_contains "$(cat "${iso_run_dir}/caddy-acme.env")" "EDGE_CONTROL_PLANE_URL=https://elektrine.com" \
+  "caddy-acme.env includes EDGE_CONTROL_PLANE_URL"
+assert_contains "$(cat "${iso_run_dir}/caddy-acme.env")" "EDGE_SITE_TOKEN=edge_tok_iso" \
+  "caddy-acme.env includes EDGE_SITE_TOKEN"
+assert_not_contains "$(cat "${iso_run_dir}/caddy-acme.env")" "EDGE_SITE_HMAC_SECRET" \
+  "caddy-acme.env excludes EDGE_SITE_HMAC_SECRET"
+assert_contains "$(cat "${iso_role_dir}/arblarg.env")" "NODE_RAW_VAULT_DEV=/dev/nvme1n1" \
+  "arblarg.env resolves NODE_RAW_VAULT_DEV from mount status file"
+assert_contains "$(cat "${iso_role_dir}/social-pds.env")" "NODE_RAW_VAULT_DEV=/dev/nvme1n1" \
+  "social-pds.env resolves NODE_RAW_VAULT_DEV from mount status file"
 
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
