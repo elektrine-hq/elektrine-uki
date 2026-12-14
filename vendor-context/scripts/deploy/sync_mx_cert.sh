@@ -14,7 +14,6 @@ SOURCE_PORT="${SOURCE_PORT:-443}"
 CERT_DIR="${CERT_DIR:-/opt/elektrine/certs}"
 CERT_FILE="${CERT_FILE:-${CERT_DIR}/${DOMAIN}.fullchain.pem}"
 KEY_FILE="${KEY_FILE:-${CERT_DIR}/${DOMAIN}.key.pem}"
-MTA_INBOUND_CONTAINER="${MTA_INBOUND_CONTAINER:-elektrine-mta-mx-mta-inbound-1}"
 
 host_re='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$'
 if [[ ! "$DOMAIN" =~ $host_re ]]; then
@@ -134,15 +133,6 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet elektrine
     exit 1
   fi
   log_msg "updated $CERT_FILE (expires ${new_end_str}) and restarted elektrine-mta-inbound.service"
-  exit 0
+else
+  log_msg "updated $CERT_FILE (expires ${new_end_str})"
 fi
-
-if [[ "$(docker inspect "$MTA_INBOUND_CONTAINER" --format '{{.State.Running}}' 2>/dev/null || true)" == "true" ]]; then
-  docker restart "$MTA_INBOUND_CONTAINER" >/dev/null
-  if [[ "$(docker inspect "$MTA_INBOUND_CONTAINER" --format '{{.State.Running}}' 2>/dev/null || true)" != "true" ]]; then
-    echo "error: $MTA_INBOUND_CONTAINER failed to restart after cert sync" >&2
-    exit 1
-  fi
-fi
-
-log_msg "updated $CERT_FILE (expires ${new_end_str}) and restarted ${MTA_INBOUND_CONTAINER}"

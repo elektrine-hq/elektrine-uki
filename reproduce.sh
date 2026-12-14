@@ -129,19 +129,13 @@ emit("M_DEBIAN_SNAPSHOT", m.get("debian_snapshot"), snap_re)
 emit("M_BUILDER_SNAPSHOT", m.get("builder_debian_snapshot"), snap_re)
 emit("M_OVMF_SHA256", m.get("ovmf_sha256"), hex64_re)
 emit("M_BOOTSTRAP_PUBKEY_SHA256", m.get("bootstrap_pubkey_sha256"), hex64_re)
-if isinstance(m.get("forbid_ext4_data"), bool):
-    emit("M_FORBID_EXT4_DATA", "1" if m.get("forbid_ext4_data") else "0", r"[01]")
-if isinstance(m.get("migrate_ext4_to_raw"), bool):
-    emit("M_MIGRATE_EXT4_TO_RAW", "1" if m.get("migrate_ext4_to_raw") else "0", r"[01]")
 if isinstance(m.get("require_smt_disabled"), bool):
     emit("M_REQUIRE_SMT_DISABLED", "1" if m.get("require_smt_disabled") else "0", r"[01]")
-emit("M_EDGE_PLATFORM_CERT_MODE", m.get("edge_platform_cert_mode"), r"(acme_ram|synced)")
 trees = m.get("source_trees") or {}
 emit("M_MTA_TREE", trees.get("elektrine_mta"), tree_re)
 emit("M_MAID_TREE", trees.get("maid_node"), tree_re)
 emit("M_SUITE_TREE", trees.get("elektrine_suite"), tree_re)
 emit("M_UKI_TREE", trees.get("elektrine_uki"), tree_re)
-emit("M_RSPAMD_TREE", trees.get("rspamd_config"), tree_re)
 commits = m.get("source_commits") or {}
 commit_re = r"[0-9a-fA-F]{7,40}"
 emit("M_MTA_COMMIT", commits.get("elektrine_mta"), commit_re)
@@ -169,17 +163,8 @@ PY
   if [[ -z "${UKI_OVMF_SHA256:-}" && -n "${M_OVMF_SHA256:-}" ]]; then
     export UKI_OVMF_SHA256="$M_OVMF_SHA256"
   fi
-  if [[ -z "${UKI_FORBID_EXT4_DATA:-}" && -n "${M_FORBID_EXT4_DATA:-}" ]]; then
-    export UKI_FORBID_EXT4_DATA="$M_FORBID_EXT4_DATA"
-  fi
-  if [[ -z "${UKI_MIGRATE_EXT4_TO_RAW:-}" && -n "${M_MIGRATE_EXT4_TO_RAW:-}" ]]; then
-    export UKI_MIGRATE_EXT4_TO_RAW="$M_MIGRATE_EXT4_TO_RAW"
-  fi
   if [[ -z "${UKI_REQUIRE_SMT_DISABLED:-}" && -n "${M_REQUIRE_SMT_DISABLED:-}" ]]; then
     export UKI_REQUIRE_SMT_DISABLED="$M_REQUIRE_SMT_DISABLED"
-  fi
-  if [[ -z "${UKI_EDGE_PLATFORM_CERT_MODE:-}" && -n "${M_EDGE_PLATFORM_CERT_MODE:-}" ]]; then
-    export UKI_EDGE_PLATFORM_CERT_MODE="$M_EDGE_PLATFORM_CERT_MODE"
   fi
   if [[ -z "${UKI_MTA_TREE_SHA:-}" && -n "${M_MTA_TREE:-}" ]]; then
     export UKI_MTA_TREE_SHA="$M_MTA_TREE"
@@ -192,9 +177,6 @@ PY
   fi
   if [[ -z "${UKI_DIR_TREE_SHA:-}" && -n "${M_UKI_TREE:-}" ]]; then
     export UKI_DIR_TREE_SHA="$M_UKI_TREE"
-  fi
-  if [[ -z "${UKI_RSPAMD_SHA:-}" && -n "${M_RSPAMD_TREE:-}" ]]; then
-    export UKI_RSPAMD_SHA="$M_RSPAMD_TREE"
   fi
   if [[ -n "${M_BOOTSTRAP_PUBKEY_SHA256:-}" && -z "${UKI_BOOTSTRAP_PUBKEY:-}" ]]; then
     echo "Notice: manifest was built with baked UKI_BOOTSTRAP_PUBKEY (sha256=${M_BOOTSTRAP_PUBKEY_SHA256})." >&2

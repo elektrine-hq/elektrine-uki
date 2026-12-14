@@ -1,19 +1,14 @@
 #!/usr/bin/env bash
-# Unseals SEV-SNP hardware-bound secrets (or performs an explicit one-time
-# bootstrap seal-and-shred) from a read-only, noexec disk partition into the
-# measured RAM rootfs at boot.
+# Unseals SEV-SNP hardware-bound secrets from an ELKRAW01 raw block vault (or
+# hardware-attested RAM bootstrap) into the measured RAM rootfs at boot.
 set -euo pipefail
 
-MOUNT_DIR="${ELEKTRINE_DATA_MOUNT:-/run/elektrine-data}"
 UKI_SEAL_BIN="${UKI_SEAL_BIN:-/usr/local/bin/uki-seal}"
 SEV_GUEST_DEV="${SEV_GUEST_DEV:-/dev/sev-guest}"
 WG_IMPORT_BIN="${WG_IMPORT_BIN:-/usr/local/libexec/elektrine-uki-import-wireguard}"
 WG_KEY_OUT_DIR="${WG_KEY_OUT_DIR:-/run/elektrine-wg}"
 SYSTEMD_NET_OUT_DIR="${SYSTEMD_NET_OUT_DIR:-/etc/systemd/network}"
-MOUNTED_BY_US=0
-MOUNTED_DEV=""
 RAW_VAULT_DEV=""
-STAGE_DIR=""
 UNSEAL_DIR=""
 BOOTSTRAP_NFT_ACTIVE=0
 TEMP_NETWORKD_PID=""
@@ -35,146 +30,11 @@ cleanup() {
   if [[ -n "${UNSEAL_DIR:-}" && -d "$UNSEAL_DIR" ]]; then
     rm -rf "$UNSEAL_DIR" || true
   fi
-  if [[ -n "${STAGE_DIR:-}" && -d "$STAGE_DIR" ]]; then
-    rm -rf "$STAGE_DIR" || true
-  fi
-  if [[ "$MOUNTED_BY_US" -eq 1 ]] && mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
-    umount "$MOUNT_DIR" || true
-  fi
 }
 trap cleanup EXIT
 
 is_sev_guest_present() {
   [[ -c "$SEV_GUEST_DEV" ]]
-}
-
-has_elektrine_markers() {
-  local root="$1"
-  [[ -f "${root}/elektrine-sealed-secrets.bin" ]] && return 0
-  [[ -f "${root}/etc/wireguard/wg-mesh.conf" ]] && return 0
-  [[ -f "${root}/etc/elektrine-maid-agent.env" ]] && return 0
-  [[ -f "${root}/opt/elektrine-mta/mta.env" ]] && return 0
-  [[ -f "${root}/opt/elektrine-monarch/monarch.env" ]] && return 0
-  [[ -f "${root}/etc/elektrine-kt-witness.env" ]] && return 0
-  [[ -f "${root}/etc/elektrine-edge/env" ]] && return 0
-  [[ -f "${root}/etc/elektrine-node/node.env" ]] && return 0
-  [[ -f "${root}/run/elektrine/node.env" ]] && return 0
-  return 1
-}
-
-mount_ro() {
-  local dev="$1" target="$2"
-  mount -t ext4 -o ro,noload,noexec,nosuid,nodev "$dev" "$target" 2>/dev/null \
-    || mount -t ext4 -o ro,noexec,nosuid,nodev "$dev" "$target" 2>/dev/null
-}
-
-mount_rw() {
-  local dev="$1" target="$2"
-  mount -t ext4 -o rw,noexec,nosuid,nodev "$dev" "$target"
-}
-
-mount_data_device() {
-  if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
-    MOUNTED_DEV="${MOUNTED_DEV:-$MOUNT_DIR}"
-    return 0
-  fi
-
-  if ! mkdir -p "$MOUNT_DIR"; then
-    echo "elektrine-uki-mount-data: ERROR failed to create mount dir ${MOUNT_DIR}" >&2
-    return 1
-  fi
-
-  if [[ -n "${ELEKTRINE_DATA_DEV:-}" && -b "${ELEKTRINE_DATA_DEV}" ]]; then
-    if mount_ro "$ELEKTRINE_DATA_DEV" "$MOUNT_DIR"; then
-      MOUNTED_BY_US=1
-      MOUNTED_DEV="$ELEKTRINE_DATA_DEV"
-      return 0
-    fi
-  fi
-
-  if [[ -b /dev/disk/by-label/elektrine-data ]]; then
-    local label_dev=""
-    label_dev="$(readlink -f /dev/disk/by-label/elektrine-data)"
-    if mount_ro "$label_dev" "$MOUNT_DIR"; then
-      MOUNTED_BY_US=1
-      MOUNTED_DEV="$label_dev"
-      return 0
-    fi
-  fi
-
-  local -a raw_devs=(
-    /dev/vda2 /dev/vda1
-    /dev/sda2 /dev/sda1
-    /dev/nvme0n1p2 /dev/nvme0n1p1
-    /dev/vdb1 /dev/sdb1
-  )
-  local dev fstype existing seen
-  if command -v blkid >/dev/null 2>&1; then
-    while IFS= read -r dev; do
-      [[ -n "$dev" ]] && raw_devs+=("$dev")
-    done < <(blkid -t TYPE=ext4 -o device 2>/dev/null | sort -u)
-  fi
-
-  local -a candidates=()
-  for dev in "${raw_devs[@]}"; do
-    [[ -b "$dev" ]] || continue
-    case "$dev" in
-      /dev/loop*|/dev/ram*|/dev/dm-verity*|/dev/zram*) continue ;;
-    esac
-    fstype="$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)"
-    [[ "$fstype" == "ext4" ]] || continue
-    seen=0
-    for existing in ${candidates[@]+"${candidates[@]}"}; do
-      if [[ "$existing" == "$dev" ]]; then
-        seen=1
-        break
-      fi
-    done
-    [[ "$seen" -eq 0 ]] && candidates+=("$dev")
-  done
-
-  for dev in ${candidates[@]+"${candidates[@]}"}; do
-    if mount_ro "$dev" "$MOUNT_DIR"; then
-      if has_elektrine_markers "$MOUNT_DIR"; then
-        MOUNTED_BY_US=1
-        MOUNTED_DEV="$dev"
-        return 0
-      fi
-      umount "$MOUNT_DIR" || true
-    fi
-  done
-
-  return 1
-}
-
-import_cidata_network() {
-  [[ -x /usr/local/libexec/elektrine-uki-import-network ]] || return 0
-
-  local -a iso_devs=()
-  if [[ -b /dev/disk/by-label/cidata ]]; then
-    iso_devs+=("$(readlink -f /dev/disk/by-label/cidata)")
-  fi
-  if [[ -b /dev/sr0 ]]; then
-    iso_devs+=(/dev/sr0)
-  fi
-
-  local cidata_mnt="" dev=""
-  cidata_mnt="$(mktemp -d /run/elektrine-cidata.XXXXXX)"
-  for dev in ${iso_devs[@]+"${iso_devs[@]}"}; do
-    [[ -b "$dev" ]] || continue
-    if mount -t iso9660 -o ro,noexec,nosuid,nodev "$dev" "$cidata_mnt" 2>/dev/null; then
-      /usr/local/libexec/elektrine-uki-import-network "$cidata_mnt" "$SYSTEMD_NET_OUT_DIR" || true
-      umount "$cidata_mnt" 2>/dev/null || true
-      shopt -s nullglob
-      local -a found=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
-      shopt -u nullglob
-      if [[ "${#found[@]}" -gt 0 ]]; then
-        echo "elektrine-uki-mount-data: imported network from ${dev} (cidata)"
-        break
-      fi
-    fi
-  done
-  rmdir "$cidata_mnt" 2>/dev/null || true
 }
 
 # Pin origin / webhook URLs strictly to elektrine.com (HTTPS) or WireGuard CGNAT (100.64.0.0/10).
@@ -428,7 +288,7 @@ MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND
 MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|ELEKTRINE_HTTP_API_LISTEN)$'
 MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY)$'
 KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_PEER_PUBKEYS|KT_WITNESS_REQUIRE_PEER_FLOOR|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE|KT_WITNESS_ALLOW_CIDRS)$'
-EDGE_ENV_ALLOW_RE='^(EDGE_SITE_ID|EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ECH_PUBLIC_NAME|EDGE_PLATFORM_CERT_MODE|EDGE_PLATFORM_DOMAIN|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS)$'
+EDGE_ENV_ALLOW_RE='^(EDGE_SITE_ID|EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ECH_PUBLIC_NAME|EDGE_PLATFORM_DOMAIN|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS)$'
 CADDY_ACME_ENV_ALLOW_RE='^(EDGE_CONTROL_PLANE_URL|EDGE_SITE_TOKEN|EDGE_ECH_PUBLIC_NAME)$'
 EDGE_INGRESS_ENV_ALLOW_RE='^(INGRESS_GRE_IFACE|INGRESS_LOCAL_PUBLIC_IP|INGRESS_REMOTE_PUBLIC_IP|INGRESS_GRE_MTU|INGRESS_TUNNEL_CIDR|INGRESS_PEER_TUNNEL_IP|INGRESS_LOCAL_TUNNEL_IP)$'
 NODE_ENV_ALLOW_RE='^(NODE_PUBLIC_ID|NODE_HOSTNAME|NODE_ROLES|NODE_RSPAMD_ENABLED|NODE_API_KEY|NODE_WEBHOOK_SECRET|ELEKTRINE_API_BASE_URL|NODE_CONTROL_PLANE_URL|NODE_CONTROL_PLANE_HOST|NODE_ROLE_MASK_DIGEST|NODE_CUSTOM_DOMAIN|NODE_PUBLIC_IFACE|NODE_HEARTBEAT_INTERVAL_SECS|NODE_KT_WITNESS_PUBLIC_KEY|NODE_MONARCH_R255_PUBKEY_HEX|NODE_WG_PUBLIC_KEY|NODE_ONION_ADDRESS|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_OHTTP_GATEWAY_URL|MAID_SERVER_ID|MAID_FLEET_REGISTRATION_KEY|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_PEER_PUBKEYS|KT_WITNESS_REQUIRE_PEER_FLOOR|NODE_APP_RETENTION|NODE_THEME_JSON|ARBLARG_DOMAIN|ARBLARG_RETENTION_HOURS|ARBLARG_PERSISTENT_IDENTITY|ARBLARG_VOICE_RELAY|SOCIAL_PDS_DOMAIN|SOCIAL_PDS_HANDLE|SOCIAL_PDS_HANDLE_DOMAIN|SOCIAL_PDS_CHAR_LIMIT|AP_RELAY_TOKEN|MAIL_BRIDGE_BIND_MODE|MAIL_BRIDGE_LEASE_URL)$'
@@ -601,61 +461,10 @@ install_secrets_from_root() {
   fi
 }
 
-stage_plaintext_secrets_for_seal() {
-  local src_root="$1"
-  local stage_root="$2"
-  local rel src dst
-
-  for rel in \
-    etc/elektrine-maid-agent.env \
-    etc/elektrine-maid-credentials.env \
-    etc/elektrine-kt-witness.env \
-    etc/elektrine-edge/env \
-    etc/elektrine-edge/ingress.env \
-    etc/elektrine-node/node.env \
-    run/elektrine/node.env \
-    etc/wireguard/wg-mesh.conf \
-    opt/elektrine-mta/mta.env \
-    opt/elektrine-monarch/monarch.env; do
-    src="${src_root}/${rel}"
-    dst="${stage_root}/${rel}"
-    if [[ -f "$src" && ! -L "$src" ]]; then
-      mkdir -p "$(dirname "$dst")"
-      chmod 0700 "$(dirname "$dst")"
-      cp "$src" "$dst"
-      chmod 0600 "$dst"
-    fi
-  done
-
-  copy_regular_tree "${src_root}/opt/elektrine/certs" "${stage_root}/opt/elektrine/certs" "0600" "-" "0700"
-  copy_regular_tree "${src_root}/opt/elektrine-mta/dkim" "${stage_root}/opt/elektrine-mta/dkim" "0600" "-" "0700"
-  if [[ -d "${src_root}/var/lib/elektrine/dkim" && ! -L "${src_root}/var/lib/elektrine/dkim" ]]; then
-    copy_regular_tree "${src_root}/var/lib/elektrine/dkim" "${stage_root}/var/lib/elektrine/dkim" "0600" "-" "0700"
-  fi
-  copy_regular_tree "${src_root}/var/lib/kt-witness" "${stage_root}/var/lib/kt-witness" "0600" "-" "0700"
-}
-
-remount_rw_for_bootstrap() {
-  if [[ "$MOUNTED_BY_US" -eq 1 ]]; then
-    umount "$MOUNT_DIR"
-    mount_rw "$MOUNTED_DEV" "$MOUNT_DIR"
-  fi
-}
-
-remount_ro_after_bootstrap() {
-  if [[ "$MOUNTED_BY_US" -eq 1 ]]; then
-    umount "$MOUNT_DIR" 2>/dev/null || true
-    mount_ro "$MOUNTED_DEV" "$MOUNT_DIR" || true
-  fi
-}
-
 resolve_bootstrap_node_id() {
   local raw=""
   if [[ -n "${UKI_BOOTSTRAP_NODE_ID:-}" ]]; then
     raw="$(printf '%s' "$UKI_BOOTSTRAP_NODE_ID" | tr -d '[:space:]')"
-  fi
-  if [[ -z "$raw" && -f "${MOUNT_DIR}/elektrine-node-id" && ! -L "${MOUNT_DIR}/elektrine-node-id" ]]; then
-    raw="$(head -n 1 "${MOUNT_DIR}/elektrine-node-id" 2>/dev/null | tr -d '[:space:]' || true)"
   fi
   if [[ -z "$raw" && -r "${UKI_CMDLINE_FILE:-/proc/cmdline}" ]]; then
     local tok=""
@@ -828,106 +637,6 @@ NFT
   fi
 }
 
-run_attested_ram_bootstrap() {
-  local status_file="$1"
-  local vault_file="${MOUNT_DIR}/elektrine-sealed-secrets.bin"
-  local bootstrap_pubkey="${UKI_BOOTSTRAP_PUBKEY_FILE:-/etc/elektrine/uki-bootstrap-pubkey.ed25519}"
-
-  if [[ "${UKI_ATTESTED_BOOTSTRAP_DISABLE:-0}" == "1" ]]; then
-    return 1
-  fi
-  # Dedicated Compute `node` UKIs bootstrap via kernel cmdline in elektrine-node-bootstrap.service.
-  local cmdline_file="${UKI_CMDLINE_FILE:-/proc/cmdline}"
-  if [[ -r "$cmdline_file" ]] && grep -qE '(^|[[:space:]])elektrine\.bootstrap_nonce=' "$cmdline_file" 2>/dev/null; then
-    return 1
-  fi
-  if ! is_sev_guest_present || [[ ! -f "$bootstrap_pubkey" || -L "$bootstrap_pubkey" ]]; then
-    return 1
-  fi
-
-  local node_id=""
-  node_id="$(resolve_bootstrap_node_id)"
-  echo "elektrine-uki-mount-data: entering hardware-attested RAM bootstrap (node_id=${node_id}, listen=${UKI_BOOTSTRAP_LISTEN:-[::]:8449})"
-
-  UNSEAL_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-unseal.XXXXXX")"
-  chmod 0700 "$UNSEAL_DIR"
-
-  local ram_vault=""
-  ram_vault="$(mktemp "${TMPDIR:-/run}/elektrine-sealed-vault.XXXXXX")"
-  chmod 0600 "$ram_vault"
-
-  # Keep elektrine-data strictly read-only for the entire network bootstrap listen window.
-  bring_up_attested_bootstrap_network
-
-  if ! "$UKI_SEAL_BIN" bootstrap-listen \
-    --node-id "$node_id" \
-    --bootstrap-pubkey "$bootstrap_pubkey" \
-    --out-vault "$ram_vault" \
-    --dest-dir "$UNSEAL_DIR" \
-    --listen "${UKI_BOOTSTRAP_LISTEN:-[::]:8449}" \
-    --timeout-secs "${UKI_BOOTSTRAP_TIMEOUT_SECS:-300}"; then
-    echo "elektrine-uki-mount-data: ERROR hardware-attested RAM bootstrap failed or timed out" >&2
-    cleanup_attested_bootstrap_net
-    rm -f "$ram_vault" || true
-    rm -rf "$UNSEAL_DIR" || true
-    UNSEAL_DIR=""
-    printf 'secrets_vault=ATTESTED_BOOTSTRAP_FAILED\n' >> "$status_file"
-    return 1
-  fi
-
-  # Tear down temporary bootstrap listener/firewall before briefly remounting disk rw.
-  cleanup_attested_bootstrap_net
-
-  if ! remount_rw_for_bootstrap; then
-    echo "elektrine-uki-mount-data: ERROR failed to mount ${MOUNTED_DEV} rw for sealed vault persist" >&2
-    rm -f "$ram_vault" || true
-    rm -rf "$UNSEAL_DIR" || true
-    UNSEAL_DIR=""
-    printf 'secrets_vault=ATTESTED_BOOTSTRAP_FAILED\n' >> "$status_file"
-    remount_ro_after_bootstrap
-    return 1
-  fi
-
-  local vault_tmp=""
-  vault_tmp="$(mktemp "${MOUNT_DIR}/.elektrine-sealed-secrets.tmp.XXXXXX")"
-  if [[ -L "$vault_file" || -d "$vault_file" ]] || ! cp "$ram_vault" "$vault_tmp" || ! chmod 0600 "$vault_tmp" || ! mv -f "$vault_tmp" "$vault_file"; then
-    echo "elektrine-uki-mount-data: ERROR failed to persist hardware-sealed vault to ${vault_file}" >&2
-    rm -f "$vault_tmp" "$ram_vault" || true
-    rm -rf "$UNSEAL_DIR" || true
-    UNSEAL_DIR=""
-    sync || true
-    remount_ro_after_bootstrap
-    printf 'secrets_vault=ATTESTED_BOOTSTRAP_FAILED\n' >> "$status_file"
-    return 1
-  fi
-  rm -f "$ram_vault" || true
-
-  # Persist the non-secret node identifier on elektrine-data so future upgrades bind it strictly.
-  local canonical_id=""
-  canonical_id="$(extract_canonical_node_id_from_dir "$UNSEAL_DIR")"
-  if [[ -n "$canonical_id" && ! -L "${MOUNT_DIR}/elektrine-node-id" && ! -d "${MOUNT_DIR}/elektrine-node-id" ]]; then
-    local id_tmp=""
-    id_tmp="$(mktemp "${MOUNT_DIR}/.elektrine-node-id.tmp.XXXXXX" 2>/dev/null || true)"
-    if [[ -n "$id_tmp" ]]; then
-      printf '%s\n' "$canonical_id" > "$id_tmp" 2>/dev/null || true
-      chmod 0644 "$id_tmp" 2>/dev/null || true
-      mv -f "$id_tmp" "${MOUNT_DIR}/elektrine-node-id" 2>/dev/null || rm -f "$id_tmp" || true
-    fi
-  fi
-
-  # Remove any legacy plaintext secrets if a host was migrated from an older layout.
-  "$UKI_SEAL_BIN" shred --root "$MOUNT_DIR" >/dev/null 2>&1 || true
-
-  sync || true
-  remount_ro_after_bootstrap
-
-  install_secrets_from_root "$UNSEAL_DIR" "$status_file"
-  rm -rf "$UNSEAL_DIR" || true
-  UNSEAL_DIR=""
-  printf 'secrets_vault=attested-ram-bootstrapped-and-sealed (sev-snp-vcek-policy-measurement)\n' >> "$status_file"
-  return 0
-}
-
 run_ram_only_attested_bootstrap() {
   local status_file="$1"
   local bootstrap_pubkey="${UKI_BOOTSTRAP_PUBKEY_FILE:-/etc/elektrine/uki-bootstrap-pubkey.ed25519}"
@@ -982,135 +691,6 @@ run_ram_only_attested_bootstrap() {
   UNSEAL_DIR=""
   printf 'secrets_vault=attested-ram-bootstrapped-ephemeral (zero-disk)\n' >> "$status_file"
   return 0
-}
-
-load_secrets_from_mounted_data() {
-  local status_file="$1"
-  local vault_file="${MOUNT_DIR}/elektrine-sealed-secrets.bin"
-  local bootstrap_marker="${MOUNT_DIR}/elektrine-uki-seal-bootstrap"
-
-  if [[ -L "$vault_file" ]]; then
-    echo "elektrine-uki-mount-data: ERROR refusing symlink sealed vault at ${vault_file}" >&2
-    printf 'secrets_vault=FAILED\n' >> "$status_file"
-    return 1
-  fi
-
-  # Case 1: Sealed vault present -> verify SEV-SNP hardware and unseal into private RAM.
-  if [[ -f "$vault_file" ]]; then
-    if ! is_sev_guest_present; then
-      echo "elektrine-uki-mount-data: ERROR sealed vault present at ${vault_file} but ${SEV_GUEST_DEV} is unavailable" >&2
-      printf 'secrets_vault=FAILED\n' >> "$status_file"
-      return 1
-    fi
-
-    UNSEAL_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-unseal.XXXXXX")"
-    chmod 0700 "$UNSEAL_DIR"
-
-    if ! "$UKI_SEAL_BIN" unseal --vault "$vault_file" --dest-dir "$UNSEAL_DIR"; then
-      rm -rf "$UNSEAL_DIR" || true
-      UNSEAL_DIR=""
-      if run_attested_ram_bootstrap "$status_file"; then
-        return 0
-      fi
-      echo "elektrine-uki-mount-data: ERROR failed to unseal ${vault_file}; refusing plaintext fallback" >&2
-      printf 'secrets_vault=FAILED\n' >> "$status_file"
-      return 1
-    fi
-
-    install_secrets_from_root "$UNSEAL_DIR" "$status_file"
-    rm -rf "$UNSEAL_DIR" || true
-    UNSEAL_DIR=""
-    printf 'secrets_vault=sealed (sev-snp-vcek-policy-measurement)\n' >> "$status_file"
-    return 0
-  fi
-
-  # Case 2: One-time explicit bootstrap seal on SEV-SNP when no vault exists yet.
-  if is_sev_guest_present && [[ "${UKI_FORBID_LEGACY_DISK_BOOTSTRAP:-0}" != "1" ]] && [[ -f "$bootstrap_marker" && ! -L "$bootstrap_marker" ]]; then
-    STAGE_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-seal-stage.XXXXXX")"
-    UNSEAL_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-unseal.XXXXXX")"
-    chmod 0700 "$STAGE_DIR" "$UNSEAL_DIR"
-
-    stage_plaintext_secrets_for_seal "$MOUNT_DIR" "$STAGE_DIR"
-
-    if ! remount_rw_for_bootstrap; then
-      echo "elektrine-uki-mount-data: ERROR failed to mount ${MOUNTED_DEV} rw for one-time bootstrap seal" >&2
-      printf 'secrets_vault=BOOTSTRAP_FAILED\n' >> "$status_file"
-      remount_ro_after_bootstrap
-      rm -rf "$STAGE_DIR" "$UNSEAL_DIR" || true
-      STAGE_DIR=""
-      UNSEAL_DIR=""
-      return 1
-    fi
-
-    local bootstrap_pubkey="${UKI_BOOTSTRAP_PUBKEY_FILE:-/etc/elektrine/uki-bootstrap-pubkey.ed25519}"
-    local bootstrap_manifest="${MOUNT_DIR}/elektrine-uki-bootstrap.sig.json"
-    local -a seal_args=(seal --src-dir "$STAGE_DIR" --out "$vault_file")
-    local resolved_node_id=""
-    resolved_node_id="$(resolve_bootstrap_node_id)"
-    if [[ -n "$resolved_node_id" && "$resolved_node_id" != "unassigned" ]]; then
-      seal_args+=(--node-id "$resolved_node_id")
-    fi
-    if [[ -f "$bootstrap_pubkey" && ! -L "$bootstrap_pubkey" ]]; then
-      if [[ ! -f "$bootstrap_manifest" || -L "$bootstrap_manifest" ]]; then
-        echo "elektrine-uki-mount-data: ERROR UKI requires offline-signed bootstrap manifest at ${bootstrap_manifest}" >&2
-        printf 'secrets_vault=BOOTSTRAP_UNSIGNED_REJECTED\n' >> "$status_file"
-        remount_ro_after_bootstrap
-        rm -rf "$STAGE_DIR" "$UNSEAL_DIR" || true
-        STAGE_DIR=""
-        UNSEAL_DIR=""
-        return 1
-      fi
-      seal_args+=(--bootstrap-pubkey "$bootstrap_pubkey" --bootstrap-manifest "$bootstrap_manifest")
-    fi
-
-    if ! "$UKI_SEAL_BIN" "${seal_args[@]}" \
-      || ! "$UKI_SEAL_BIN" unseal --vault "$vault_file" --dest-dir "$UNSEAL_DIR"; then
-      echo "elektrine-uki-mount-data: ERROR bootstrap seal or read-back verify failed; preserving plaintext on disk" >&2
-      printf 'secrets_vault=BOOTSTRAP_FAILED\n' >> "$status_file"
-      remount_ro_after_bootstrap
-      rm -rf "$STAGE_DIR" "$UNSEAL_DIR" || true
-      STAGE_DIR=""
-      UNSEAL_DIR=""
-      return 1
-    fi
-
-    if ! "$UKI_SEAL_BIN" shred --root "$MOUNT_DIR"; then
-      echo "elektrine-uki-mount-data: ERROR sealed vault verified but shredding plaintext secrets failed" >&2
-      printf 'secrets_vault=BOOTSTRAP_SHRED_FAILED\n' >> "$status_file"
-      sync || true
-      remount_ro_after_bootstrap
-      rm -rf "$STAGE_DIR" "$UNSEAL_DIR" || true
-      STAGE_DIR=""
-      UNSEAL_DIR=""
-      return 1
-    fi
-
-    sync || true
-    remount_ro_after_bootstrap
-
-    install_secrets_from_root "$UNSEAL_DIR" "$status_file"
-    rm -rf "$STAGE_DIR" "$UNSEAL_DIR" || true
-    STAGE_DIR=""
-    UNSEAL_DIR=""
-    printf 'secrets_vault=bootstrapped-and-sealed (sev-snp-vcek-policy-measurement)\n' >> "$status_file"
-    return 0
-  fi
-
-  # Case 3: SEV-SNP active without sealed vault or explicit legacy plaintext bootstrap marker.
-  # Try hardware-attested RAM bootstrap when baked pubkey is present; otherwise fail closed.
-  if is_sev_guest_present; then
-    if run_attested_ram_bootstrap "$status_file"; then
-      return 0
-    fi
-    echo "elektrine-uki-mount-data: ERROR refusing unsealed plaintext secrets on SEV-SNP host without ${vault_file}" >&2
-    printf 'secrets_vault=REFUSED_UNSEALED_ON_SEV_SNP\n' >> "$status_file"
-    return 1
-  fi
-
-  # Case 4: Non-SEV-SNP host without hardware /dev/sev-guest -> always fail closed.
-  echo "elektrine-uki-mount-data: ERROR refusing plaintext disk secrets without ${SEV_GUEST_DEV} (fail-closed SEV-SNP policy)" >&2
-  printf 'secrets_vault=REFUSED_NO_SEV_GUEST\n' >> "$status_file"
-  return 1
 }
 
 discover_raw_vault_device() {
@@ -1410,242 +990,25 @@ load_from_raw_vault_device() {
   fi
 }
 
-restore_sealed_kt_witness_state() {
-  local status_file="$1"
-  local ram_root="${ELEKTRINE_RAM_ROOT:-}"
-  local kt_vault="${MOUNT_DIR}/elektrine-kt-witness-state.bin"
-
-  if [[ ! -f "$kt_vault" || -L "$kt_vault" ]]; then
-    return 0
-  fi
-  if ! is_sev_guest_present || [[ ! -x "$UKI_SEAL_BIN" ]]; then
-    return 0
-  fi
-
-  local kt_stage=""
-  kt_stage="$(mktemp -d "${TMPDIR:-/run}/elektrine-kt-unseal.XXXXXX")"
-  chmod 0700 "$kt_stage"
-  if "$UKI_SEAL_BIN" unseal --domain kt-witness-state --vault "$kt_vault" --dest-dir "$kt_stage" >/dev/null 2>&1 \
-    && [[ -f "${kt_stage}/var/lib/kt-witness/state.json" && ! -L "${kt_stage}/var/lib/kt-witness/state.json" ]]; then
-    local dest_dir="${ram_root}/var/lib/kt-witness"
-    local dest_file="${dest_dir}/state.json"
-    install -d -m 0750 "$dest_dir"
-    cp "${kt_stage}/var/lib/kt-witness/state.json" "$dest_file"
-    chmod 0600 "$dest_file"
-    if [[ -z "$ram_root" ]]; then
-      chown 10001:10001 "$dest_dir" "$dest_file" 2>/dev/null || true
-    fi
-    printf 'kt_witness_state=unsealed\n' >> "$status_file"
-  else
-    printf 'kt_witness_state=skipped-measurement-changed\n' >> "$status_file"
-  fi
-  rm -rf "$kt_stage" || true
-}
-
-migrate_mounted_ext4_to_raw_vault() {
-  local status_file="$1"
-  local dev="${MOUNTED_DEV:-}"
-  local vault_file="${MOUNT_DIR}/elektrine-sealed-secrets.bin"
-  local caddy_vault="${MOUNT_DIR}/elektrine-caddy-cache.bin"
-  local kt_vault="${MOUNT_DIR}/elektrine-kt-witness-state.bin"
-
-  if ! is_sev_guest_present || [[ ! -x "$UKI_SEAL_BIN" ]]; then
-    return 0
-  fi
-  if [[ -z "$dev" || ! -b "$dev" ]]; then
-    return 0
-  fi
-  case "$dev" in
-    /dev/loop*|/dev/ram*|/dev/dm-verity*|/dev/zram*|/dev/sr*)
-      return 0
-      ;;
-  esac
-  if [[ ! -f "$vault_file" || -L "$vault_file" ]]; then
-    return 0
-  fi
-
-  local dev_bytes=0
-  if command -v blockdev >/dev/null 2>&1; then
-    dev_bytes="$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)"
-  fi
-  if [[ ! "$dev_bytes" =~ ^[0-9]+$ ]] || (( dev_bytes == 0 )); then
-    local dev_base="" sectors=0
-    dev_base="$(basename "$dev")"
-    if [[ -r "/sys/class/block/${dev_base}/size" ]]; then
-      sectors="$(cat "/sys/class/block/${dev_base}/size" 2>/dev/null || echo 0)"
-      if [[ "$sectors" =~ ^[0-9]+$ ]]; then
-        dev_bytes=$(( sectors * 512 ))
-      fi
-    fi
-  fi
-  if [[ ! "$dev_bytes" =~ ^[0-9]+$ ]] || (( dev_bytes < 34603008 )); then
-    echo "elektrine-uki-mount-data: WARNING skipping ELKRAW01 migration on ${dev} (size=${dev_bytes} < 33 MiB)" >&2
-    printf 'raw_migration=skipped-too-small(%s)\n' "$dev_bytes" >> "$status_file"
-    return 0
-  fi
-
-  local canonical_id=""
-  canonical_id="$(resolve_bootstrap_node_id)"
-  if [[ "$canonical_id" == "unassigned" ]]; then
-    canonical_id=""
-  fi
-
-  shopt -s nullglob
-  local -a pre_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
-  shopt -u nullglob
-
-  local mig_dir=""
-  mig_dir="$(mktemp -d "${TMPDIR:-/run}/elektrine-raw-migrate.XXXXXX")"
-  chmod 0700 "$mig_dir"
-  mkdir -p "${mig_dir}/verify" "${mig_dir}/verify-raw" "${mig_dir}/verify-net" "${mig_dir}/verify-caddy" "${mig_dir}/verify-kt"
-  chmod 0700 "${mig_dir}/verify" "${mig_dir}/verify-raw" "${mig_dir}/verify-net" "${mig_dir}/verify-caddy" "${mig_dir}/verify-kt"
-
-  if ! cp "$vault_file" "${mig_dir}/secrets.bin" || ! chmod 0600 "${mig_dir}/secrets.bin"; then
-    rm -rf "$mig_dir" || true
-    printf 'raw_migration=skipped-copy-failed\n' >> "$status_file"
-    return 0
-  fi
-  local err_msg=""
-  if ! err_msg="$("$UKI_SEAL_BIN" unseal --vault "${mig_dir}/secrets.bin" --dest-dir "${mig_dir}/verify" 2>&1 >/dev/null)"; then
-    err_msg="$(printf '%s' "$err_msg" | tr '\r\n' ' ' | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-80)"
-    echo "elektrine-uki-mount-data: WARNING refusing ELKRAW01 migration; pre-check unseal failed: ${err_msg}" >&2
-    rm -rf "$mig_dir" || true
-    printf 'raw_migration=skipped-preverify-failed(%s)\n' "${err_msg:-err}" >> "$status_file"
-    return 0
-  fi
-  if [[ -z "$canonical_id" ]]; then
-    canonical_id="$(extract_canonical_node_id_from_dir "${mig_dir}/verify")"
-  fi
-
-  local have_caddy=0 have_kt=0
-  if [[ -f "$caddy_vault" && ! -L "$caddy_vault" ]] && cp "$caddy_vault" "${mig_dir}/caddy.bin" 2>/dev/null; then
-    chmod 0600 "${mig_dir}/caddy.bin" || true
-    if "$UKI_SEAL_BIN" unseal --domain caddy-cache --vault "${mig_dir}/caddy.bin" --dest-dir "${mig_dir}/verify-caddy" >/dev/null 2>&1; then
-      have_caddy=1
-    fi
-  fi
-  if [[ -f "$kt_vault" && ! -L "$kt_vault" ]] && cp "$kt_vault" "${mig_dir}/kt.bin" 2>/dev/null; then
-    chmod 0600 "${mig_dir}/kt.bin" || true
-    if "$UKI_SEAL_BIN" unseal --domain kt-witness-state --vault "${mig_dir}/kt.bin" --dest-dir "${mig_dir}/verify-kt" >/dev/null 2>&1; then
-      have_kt=1
-    fi
-  fi
-
-  if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
-    sync || true
-    if ! err_msg="$(umount "$MOUNT_DIR" 2>&1)"; then
-      err_msg="$(printf '%s' "$err_msg" | tr '\r\n' ' ' | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-80)"
-      echo "elektrine-uki-mount-data: WARNING skipping ELKRAW01 migration; failed to unmount ${MOUNT_DIR}: ${err_msg}" >&2
-      rm -rf "$mig_dir" || true
-      printf 'raw_migration=skipped-umount-failed(%s)\n' "${err_msg:-err}" >> "$status_file"
-      return 0
-    fi
-    MOUNTED_BY_US=0
-    if command -v udevadm >/dev/null 2>&1; then
-      udevadm settle --timeout=5 2>/dev/null || true
-    fi
-  fi
-
-  echo "elektrine-uki-mount-data: migrating ${dev} from legacy ext4 to ELKRAW01 raw block vault (node_id=${canonical_id:-none}, net_units=${#pre_nets[@]})"
-  if ! err_msg="$("$UKI_SEAL_BIN" raw-init --device "$dev" --force 2>&1 >/dev/null)"; then
-    err_msg="$(printf '%s' "$err_msg" | tr '\r\n' ' ' | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-80)"
-    echo "elektrine-uki-mount-data: ERROR raw-init failed on ${dev}: ${err_msg}" >&2
-    rm -rf "$mig_dir" || true
-    printf 'raw_migration=FAILED-init(%s)\n' "${err_msg:-err}" >> "$status_file"
-    return 0
-  fi
-
-  local -a meta_args=(raw-meta-set --device "$dev" --network-dir "$SYSTEMD_NET_OUT_DIR")
-  if [[ -n "$canonical_id" ]]; then
-    meta_args+=(--node-id "$canonical_id")
-  fi
-  if ! err_msg="$("$UKI_SEAL_BIN" "${meta_args[@]}" 2>&1 >/dev/null)"; then
-    err_msg="$(printf '%s' "$err_msg" | tr '\r\n' ' ' | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-80)"
-    echo "elektrine-uki-mount-data: ERROR raw-meta-set failed on ${dev}: ${err_msg}" >&2
-    rm -rf "$mig_dir" || true
-    printf 'raw_migration=FAILED-meta(%s)\n' "${err_msg:-err}" >> "$status_file"
-    return 0
-  fi
-  if ! err_msg="$("$UKI_SEAL_BIN" raw-seal --device "$dev" --domain secrets --src-dir "${mig_dir}/verify" 2>&1 >/dev/null)"; then
-    err_msg="$(printf '%s' "$err_msg" | tr '\r\n' ' ' | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-80)"
-    echo "elektrine-uki-mount-data: ERROR raw-seal secrets failed on ${dev}: ${err_msg}" >&2
-    rm -rf "$mig_dir" || true
-    printf 'raw_migration=FAILED-write(%s)\n' "${err_msg:-err}" >> "$status_file"
-    return 0
-  fi
-
-  if [[ "$have_caddy" -eq 1 ]]; then
-    "$UKI_SEAL_BIN" raw-seal --device "$dev" --domain caddy-cache --src-dir "${mig_dir}/verify-caddy" >/dev/null 2>&1 || true
-  fi
-  if [[ "$have_kt" -eq 1 ]]; then
-    "$UKI_SEAL_BIN" raw-seal --device "$dev" --domain kt-witness-state --src-dir "${mig_dir}/verify-kt" >/dev/null 2>&1 || true
-  fi
-
-  if "$UKI_SEAL_BIN" raw-probe --device "$dev" >/dev/null 2>&1 \
-    && "$UKI_SEAL_BIN" raw-unseal --device "$dev" --domain secrets --dest-dir "${mig_dir}/verify-raw" >/dev/null 2>&1 \
-    && "$UKI_SEAL_BIN" raw-meta-get --device "$dev" --out-network-dir "${mig_dir}/verify-net" >/dev/null 2>&1; then
-    shopt -s nullglob
-    local -a verified_nets=("${mig_dir}/verify-net"/10-elektrine-disk-*.network)
-    shopt -u nullglob
-    if [[ "${#pre_nets[@]}" -gt 0 && "${#verified_nets[@]}" -eq 0 ]]; then
-      echo "elektrine-uki-mount-data: WARNING ELKRAW01 readback missing network units on ${dev}" >&2
-      printf 'raw_migration=WARN-no-net-readback\n' >> "$status_file"
-    else
-      RAW_VAULT_DEV="$dev"
-      echo "elektrine-uki-mount-data: migrated and verified ELKRAW01 raw block vault on ${dev} (net_units=${#verified_nets[@]})"
-      printf 'raw_vault_dev=%s\n' "$dev" >> "$status_file"
-      printf 'raw_migration=migrated-and-verified\n' >> "$status_file"
-    fi
-  else
-    echo "elektrine-uki-mount-data: ERROR ELKRAW01 readback verification failed on ${dev}" >&2
-    printf 'raw_migration=FAILED-verify\n' >> "$status_file"
-  fi
-
-  rm -rf "$mig_dir" || true
-  return 0
-}
-
-resolve_forbid_ext4_policy() {
+resolve_cmdline_policy() {
   local cmdline_file="${UKI_CMDLINE_FILE:-/proc/cmdline}"
   if [[ -r "$cmdline_file" ]]; then
     if grep -qE '(^|[[:space:]])elektrine\.require_smt_disabled=(1|true)([[:space:]]|$)' "$cmdline_file" 2>/dev/null; then
       export UKI_REQUIRE_SMT_DISABLED=1
     fi
   fi
-  if [[ "${UKI_FORBID_EXT4_DATA:-0}" == "1" ]]; then
-    UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1
-    return 0
-  fi
-  if [[ -r "$cmdline_file" ]]; then
-    if grep -qE '(^|[[:space:]])elektrine\.forbid_ext4=(1|true)([[:space:]]|$)' "$cmdline_file" 2>/dev/null; then
-      UKI_FORBID_EXT4_DATA=1
-      UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1
-      return 0
-    fi
-    if grep -qE '(^|[[:space:]])elektrine\.bootstrap_nonce=' "$cmdline_file" 2>/dev/null; then
-      UKI_FORBID_EXT4_DATA=1
-      UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1
-      return 0
-    fi
-  fi
-  return 1
 }
 
 main() {
-  local mod="" attempt=0 mounted=0 status_file="/run/elektrine-uki-mount.status" secret_rc=0
-  local forbid_ext4=0 cmdline_node_bootstrap=0
+  local mod="" attempt=0 status_file="/run/elektrine-uki-mount.status" secret_rc=0
+  local cmdline_node_bootstrap=0
   local cmdline_file="${UKI_CMDLINE_FILE:-/proc/cmdline}"
-  if resolve_forbid_ext4_policy; then
-    forbid_ext4=1
-  fi
+  resolve_cmdline_policy
   if [[ -r "$cmdline_file" ]] && grep -qE '(^|[[:space:]])elektrine\.bootstrap_nonce=' "$cmdline_file" 2>/dev/null; then
     cmdline_node_bootstrap=1
   fi
 
   local -a base_mods=(virtio_pci virtio_blk virtio_scsi sd_mod ahci nvme scsi_mod virtio_net e1000 e1000e wireguard)
-  if [[ "$forbid_ext4" -eq 0 ]]; then
-    base_mods+=(ext4 sr_mod cdrom isofs)
-  fi
   for mod in "${base_mods[@]}"; do
     modprobe -q "$mod" 2>/dev/null || true
   done
@@ -1672,10 +1035,6 @@ main() {
     if discover_raw_vault_device; then
       break
     fi
-    if [[ "$forbid_ext4" -eq 0 ]] && mount_data_device; then
-      mounted=1
-      break
-    fi
     if [[ "$attempt" -lt "$max_attempts" ]]; then
       sleep 1
       udevadm settle --timeout=2 2>/dev/null || true
@@ -1684,9 +1043,7 @@ main() {
 
   : > "$status_file"
   chmod 0644 "$status_file"
-  if [[ "$forbid_ext4" -eq 1 ]]; then
-    printf 'forbid_ext4_data=true\n' >> "$status_file"
-  fi
+  printf 'forbid_ext4_data=true\n' >> "$status_file"
 
   if [[ -n "$RAW_VAULT_DEV" && "$cmdline_node_bootstrap" -eq 1 ]]; then
     echo "elektrine-uki-mount-data: dedicated node cmdline bootstrap using raw ELKRAW01 state device ${RAW_VAULT_DEV} (zero ext4 kernel mount)"
@@ -1705,51 +1062,6 @@ main() {
     echo "elektrine-uki-mount-data: using raw ELKRAW01 vault device ${RAW_VAULT_DEV} (zero ext4 kernel mount)"
     if ! load_from_raw_vault_device "$status_file"; then
       secret_rc=1
-    fi
-  elif [[ "$mounted" -eq 1 ]]; then
-    echo "elektrine-uki-mount-data: mounted ${MOUNTED_DEV} (ro, legacy-ext4)"
-    printf 'data_dev=%s\n' "$MOUNTED_DEV" >> "$status_file"
-    printf 'storage_mode=legacy-ext4\n' >> "$status_file"
-
-    if [[ -x /usr/local/libexec/elektrine-uki-import-network ]]; then
-      /usr/local/libexec/elektrine-uki-import-network "${MOUNT_DIR}" "$SYSTEMD_NET_OUT_DIR" || true
-    fi
-
-    shopt -s nullglob
-    local -a pre_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
-    shopt -u nullglob
-    if [[ "${#pre_nets[@]}" -eq 0 ]]; then
-      import_cidata_network
-    fi
-
-    if ! load_secrets_from_mounted_data "$status_file"; then
-      secret_rc=1
-    fi
-
-    # Optional SEV-SNP sealed Caddy ACME cache for edge UKI reboots (skips cleanly on UKI measurement upgrades).
-    local caddy_vault="${MOUNT_DIR}/elektrine-caddy-cache.bin"
-    if [[ -f "$caddy_vault" && ! -L "$caddy_vault" ]] && is_sev_guest_present && [[ -x "$UKI_SEAL_BIN" ]]; then
-      local caddy_stage=""
-      caddy_stage="$(mktemp -d /run/elektrine-caddy-unseal.XXXXXX)"
-      chmod 0700 "$caddy_stage"
-      if "$UKI_SEAL_BIN" unseal --domain caddy-cache --vault "$caddy_vault" --dest-dir "$caddy_stage" >/dev/null 2>&1 \
-        && [[ -d "${caddy_stage}/run/caddy" ]]; then
-        install -d -m 0700 /run/caddy
-        cp -a "${caddy_stage}/run/caddy/." /run/caddy/
-        chown -R caddy:caddy /run/caddy 2>/dev/null || true
-        printf 'caddy_cache=unsealed\n' >> "$status_file"
-      else
-        printf 'caddy_cache=skipped-measurement-changed\n' >> "$status_file"
-      fi
-      rm -rf "$caddy_stage" || true
-    fi
-
-    # Optional SEV-SNP sealed KT witness tree-head state (prevents split-view amnesia across UKI reboots).
-    restore_sealed_kt_witness_state "$status_file"
-
-    # Optional verified one-time in-guest migration from legacy ext4 to ELKRAW01 raw block storage.
-    if [[ "${UKI_MIGRATE_EXT4_TO_RAW:-0}" == "1" && "$secret_rc" -eq 0 ]]; then
-      migrate_mounted_ext4_to_raw_vault "$status_file"
     fi
   else
     # Enforce anti-rollback min-seq floors across ALL UKI profiles (mx, edge, maid, node)
@@ -1776,28 +1088,22 @@ main() {
       secret_rc=1
     elif [[ "$cmdline_node_bootstrap" -eq 1 ]]; then
       printf 'storage_mode=cmdline-ram-only\n' >> "$status_file"
-      echo "elektrine-uki-mount-data: skipping legacy ext4/isofs disk probe (dedicated node cmdline bootstrap)"
-    elif [[ "$forbid_ext4" -eq 1 ]] && is_sev_guest_present; then
+      echo "elektrine-uki-mount-data: dedicated node cmdline bootstrap (RAM-only)"
+    elif is_sev_guest_present; then
       printf 'storage_mode=ram-only-no-disk\n' >> "$status_file"
       if ! run_ram_only_attested_bootstrap "$status_file"; then
         secret_rc=1
       fi
     else
-      echo "elektrine-uki-mount-data: WARNING no elektrine data partition found after ${max_attempts} attempts" >&2
-      printf 'data_dev=MISSING\n' >> "$status_file"
-      lsblk -o NAME,FSTYPE,LABEL 2>/dev/null >&2 || true
+      echo "elektrine-uki-mount-data: ERROR no ELKRAW01 raw vault found and ${SEV_GUEST_DEV} is unavailable" >&2
+      printf 'secrets_vault=REFUSED_NO_SEV_GUEST\n' >> "$status_file"
+      secret_rc=1
     fi
   fi
 
   shopt -s nullglob
   local -a imported_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
   shopt -u nullglob
-  if [[ "${#imported_nets[@]}" -eq 0 && "$forbid_ext4" -eq 0 && -z "$RAW_VAULT_DEV" ]]; then
-    import_cidata_network
-    shopt -s nullglob
-    imported_nets=("${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network)
-    shopt -u nullglob
-  fi
 
   if [[ "${#imported_nets[@]}" -gt 0 ]]; then
     local net_file="" summary=""

@@ -293,39 +293,6 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             },
         )
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            mnt = root / "mnt"
-            ram = root / "ram"
-            mnt.mkdir()
-            ram.mkdir()
-            (mnt / "elektrine-kt-witness-state.bin").write_bytes(b"sealed-kt-state")
-            recorded_args = root / "kt-unseal.args"
-            fake_sealer = root / "fake-uki-seal"
-            fake_sealer.write_text(
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                f'printf "%s\\n" "$@" > "{recorded_args}"\n'
-                'dst=""; while [[ $# -gt 0 ]]; do case "$1" in --dest-dir) dst="$2"; shift 2;; *) shift;; esac; done\n'
-                'mkdir -p "$dst/var/lib/kt-witness"\n'
-                'printf \'{"logs":{"elektrine.com/kt":{"size":42}}}\' > "$dst/var/lib/kt-witness/state.json"\n',
-                encoding="utf-8",
-            )
-            fake_sealer.chmod(0o755)
-            status = root / "mount.status"
-            status.write_text("", encoding="utf-8")
-            res = run_bash(
-                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" UKI_SEAL_BIN="{fake_sealer}"\n'
-                f'source "{MOUNT_SCRIPT}"\n'
-                f'is_sev_guest_present() {{ return 0; }}\n'
-                f'restore_sealed_kt_witness_state "{status}"\n'
-            )
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            self.assertIn("kt_witness_state=unsealed", status.read_text(encoding="utf-8"))
-            self.assertIn("--domain\nkt-witness-state", recorded_args.read_text(encoding="utf-8"))
-            restored = (ram / "var/lib/kt-witness/state.json").read_text(encoding="utf-8")
-            self.assertIn('"size":42', restored)
-
     def test_edge_ohttp_and_node_env_disallow_untrusted_urls_and_mlockall_override(self) -> None:
         untrusted = self.run_sanitize(
             "EDGE_ENV_ALLOW_RE",
@@ -438,210 +405,6 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
             res = run_bash(cmd)
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             self.assertFalse(dest.exists(), "symlink env file must be ignored")
-
-
-class TestVaultAndMarkersPolicy(unittest.TestCase):
-    def test_has_elektrine_markers_recognizes_vault_and_wireguard_conf(self) -> None:
-        for rel in ("elektrine-sealed-secrets.bin", "etc/wireguard/wg-mesh.conf"):
-            with tempfile.TemporaryDirectory() as tmpdir:
-                root = Path(tmpdir)
-                target = root / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text("marker", encoding="utf-8")
-                res = run_bash(
-                    f'source "{MOUNT_SCRIPT}"\n'
-                    f'has_elektrine_markers "{root}"\n'
-                )
-                self.assertEqual(res.returncode, 0, msg=f"expected marker match for {rel}")
-
-    def test_sev_snp_refuses_unsealed_plaintext_without_bootstrap(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            mnt = root / "mnt"
-            ram = root / "ram"
-            mnt.mkdir()
-            ram.mkdir()
-            (mnt / "opt/elektrine-mta").mkdir(parents=True)
-            (mnt / "opt/elektrine-mta/mta.env").write_text(
-                "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com\n", encoding="utf-8"
-            )
-            status = root / "mount.status"
-            status.write_text("", encoding="utf-8")
-
-            res = run_bash(
-                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}"\n'
-                f'source "{MOUNT_SCRIPT}"\n'
-                f'is_sev_guest_present() {{ return 0; }}\n'
-                f'load_secrets_from_mounted_data "{status}"\n'
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("REFUSED_UNSEALED_ON_SEV_SNP", status.read_text(encoding="utf-8"))
-            self.assertFalse((ram / "opt/elektrine-mta/mta.env").exists())
-
-    def test_vault_failure_does_not_fall_back_to_plaintext(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            mnt = root / "mnt"
-            ram = root / "ram"
-            mnt.mkdir()
-            ram.mkdir()
-            (mnt / "elektrine-sealed-secrets.bin").write_bytes(b"corrupt")
-            (mnt / "opt/elektrine-mta").mkdir(parents=True)
-            (mnt / "opt/elektrine-mta/mta.env").write_text(
-                "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com\n", encoding="utf-8"
-            )
-            fake_sealer = root / "fake-uki-seal"
-            fake_sealer.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
-            fake_sealer.chmod(0o755)
-            status = root / "mount.status"
-            status.write_text("", encoding="utf-8")
-
-            res = run_bash(
-                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" UKI_SEAL_BIN="{fake_sealer}"\n'
-                f'source "{MOUNT_SCRIPT}"\n'
-                f'is_sev_guest_present() {{ return 0; }}\n'
-                f'load_secrets_from_mounted_data "{status}"\n'
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("secrets_vault=FAILED", status.read_text(encoding="utf-8"))
-            self.assertFalse((ram / "opt/elektrine-mta/mta.env").exists())
-
-    def test_one_time_bootstrap_seals_verifies_shreds_and_loads_wg(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            mnt = root / "mnt"
-            ram = root / "ram"
-            net_out = root / "systemd-network"
-            wg_keys = root / "wg-keys"
-            mnt.mkdir()
-            ram.mkdir()
-            net_out.mkdir()
-            wg_keys.mkdir()
-            (mnt / "opt/elektrine-mta").mkdir(parents=True)
-            (mnt / "etc/wireguard").mkdir(parents=True)
-            (mnt / "opt/elektrine-mta/mta.env").write_text(
-                "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com\n", encoding="utf-8"
-            )
-            (mnt / "etc/wireguard/wg-mesh.conf").write_text(
-                "[Interface]\n"
-                "PrivateKey=ERERERERERERERERERERERERERERERERERERERERERE=\n"
-                "Address=100.127.250.2/24\n"
-                "[Peer]\n"
-                "PublicKey=IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=\n"
-                "AllowedIPs=100.127.250.1/32\n",
-                encoding="utf-8",
-            )
-            (mnt / "elektrine-uki-seal-bootstrap").write_text("", encoding="utf-8")
-
-            fake_sealer = root / "fake-uki-seal"
-            fake_sealer.write_text(
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                'cmd="$1"; shift\n'
-                'case "$cmd" in\n'
-                '  seal) src=""; out=""; while [[ $# -gt 0 ]]; do case "$1" in --src-dir) src="$2"; shift 2;; --out) out="$2"; shift 2;; *) shift;; esac; done; tar -cf "$out" -C "$src" . ;;\n'
-                '  unseal) vault=""; dst=""; while [[ $# -gt 0 ]]; do case "$1" in --vault) vault="$2"; shift 2;; --dest-dir) dst="$2"; shift 2;; *) shift;; esac; done; mkdir -p "$dst"; tar -xf "$vault" -C "$dst" ;;\n'
-                '  shred) rt=""; while [[ $# -gt 0 ]]; do case "$1" in --root) rt="$2"; shift 2;; *) shift;; esac; done; rm -f "$rt/opt/elektrine-mta/mta.env" "$rt/etc/wireguard/wg-mesh.conf" "$rt/elektrine-uki-seal-bootstrap" ;;\n'
-                '  *) exit 2 ;;\n'
-                'esac\n',
-                encoding="utf-8",
-            )
-            fake_sealer.chmod(0o755)
-            fake_wg_import = root / "fake-wg-import"
-            fake_wg_import.write_text(
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                'mkdir -p "$2" "$3"\n'
-                'printf "[NetDev]\\nName=wg-mesh\\n" > "$2/20-elektrine-wg-mesh.netdev"\n'
-                'printf "[Match]\\nName=wg-mesh\\n" > "$2/20-elektrine-wg-mesh.network"\n',
-                encoding="utf-8",
-            )
-            fake_wg_import.chmod(0o755)
-            status = root / "mount.status"
-            status.write_text("", encoding="utf-8")
-
-            res = run_bash(
-                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" '
-                f'UKI_SEAL_BIN="{fake_sealer}" WG_IMPORT_BIN="{fake_wg_import}" '
-                f'SYSTEMD_NET_OUT_DIR="{net_out}" WG_KEY_OUT_DIR="{wg_keys}"\n'
-                f'source "{MOUNT_SCRIPT}"\n'
-                f'is_sev_guest_present() {{ return 0; }}\n'
-                f'load_secrets_from_mounted_data "{status}"\n'
-            )
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            st = status.read_text(encoding="utf-8")
-            self.assertIn("secrets_vault=bootstrapped-and-sealed (sev-snp-vcek-policy-measurement)", st)
-            self.assertIn("wg_mesh=configured", st)
-            self.assertTrue((mnt / "elektrine-sealed-secrets.bin").exists())
-            self.assertFalse((mnt / "opt/elektrine-mta/mta.env").exists())
-            self.assertFalse((mnt / "elektrine-uki-seal-bootstrap").exists())
-            self.assertTrue((ram / "opt/elektrine-mta/mta.env").exists())
-            self.assertTrue((net_out / "20-elektrine-wg-mesh.netdev").exists())
-            self.assertTrue((net_out / "20-elektrine-wg-mesh.network").exists())
-
-    def test_signed_bootstrap_rejects_unsigned_disk_and_passes_manifest_when_present(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            mnt = root / "mnt"
-            ram = root / "ram"
-            mnt.mkdir()
-            ram.mkdir()
-            (mnt / "opt/elektrine-mta").mkdir(parents=True)
-            (mnt / "opt/elektrine-mta/mta.env").write_text(
-                "ELEKTRINE_MX_HOSTNAME=mx.elektrine.com\n", encoding="utf-8"
-            )
-            (mnt / "elektrine-uki-seal-bootstrap").write_text("", encoding="utf-8")
-            pubkey = root / "uki-bootstrap-pubkey.ed25519"
-            pubkey.write_text("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", encoding="utf-8")
-
-            recorded_args = root / "seal.args"
-            fake_sealer = root / "fake-uki-seal"
-            fake_sealer.write_text(
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                'cmd="$1"; shift\n'
-                'case "$cmd" in\n'
-                f'  seal) printf "%s\\n" "$@" > "{recorded_args}"; src=""; out=""; while [[ $# -gt 0 ]]; do case "$1" in --src-dir) src="$2"; shift 2;; --out) out="$2"; shift 2;; --bootstrap-pubkey|--bootstrap-manifest) shift 2;; *) shift;; esac; done; tar -cf "$out" -C "$src" . ;;\n'
-                '  unseal) vault=""; dst=""; while [[ $# -gt 0 ]]; do case "$1" in --vault) vault="$2"; shift 2;; --dest-dir) dst="$2"; shift 2;; *) shift;; esac; done; mkdir -p "$dst"; tar -xf "$vault" -C "$dst" ;;\n'
-                '  shred) rt=""; while [[ $# -gt 0 ]]; do case "$1" in --root) rt="$2"; shift 2;; *) shift;; esac; done; rm -f "$rt/opt/elektrine-mta/mta.env" "$rt/elektrine-uki-seal-bootstrap" "$rt/elektrine-uki-bootstrap.sig.json" ;;\n'
-                '  *) exit 2 ;;\n'
-                'esac\n',
-                encoding="utf-8",
-            )
-            fake_sealer.chmod(0o755)
-            status = root / "mount.status"
-            status.write_text("", encoding="utf-8")
-
-            # Missing elektrine-uki-bootstrap.sig.json must fail closed when pubkey is baked in.
-            res_unsigned = run_bash(
-                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" '
-                f'UKI_SEAL_BIN="{fake_sealer}" UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
-                f'source "{MOUNT_SCRIPT}"\n'
-                f'is_sev_guest_present() {{ return 0; }}\n'
-                f'load_secrets_from_mounted_data "{status}"\n'
-            )
-            self.assertNotEqual(res_unsigned.returncode, 0)
-            self.assertIn("BOOTSTRAP_UNSIGNED_REJECTED", status.read_text(encoding="utf-8"))
-            self.assertFalse((mnt / "elektrine-sealed-secrets.bin").exists())
-
-            # With elektrine-uki-bootstrap.sig.json present, uki-seal receives both flags.
-            manifest = mnt / "elektrine-uki-bootstrap.sig.json"
-            manifest.write_text('{"version":"elektrine-uki-bootstrap-v1"}\n', encoding="utf-8")
-            status.write_text("", encoding="utf-8")
-            res_signed = run_bash(
-                f'export ELEKTRINE_DATA_MOUNT="{mnt}" ELEKTRINE_RAM_ROOT="{ram}" '
-                f'UKI_SEAL_BIN="{fake_sealer}" UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
-                f'source "{MOUNT_SCRIPT}"\n'
-                f'is_sev_guest_present() {{ return 0; }}\n'
-                f'load_secrets_from_mounted_data "{status}"\n'
-            )
-            self.assertEqual(res_signed.returncode, 0, msg=res_signed.stderr)
-            args_text = recorded_args.read_text(encoding="utf-8")
-            self.assertIn("--bootstrap-pubkey", args_text)
-            self.assertIn(str(pubkey), args_text)
-            self.assertIn("--bootstrap-manifest", args_text)
-            self.assertIn(str(manifest), args_text)
-            self.assertFalse(manifest.exists())
 
 
 class TestSealedUkiBuildInvariants(unittest.TestCase):
@@ -759,7 +522,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64",
             "Environment=EDGE_PRODUCTION=1",
             "Environment=EDGE_REQUIRE_SIGNED_CONFIG=true",
-            "Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a,be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe",
+            "Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a",
             "ech {$EDGE_ECH_PUBLIC_NAME:ech.elektrine.com}",
             "dns elektrine",
             "/usr/local/sbin/elektrine-edge-export-ech",
@@ -785,8 +548,12 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             msg="elektrine-maid-agent condition.conf sorts after 20-node.conf and skips maid-node on node UKIs",
         )
 
-        self.assertIn("elektrine-sealed-secrets.bin", mount_sh)
-        self.assertIn("elektrine-kt-witness-state.bin", mount_sh)
+        self.assertIn("raw-unseal", mount_sh)
+        self.assertIn("--domain kt-witness-state", mount_sh)
+        self.assertIn(
+            "Environment=DNS_MIRROR_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a",
+            build_src,
+        )
 
         # Hardening invariants: noexec /mnt/uki and /run, no unrestricted GRE,
         # Monarch loopback disabled, KT witness mlock/state sealing/nft guard, no journal+console on caddy/node-bootstrap.
@@ -876,7 +643,6 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             self.assertIn(f'"{removed}"', verify_src)
 
         for rust_wrapper in (
-            "exec /usr/local/bin/uki-seal import-network",
             "exec /usr/local/bin/uki-seal import-wireguard",
             "exec /usr/local/bin/uki-seal acme-dns",
             "exec /usr/local/bin/uki-seal export-ech",
@@ -887,114 +653,37 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         self.assertIn('UKI_DEBIAN_SNAPSHOT_STRICT:-1', build_src)
         self.assertIn('"servury_expected_measurements"', build_src)
 
-    def test_attested_ram_bootstrap_invoked_on_unseal_mismatch_when_pubkey_baked(self) -> None:
+    def test_ram_bootstrap_skips_for_dedicated_node_cmdline_and_fails_closed_without_sev(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            mnt = root / "mnt"
-            ram = root / "ram"
-            mnt.mkdir()
-            ram.mkdir()
-
-            # Existing vault from older UKI measurement (causes `unseal` to fail).
-            (mnt / "elektrine-sealed-secrets.bin").write_bytes(b"old-vault-bytes")
-            (mnt / "elektrine-node-id").write_text("nl-edge-01\n", encoding="utf-8")
             pubkey = root / "uki-bootstrap-pubkey.ed25519"
             pubkey.write_text("AAAA\n", encoding="utf-8")
-            recorded = root / "bootstrap-listen.args"
-
-            events_log = root / "events.log"
-            fake_seal = root / "uki-seal"
-            fake_seal.write_text(
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                'cmd="$1"; shift\n'
-                'case "$cmd" in\n'
-                "  unseal) exit 1 ;;\n"
-                f'  bootstrap-listen) printf "bootstrap-listen\\n" >> "{events_log}"; printf "%s\\n" "$@" > "{recorded}"; dst=""; vault=""; '
-                'while [[ $# -gt 0 ]]; do case "$1" in --dest-dir) dst="$2"; shift 2;; --out-vault) vault="$2"; shift 2;; *) shift;; esac; done; '
-                'mkdir -p "$dst/etc/elektrine-edge"; '
-                'printf "EDGE_SITE_NAME=nl-edge-01\\nEDGE_SITE_TOKEN=ess_ram_only\\n" > "$dst/etc/elektrine-edge/env"; '
-                'printf "new-sealed-vault" > "$vault" ;;\n'
-                "  shred) exit 0 ;;\n"
-                "  *) exit 1 ;;\n"
-                "esac\n",
-                encoding="utf-8",
-            )
-            fake_seal.chmod(0o755)
-            status = root / "status.txt"
-            status.write_text("", encoding="utf-8")
-
-            cmd = (
-                f'source "{MOUNT_SCRIPT}"\n'
-                'is_sev_guest_present() { return 0; }\n'
-                f'remount_rw_for_bootstrap() {{ printf "remount-rw\\n" >> "{events_log}"; return 0; }}\n'
-                f'remount_ro_after_bootstrap() {{ printf "remount-ro\\n" >> "{events_log}"; return 0; }}\n'
-                f'MOUNT_DIR="{mnt}"\n'
-                f'ELEKTRINE_RAM_ROOT="{ram}"\n'
-                f'UKI_SEAL_BIN="{fake_seal}"\n'
-                f'UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
-                'UKI_BOOTSTRAP_SKIP_NET=1\n'
-                f'load_secrets_from_mounted_data "{status}"\n'
-            )
-            res = run_bash(cmd)
-            self.assertEqual(res.returncode, 0, msg=res.stderr)
-            st = status.read_text(encoding="utf-8")
-            self.assertIn("secrets_vault=attested-ram-bootstrapped-and-sealed", st)
-            # Disk MUST stay read-only until after bootstrap-listen finishes.
-            events = events_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(events, ["bootstrap-listen", "remount-rw", "remount-ro"])
-            self.assertEqual((mnt / "elektrine-sealed-secrets.bin").read_text(encoding="utf-8"), "new-sealed-vault")
-            args_text = recorded.read_text(encoding="utf-8")
-            self.assertIn("--node-id\nnl-edge-01\n", args_text)
-            self.assertIn(f"--bootstrap-pubkey\n{pubkey}\n", args_text)
-            self.assertEqual(
-                (ram / "etc/elektrine-edge/env").read_text(encoding="utf-8"),
-                "EDGE_SITE_NAME=nl-edge-01\nEDGE_SITE_TOKEN=ess_ram_only\n",
-            )
-
-            # Dedicated Compute `node` UKIs with elektrine.bootstrap_nonce= on cmdline
-            # must NOT stall in uki-seal bootstrap-listen.
             cmdline = root / "cmdline"
             cmdline.write_text(
                 "console=ttyS0 elektrine.node_id=nod_12345678 elektrine.bootstrap_nonce=abc12345\n",
                 encoding="utf-8",
             )
-            status2 = root / "status2.txt"
-            status2.write_text("", encoding="utf-8")
-            cmd2 = (
-                f'source "{MOUNT_SCRIPT}"\n'
-                'is_sev_guest_present() { return 0; }\n'
-                f'MOUNT_DIR="{mnt}"\n'
-                f'UKI_SEAL_BIN="{fake_seal}"\n'
-                f'UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
-                f'UKI_CMDLINE_FILE="{cmdline}"\n'
-                f'run_attested_ram_bootstrap "{status2}"\n'
-            )
-            res2 = run_bash(cmd2)
-            self.assertNotEqual(res2.returncode, 0)
-
-    def test_refuses_plaintext_fallback_without_sev_guest_by_default(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            mnt = root / "mnt"
-            ram = root / "ram"
-            (mnt / "etc/elektrine-edge").mkdir(parents=True)
-            ram.mkdir()
-            (mnt / "etc/elektrine-edge/env").write_text("EDGE_SITE_TOKEN=plaintext\n", encoding="utf-8")
             status = root / "status.txt"
             status.write_text("", encoding="utf-8")
-
-            cmd = (
+            res = run_bash(
                 f'source "{MOUNT_SCRIPT}"\n'
-                'is_sev_guest_present() { return 1; }\n'
-                f'MOUNT_DIR="{mnt}"\n'
-                f'ELEKTRINE_RAM_ROOT="{ram}"\n'
-                f'load_secrets_from_mounted_data "{status}"\n'
+                "is_sev_guest_present() { return 0; }\n"
+                f'UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline}"\n'
+                f'run_ram_only_attested_bootstrap "{status}"\n'
             )
-            res = run_bash(cmd)
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("secrets_vault=REFUSED_NO_SEV_GUEST", status.read_text(encoding="utf-8"))
-            self.assertFalse((ram / "etc/elektrine-edge/env").exists())
+
+            status2 = root / "status2.txt"
+            status2.write_text("", encoding="utf-8")
+            res2 = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                "is_sev_guest_present() { return 1; }\n"
+                f'UKI_BOOTSTRAP_PUBKEY_FILE="{pubkey}"\n'
+                f'run_ram_only_attested_bootstrap "{status2}"\n'
+            )
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("secrets_vault=REFUSED_NO_SEV_GUEST", status2.read_text(encoding="utf-8"))
 
     def test_raw_vault_device_unseals_without_ext4_mount(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1123,35 +812,21 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         self.assertIn('"${MOD_ROOT}/fs/isofs"', src)
         self.assertIn("vpsbg_measured_releases.json", src)
 
-    def test_cmdline_forbid_ext4_and_kt_min_tree_size_and_forbid_legacy_bootstrap(self) -> None:
+    def test_cmdline_smt_policy_and_kt_min_tree_size(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             cmdline = root / "cmdline"
-            cmdline.write_text("console=ttyS0 elektrine.forbid_ext4=1\n", encoding="utf-8")
+            cmdline.write_text("console=ttyS0 elektrine.require_smt_disabled=1\n", encoding="utf-8")
 
             res = run_bash(
                 f'source "{MOUNT_SCRIPT}"\n'
-                "UKI_FORBID_EXT4_DATA=0\n"
-                "UKI_FORBID_LEGACY_DISK_BOOTSTRAP=0\n"
+                "UKI_REQUIRE_SMT_DISABLED=0\n"
                 f'UKI_CMDLINE_FILE="{cmdline}"\n'
-                "resolve_forbid_ext4_policy\n"
-                'printf "ext4=%s legacy=%s\\n" "$UKI_FORBID_EXT4_DATA" "$UKI_FORBID_LEGACY_DISK_BOOTSTRAP"\n'
+                "resolve_cmdline_policy\n"
+                'printf "smt=%s\\n" "$UKI_REQUIRE_SMT_DISABLED"\n'
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
-            self.assertIn("ext4=1 legacy=1", res.stdout)
-
-            # Node bootstrap cmdline automatically forbids ext4 and legacy disk staging.
-            cmdline.write_text("console=ttyS0 elektrine.bootstrap_nonce=abc12345\n", encoding="utf-8")
-            res2 = run_bash(
-                f'source "{MOUNT_SCRIPT}"\n'
-                "UKI_FORBID_EXT4_DATA=0\n"
-                "UKI_FORBID_LEGACY_DISK_BOOTSTRAP=0\n"
-                f'UKI_CMDLINE_FILE="{cmdline}"\n'
-                "resolve_forbid_ext4_policy\n"
-                'printf "ext4=%s legacy=%s\\n" "$UKI_FORBID_EXT4_DATA" "$UKI_FORBID_LEGACY_DISK_BOOTSTRAP"\n'
-            )
-            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
-            self.assertIn("ext4=1 legacy=1", res2.stdout)
+            self.assertIn("smt=1", res.stdout)
 
             # Multi-log semicolon KT_WITNESS_MIN_TREE_SIZE passes validation while shell injection is stripped.
             src_env = root / "kt.env"
@@ -1190,26 +865,6 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             )
             self.assertEqual(res4.returncode, 0, msg=res4.stderr)
             self.assertEqual(bad_out.read_text(encoding="utf-8"), "")
-
-            # UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1 refuses Case 2 even when marker is present.
-            mnt = root / "mnt"
-            mnt.mkdir()
-            (mnt / "elektrine-uki-seal-bootstrap").write_text("", encoding="utf-8")
-            (mnt / "etc").mkdir()
-            (mnt / "etc/elektrine-edge").mkdir()
-            (mnt / "etc/elektrine-edge/env").write_text("EDGE_SITE_TOKEN=plain\n", encoding="utf-8")
-            st = root / "status2.txt"
-            st.write_text("", encoding="utf-8")
-            res5 = run_bash(
-                f'source "{MOUNT_SCRIPT}"\n'
-                "is_sev_guest_present() { return 0; }\n"
-                f'MOUNT_DIR="{mnt}"\n'
-                "UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1\n"
-                "UKI_ATTESTED_BOOTSTRAP_DISABLE=1\n"
-                f'load_secrets_from_mounted_data "{st}"\n'
-            )
-            self.assertNotEqual(res5.returncode, 0)
-            self.assertIn("REFUSED_UNSEALED_ON_SEV_SNP", st.read_text(encoding="utf-8"))
 
     def test_universal_uki_cidr_ech_and_dynamic_mx_tls_resolution(self) -> None:
         src = BUILD_ROOTFS.read_text(encoding="utf-8")
@@ -1385,66 +1040,10 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
                 "EDGE_SITE_NAME=nl-edge-01\nEDGE_SITE_TOKEN=tok_raw_boot\n",
             )
 
-    def test_ext4_to_raw_migration_and_atomic_ext4_sealers(self) -> None:
+    def test_raw_only_sealers_and_kt_witness_guard(self) -> None:
         rootfs_src = (REPO_ROOT / "deploy/uki/build-rootfs.sh").read_text(encoding="utf-8")
-        # Both periodic ext4 sealers must pin -t ext4 and stage temp files on the destination fs.
-        self.assertNotIn('mount -o rw,noexec,nosuid,nodev "$data_dev"', rootfs_src)
-        self.assertIn('mount -t ext4 -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"', rootfs_src)
-        self.assertIn('dest_tmp="$(mktemp "${mnt_dir}/.elektrine-caddy-cache.tmp.XXXXXX")"', rootfs_src)
-        self.assertIn('dest_tmp="$(mktemp "${mnt_dir}/.elektrine-kt-witness-state.tmp.XXXXXX")"', rootfs_src)
-        # MX kt_witness_guard must return early on non-TCP traffic so UDP 123 (NTS) and WireGuard pass.
+        self.assertNotIn("mount -t ext4", rootfs_src)
         self.assertIn("meta l4proto != tcp return", rootfs_src)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            mnt = root / "mnt"
-            net_out = root / "net"
-            mnt.mkdir()
-            net_out.mkdir()
-            (mnt / "elektrine-sealed-secrets.bin").write_bytes(b"ELKUKI01-dummy-vault")
-            (mnt / "elektrine-node-id").write_text("mx.elektrine.com\n", encoding="utf-8")
-            (net_out / "10-elektrine-disk-eth0.network").write_text(
-                "[Match]\nName=eth* en*\n\n[Address]\nAddress=94.156.77.162/32\n",
-                encoding="utf-8",
-            )
-            calls_log = root / "seal-calls.log"
-            fake_seal = root / "uki-seal"
-            fake_seal.write_text(
-                "#!/usr/bin/env bash\n"
-                "set -euo pipefail\n"
-                f'printf "%s\\n" "$*" >> "{calls_log}"\n'
-                'cmd="$1"; shift\n'
-                'case "$cmd" in\n'
-                "  unseal|raw-init|raw-meta-set|raw-seal|raw-write-vault|raw-probe|raw-unseal) exit 0 ;;\n"
-                "  raw-meta-get)\n"
-                '    out=""\n'
-                '    while [[ $# -gt 0 ]]; do case "$1" in --out-network-dir) out="$2"; shift 2;; *) shift;; esac; done\n'
-                '    [[ -n "$out" ]] && printf "[Match]\\nName=eth* en*\\n" > "$out/10-elektrine-disk-eth0.network"\n'
-                '    echo "mx.elektrine.com"\n'
-                "    exit 0 ;;\n"
-                "  *) exit 1 ;;\n"
-                "esac\n",
-                encoding="utf-8",
-            )
-            fake_seal.chmod(0o755)
-            status = root / "status.txt"
-            status.write_text("", encoding="utf-8")
-            # Override [[ -b ]] check isn't needed if we stub blockdev and point MOUNTED_DEV to a test block/stub;
-            # verify using a helper subshell where -b is tested via a real char/block or mock wrapper:
-            # Instead test with a tiny bash wrapper overriding `migrate_mounted_ext4_to_raw_vault` prerequisites cleanly:
-            # Since [[ -b ]] requires a real block device on macOS/Linux, check our guard rejects non-block safely,
-            # and verify the full migration path against a real block device when available or via /dev/disk0-like readonly check.
-            res_nonblock = run_bash(
-                f'source "{MOUNT_SCRIPT}"\n'
-                "is_sev_guest_present() { return 0; }\n"
-                f'MOUNT_DIR="{mnt}"\n'
-                f'MOUNTED_DEV="{root}/not-a-block-dev"\n'
-                f'SYSTEMD_NET_OUT_DIR="{net_out}"\n'
-                f'UKI_SEAL_BIN="{fake_seal}"\n'
-                f'migrate_mounted_ext4_to_raw_vault "{status}"\n'
-            )
-            self.assertEqual(res_nonblock.returncode, 0, msg=res_nonblock.stderr)
-            self.assertFalse(calls_log.exists())
 
     def test_network_daemons_block_shell_interpreters_and_track_node_apps_seq(self) -> None:
         rootfs_src = BUILD_ROOTFS.read_text(encoding="utf-8")

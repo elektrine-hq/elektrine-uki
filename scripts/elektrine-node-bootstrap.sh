@@ -1460,12 +1460,6 @@ rotate_ephemeral_node_tls_cert_if_needed() {
     return 0
   fi
 
-  local synced_cert="${NODE_SYNCED_TLS_CERT:-/opt/elektrine/certs/elektrine.com.fullchain.pem}"
-  local synced_key="${NODE_SYNCED_TLS_KEY:-/opt/elektrine/certs/elektrine.com.key.pem}"
-  if [[ -s "$synced_cert" && -s "$synced_key" && ! -L "$synced_cert" && ! -L "$synced_key" ]]; then
-    return 0
-  fi
-
   local tls_dir="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}"
   local cert_path="${tls_dir}/fullchain.pem"
   local key_path="${tls_dir}/privkey.pem"
@@ -1515,17 +1509,10 @@ configure_role_runtime_env() {
   NODE_TLS_CERT_SHA256=""
   NODE_TLS_SPKI_SHA256=""
   if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
-    local synced_cert="${NODE_SYNCED_TLS_CERT:-/opt/elektrine/certs/elektrine.com.fullchain.pem}"
-    local synced_key="${NODE_SYNCED_TLS_KEY:-/opt/elektrine/certs/elektrine.com.key.pem}"
-    if [[ -s "$synced_cert" && -s "$synced_key" && ! -L "$synced_cert" && ! -L "$synced_key" ]]; then
-      tls_cert="$synced_cert"
-      tls_key="$synced_key"
-    else
-      ensure_ephemeral_node_tls_cert
-      local tls_dir="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}"
-      tls_cert="${tls_dir}/fullchain.pem"
-      tls_key="${tls_dir}/privkey.pem"
-    fi
+    ensure_ephemeral_node_tls_cert
+    local tls_dir="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}"
+    tls_cert="${tls_dir}/fullchain.pem"
+    tls_key="${tls_dir}/privkey.pem"
     if [[ -s "$tls_cert" ]]; then
       NODE_TLS_CERT_SHA256="$(_cert_sha256_hex "$tls_cert" || true)"
       NODE_TLS_SPKI_SHA256="$(_cert_spki_sha256_hex "$tls_cert" || true)"
@@ -1544,7 +1531,6 @@ ELEKTRINE_MX_HOSTNAME=${NODE_HOSTNAME}
 ELEKTRINE_MX_ROLE=dedicated
 ELEKTRINE_PRIMARY_DOMAIN=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}
 ELEKTRINE_FILTER_MODE=builtin
-ELEKTRINE_RSPAMD_SOCKET=
 ELEKTRINE_TLS_CERT=${tls_cert}
 ELEKTRINE_TLS_KEY=${tls_key}"
     _write_atomic "$mta_env" 0600 "$mta_body"

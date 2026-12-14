@@ -158,11 +158,10 @@ def main() -> int:
     require(manifest.get("nts_time_sync") is True, manifest)
     require(manifest.get("no_unmeasured_credentials") is True, manifest)
     require(manifest.get("no_gpt_auto") is True, manifest)
-    if manifest.get("profile") == "node" or os.environ.get("UKI_VERIFY_ALLOW_EXT4") != "1":
-        require(
-            manifest.get("forbid_ext4_data") is True,
-            f"forbid_ext4_data must be true for profile {manifest.get('profile')!r}",
-        )
+    require(
+        manifest.get("forbid_ext4_data") is True,
+        f"forbid_ext4_data must be true for profile {manifest.get('profile')!r}",
+    )
     if os.environ.get("UKI_VERIFY_REQUIRE_SIGNED_BOOTSTRAP") == "1":
         require(
             manifest.get("signed_bootstrap_enforced") is True,

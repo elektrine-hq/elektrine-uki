@@ -42,14 +42,9 @@ UKI_MTA_TREE_SHA="${UKI_MTA_TREE_SHA:-baked}"
 UKI_MAID_TREE_SHA="${UKI_MAID_TREE_SHA:-baked}"
 UKI_SUITE_TREE_SHA="${UKI_SUITE_TREE_SHA:-baked}"
 UKI_DIR_TREE_SHA="${UKI_DIR_TREE_SHA:-baked}"
-UKI_RSPAMD_SHA="${UKI_RSPAMD_SHA:-static}"
-UKI_FORBID_EXT4_DATA="${UKI_FORBID_EXT4_DATA:-}"
-UKI_MIGRATE_EXT4_TO_RAW="${UKI_MIGRATE_EXT4_TO_RAW:-0}"
 UKI_REQUIRE_SMT_DISABLED="${UKI_REQUIRE_SMT_DISABLED:-0}"
-UKI_EDGE_PLATFORM_CERT_MODE="${UKI_EDGE_PLATFORM_CERT_MODE:-acme_ram}"
-# Dedicated Edge control-plane Ed25519 pubkey (c421487b...) paired with retiring
-# kt-log-ed25519-2026 (be6ad5ff...) during zero-downtime key rotation.
-UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX="${UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX:-c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a,be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe}"
+# Dedicated Edge/DNS-mirror Ed25519 signing pubkey (c421487b...).
+UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX="${UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX:-c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a}"
 if [[ ! "$UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX" =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,3}$ ]]; then
   echo "ERROR: invalid UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX (must be 1..4 comma-separated 64-hex keys)" >&2
   exit 1
@@ -79,18 +74,6 @@ case "$PROFILE" in
     exit 1
     ;;
 esac
-
-if [[ -z "$UKI_FORBID_EXT4_DATA" ]]; then
-  # All Measured Boot UKI profiles (`mx`, `edge`, `maid`, `node`) enforce zero Ring-0
-  # untrusted filesystem mounts (`UKI_FORBID_EXT4_DATA=1`), booting purely from
-  # ELKRAW01 raw block vaults or measured cmdline / attested RAM bootstrap.
-  UKI_FORBID_EXT4_DATA="1"
-fi
-if [[ "$PROFILE" == "node" ]]; then
-  # Dedicated Compute `node` UKIs bootstrap purely from measured cmdline / ELKRAW01
-  # and must never mount untrusted host ext4/isofs filesystems in Ring 0.
-  UKI_FORBID_EXT4_DATA="1"
-fi
 
 export SOURCE_DATE_EPOCH
 export TZ=UTC
@@ -130,7 +113,6 @@ PACKAGES=(
   iptables
   wireguard-tools
   procps
-  e2fsprogs
   util-linux
   openssl
   kmod
@@ -205,23 +187,19 @@ install -d -m 0755 \
   "${ROOTFS}/etc/systemd/system/sysinit.target.wants" \
   "${ROOTFS}/etc/systemd/system/multi-user.target.wants" \
   "${ROOTFS}/etc/systemd/system/timers.target.wants" \
-  "${ROOTFS}/opt/elektrine/certs" \
-  "${ROOTFS}/mnt/data"
+  "${ROOTFS}/opt/elektrine/certs"
 
 install -m 0755 "$MAID_BIN" "${ROOTFS}/usr/local/bin/maid-node"
 install -m 0755 "$UKI_SEAL_BIN" "${ROOTFS}/usr/local/bin/uki-seal"
 install -m 0755 "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.sh" "${ROOTFS}/usr/local/sbin/elektrine-uki-mount-data"
-cat > "${ROOTFS}/usr/local/libexec/elektrine-uki-import-network" <<'EOF'
-#!/usr/bin/env bash
-exec /usr/local/bin/uki-seal import-network "$@"
-EOF
-chmod 0755 "${ROOTFS}/usr/local/libexec/elektrine-uki-import-network"
 cat > "${ROOTFS}/usr/local/libexec/elektrine-uki-import-wireguard" <<'EOF'
 #!/usr/bin/env bash
 exec /usr/local/bin/uki-seal import-wireguard "$@"
 EOF
 chmod 0755 "${ROOTFS}/usr/local/libexec/elektrine-uki-import-wireguard"
-install -m 0755 "${REPO_SRC}/scripts/deploy/sync_mx_cert.sh" "${ROOTFS}/usr/local/sbin/elektrine-cert-sync"
+if [[ "$PROFILE" == "mx" ]]; then
+  install -m 0755 "${REPO_SRC}/scripts/deploy/sync_mx_cert.sh" "${ROOTFS}/usr/local/sbin/elektrine-cert-sync"
+fi
 install -m 0755 "${REPO_SRC}/deploy/infra/templates/mx-firewall.sh" "${ROOTFS}/usr/local/sbin/elektrine-firewall"
 
 SIGNED_BOOTSTRAP_ENFORCED="false"
@@ -240,7 +218,7 @@ no_pull_agent=true
 no_cloud_init=true
 sev_snp_sealed_secrets=true
 signed_bootstrap_enforced=${SIGNED_BOOTSTRAP_ENFORCED}
-forbid_ext4_data=$([[ "$UKI_FORBID_EXT4_DATA" == "1" ]] && echo "true" || echo "false")
+forbid_ext4_data=true
 lockdown=confidentiality
 EOF
 chmod 0644 "${ROOTFS}/etc/elektrine-uki-native"
@@ -606,19 +584,16 @@ printf 'elektrine-%s\n' "$PROFILE" > "${ROOTFS}/etc/hostname"
 
 # Common systemd units.
 install -m 0644 "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.service" "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service"
-if [[ "$UKI_FORBID_EXT4_DATA" == "1" ]]; then
+if [[ "$UKI_REQUIRE_SMT_DISABLED" == "1" ]]; then
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d"
-  cat > "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-forbid-ext4.conf" <<'EOF'
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-require-smt-disabled.conf" <<'EOF'
 [Service]
-Environment=UKI_FORBID_EXT4_DATA=1
-Environment=UKI_FORBID_LEGACY_DISK_BOOTSTRAP=1
+Environment=UKI_REQUIRE_SMT_DISABLED=1
 EOF
-  if [[ "$UKI_REQUIRE_SMT_DISABLED" == "1" ]]; then
-    printf 'Environment=UKI_REQUIRE_SMT_DISABLED=1\n' >> "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-forbid-ext4.conf"
-  fi
-  chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-forbid-ext4.conf"
+  chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-require-smt-disabled.conf"
+fi
 
-  cat > "${ROOTFS}/etc/modprobe.d/91-elektrine-no-untrusted-fs.conf" <<'EOF'
+cat > "${ROOTFS}/etc/modprobe.d/91-elektrine-no-untrusted-fs.conf" <<'EOF'
 # Zero-ext4 Measured Boot UKI: block Ring-0 kernel mounting of untrusted host block/network filesystems.
 install ext4 /bin/false
 install isofs /bin/false
@@ -650,15 +625,7 @@ install cifs /bin/false
 install smb3 /bin/false
 install ceph /bin/false
 EOF
-  chmod 0644 "${ROOTFS}/etc/modprobe.d/91-elektrine-no-untrusted-fs.conf"
-elif [[ "$UKI_MIGRATE_EXT4_TO_RAW" == "1" ]]; then
-  install -d -m 0755 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d"
-  cat > "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/20-migrate-raw.conf" <<'EOF'
-[Service]
-Environment=UKI_MIGRATE_EXT4_TO_RAW=1
-EOF
-  chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/20-migrate-raw.conf"
-fi
+chmod 0644 "${ROOTFS}/etc/modprobe.d/91-elektrine-no-untrusted-fs.conf"
 
 cat > "${ROOTFS}/etc/modprobe.d/92-elektrine-no-host-channels.conf" <<'EOF'
 # Block unmeasured hypervisor-to-guest firmware/filesystem channels (QEMU fw_cfg, virtiofs, 9p, FUSE).
@@ -748,27 +715,21 @@ if [[ "$PROFILE" == "mx" ]]; then
   install -m 0755 "$MONARCH_BIN" "${ROOTFS}/usr/local/bin/monarch"
   install -m 0755 "$KT_WITNESS_BIN" "${ROOTFS}/usr/local/bin/kt-witness"
 
-  if [[ "$UKI_MTA_TREE_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
-    cat > "${ROOTFS}/opt/elektrine-mta/.release.env" <<EOF
-MTA_IMAGE_TAG=${UKI_MTA_TREE_SHA}
-MTA_TREE_SHA=${UKI_MTA_TREE_SHA}
-CLAMAV_CONFIG_SHA=disabled
-RSPAMD_CONFIG_SHA=builtin-mta-filter
-EOF
-    chmod 0644 "${ROOTFS}/opt/elektrine-mta/.release.env"
-  fi
-
   cat > "${ROOTFS}/etc/tmpfiles.d/elektrine-mta.conf" <<'EOF'
 d /run/elektrine 0750 0 10001 -
 d /run/elektrine/caddy 0750 0 10001 -
 d /run/elektrine/tls 0750 0 10001 -
 d /var/lib/elektrine/dkim 0750 10001 10001 -
 d /var/lib/kt-witness 0750 10001 10001 -
+EOF
+  if [[ "$PROFILE" == "node" ]]; then
+    cat >> "${ROOTFS}/etc/tmpfiles.d/elektrine-mta.conf" <<'EOF'
 d /var/lib/elektrine-node-apps 0750 10001 10001 -
 d /var/lib/elektrine-node-apps/arblarg 0750 10001 10001 -
 d /var/lib/elektrine-node-apps/social-pds 0750 10001 10001 -
 d /var/lib/elektrine-node-apps/mail-bridge 0750 10001 10001 -
 EOF
+  fi
   chmod 0644 "${ROOTFS}/etc/tmpfiles.d/elektrine-mta.conf"
 
   cat > "${ROOTFS}/etc/systemd/system/elektrine-mta-outbound.service" <<'EOF'
@@ -1126,7 +1087,7 @@ https://:18443 {
 }
 
 # Dynamically populated in RAM by elektrine-edge (/run/elektrine-edge/certs/platform-tls.caddy)
-# to serve elektrine.com & *.elektrine.com from the synced wildcard cert with zero ACME calls.
+# to serve elektrine.com & *.elektrine.com with RAM-only ACME DNS-01 certificates.
 import /run/elektrine-edge/certs/platform-tls*.caddy
 # Optional per-role dedicated node TLS endpoints (e.g. :8443 for mta_relay / kt_witness).
 import /run/elektrine/caddy/*.caddy
@@ -1326,8 +1287,7 @@ Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64
 EnvironmentFile=-/run/elektrine/role-env/edge.env
 EnvironmentFile=-/etc/elektrine-edge/env
 Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
-Environment=EDGE_PLATFORM_CERT_MODE=__UKI_EDGE_PLATFORM_CERT_MODE__
-Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a,be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
+Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a
 Environment=EDGE_PRODUCTION=1
 Environment=EDGE_REQUIRE_SIGNED_CONFIG=true
 ExecStart=/usr/local/bin/elektrine-edge
@@ -1357,9 +1317,8 @@ InaccessiblePaths=-/.uki -/opt/elektrine-mta -/opt/elektrine-monarch -/etc/elekt
 [Install]
 WantedBy=multi-user.target
 EOF
-  sed -i "s|__UKI_EDGE_PLATFORM_CERT_MODE__|${UKI_EDGE_PLATFORM_CERT_MODE}|g" "${ROOTFS}/etc/systemd/system/elektrine-edge.service"
-  if [[ "$UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX" != "c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a,be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe" ]]; then
-    sed -i "s|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a,be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=${UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX}|g" "${ROOTFS}/etc/systemd/system/elektrine-edge.service"
+  if [[ "$UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX" != "c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a" ]]; then
+    sed -i "s|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a|EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=${UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX}|g" "${ROOTFS}/etc/systemd/system/elektrine-edge.service"
   fi
 
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/caddy.service.d"
@@ -1452,42 +1411,24 @@ EOF
 
   cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-seal-caddy-cache" <<'EOF'
 #!/usr/bin/env bash
-# Persists /run/caddy (customer custom-domain ACME cache) encrypted via AMD SEV-SNP
-# uki-seal to elektrine-caddy-cache.bin on the Elektrine data partition so reboots
-# never re-issue certs and zero plaintext private keys ever touch disk.
-# Mounts the data partition transiently only while writing the sealed vault, then
-# unmounts immediately so steady-state zero_writable_block_mounts stays clean.
+# Persists /run/caddy (ACME cache) encrypted via AMD SEV-SNP uki-seal into the
+# ELKRAW01 `caddy-cache` A/B vault so reboots never re-issue certs and zero
+# plaintext private keys ever touch disk.
 set -euo pipefail
 
 [[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal && -d /run/caddy && ! -L /run/caddy ]] || exit 0
 
 status_file="/run/elektrine-uki-mount.status"
 raw_vault_dev=""
-data_dev=""
 if [[ -f "$status_file" ]]; then
   raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
-  data_dev="$(awk -F= '$1=="data_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
 fi
-if [[ -z "$raw_vault_dev" || ! -b "$raw_vault_dev" ]]; then
-  raw_vault_dev=""
-fi
-if [[ -z "$raw_vault_dev" && ( -z "$data_dev" || "$data_dev" == "MISSING" || ! -b "$data_dev" ) ]]; then
-  exit 0
-fi
+[[ -n "$raw_vault_dev" && -b "$raw_vault_dev" ]] || exit 0
 
 caddy_uid="$(id -u caddy 2>/dev/null || echo 10001)"
 
 stage_dir="$(mktemp -d /tmp/elektrine-caddy-stage.XXXXXX)"
-mnt_dir="$(mktemp -d /tmp/elektrine-caddy-mnt.XXXXXX)"
-tmp_vault="$(mktemp /tmp/elektrine-caddy-cache.XXXXXX)"
-mounted_data=0
-cleanup() {
-  if [[ "$mounted_data" -eq 1 ]] && mountpoint -q "$mnt_dir" 2>/dev/null; then
-    umount "$mnt_dir" || true
-  fi
-  rm -rf "$stage_dir" "$mnt_dir" "$tmp_vault" || true
-}
-trap cleanup EXIT
+trap 'rm -rf "$stage_dir" || true' EXIT
 
 # Keep $stage_dir strictly 0700 root:root for its entire lifetime.
 # Stage /run/caddy strictly via `uki-seal stage-tree`, which traverses every
@@ -1520,26 +1461,8 @@ if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
   exit 0
 fi
 
-if [[ -n "$raw_vault_dev" ]]; then
-  /usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain caddy-cache --src-dir "$stage_dir" --seq-file /run/elektrine/caddy-cache.seq
-  printf '%s\n' "$digest" > "$stamp"
-else
-  /usr/local/bin/uki-seal seal --domain caddy-cache --src-dir "$stage_dir" --out "$tmp_vault"
-  mount -t ext4 -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
-  mounted_data=1
-  dest_tmp="$(mktemp "${mnt_dir}/.elektrine-caddy-cache.tmp.XXXXXX")"
-  if [[ ! -L "${mnt_dir}/elektrine-caddy-cache.bin" && ! -d "${mnt_dir}/elektrine-caddy-cache.bin" ]] \
-    && cp "$tmp_vault" "$dest_tmp" \
-    && chmod 0600 "$dest_tmp" \
-    && mv -T -f "$dest_tmp" "${mnt_dir}/elektrine-caddy-cache.bin"; then
-    sync || true
-    printf '%s\n' "$digest" > "$stamp"
-  else
-    rm -f "$dest_tmp" || true
-  fi
-  umount "$mnt_dir"
-  mounted_data=0
-fi
+/usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain caddy-cache --src-dir "$stage_dir" --seq-file /run/elektrine/caddy-cache.seq
+printf '%s\n' "$digest" > "$stamp"
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-seal-caddy-cache"
 
@@ -1962,7 +1885,7 @@ Type=simple
 User=10001
 Group=10001
 EnvironmentFile=-/run/elektrine/role-env/dns-mirror.env
-Environment=DNS_MIRROR_ED25519_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
+Environment=DNS_MIRROR_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a
 Environment=DNS_MIRROR_PRODUCTION=1
 ExecStart=/usr/local/bin/elektrine-dns-mirror
 Restart=always
@@ -2230,38 +2153,22 @@ if [[ "$PROFILE" == "mx" || "$PROFILE" == "edge" || "$PROFILE" == "node" ]]; the
   cat > "${ROOTFS}/usr/local/sbin/elektrine-seal-kt-witness-state" <<'EOF'
 #!/usr/bin/env bash
 # Persists /var/lib/kt-witness/state.json encrypted via AMD SEV-SNP uki-seal
-# (domain-separated `kt-witness-state`) to elektrine-kt-witness-state.bin on the
-# Elektrine data partition so KT witness tree-head state survives UKI reboots
-# without split-view amnesia and zero plaintext state touches disk.
+# (domain-separated `kt-witness-state`) into the ELKRAW01 A/B vault so KT
+# witness tree-head state survives UKI reboots without split-view amnesia and
+# zero plaintext state touches disk.
 set -euo pipefail
 
 [[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal && ! -L /var/lib/kt-witness && ! -L /var/lib/kt-witness/state.json && -f /var/lib/kt-witness/state.json ]] || exit 0
 
 status_file="/run/elektrine-uki-mount.status"
 raw_vault_dev=""
-data_dev=""
 if [[ -f "$status_file" ]]; then
   raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
-  data_dev="$(awk -F= '$1=="data_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
 fi
-if [[ -z "$raw_vault_dev" || ! -b "$raw_vault_dev" ]]; then
-  raw_vault_dev=""
-fi
-if [[ -z "$raw_vault_dev" && ( -z "$data_dev" || "$data_dev" == "MISSING" || ! -b "$data_dev" ) ]]; then
-  exit 0
-fi
+[[ -n "$raw_vault_dev" && -b "$raw_vault_dev" ]] || exit 0
 
 stage_dir="$(mktemp -d /tmp/elektrine-kt-stage.XXXXXX)"
-mnt_dir="$(mktemp -d /tmp/elektrine-kt-mnt.XXXXXX)"
-tmp_vault="$(mktemp /tmp/elektrine-kt-state.XXXXXX)"
-mounted_data=0
-cleanup() {
-  if [[ "$mounted_data" -eq 1 ]] && mountpoint -q "$mnt_dir" 2>/dev/null; then
-    umount "$mnt_dir" || true
-  fi
-  rm -rf "$stage_dir" "$mnt_dir" "$tmp_vault" || true
-}
-trap cleanup EXIT
+trap 'rm -rf "$stage_dir" || true' EXIT
 
 # Keep $stage_dir strictly 0700 root:root for its entire lifetime.
 # Stage `/var/lib/kt-witness/state.json` strictly via `uki-seal stage-tree`,
@@ -2286,26 +2193,8 @@ if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
   exit 0
 fi
 
-if [[ -n "$raw_vault_dev" ]]; then
-  /usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain kt-witness-state --src-dir "$stage_dir" --seq-file /run/elektrine/kt-witness-state.seq
-  printf '%s\n' "$digest" > "$stamp"
-else
-  /usr/local/bin/uki-seal seal --domain kt-witness-state --src-dir "$stage_dir" --out "$tmp_vault"
-  mount -t ext4 -o rw,noexec,nosuid,nodev "$data_dev" "$mnt_dir"
-  mounted_data=1
-  dest_tmp="$(mktemp "${mnt_dir}/.elektrine-kt-witness-state.tmp.XXXXXX")"
-  if [[ ! -L "${mnt_dir}/elektrine-kt-witness-state.bin" && ! -d "${mnt_dir}/elektrine-kt-witness-state.bin" ]] \
-    && cp "$tmp_vault" "$dest_tmp" \
-    && chmod 0600 "$dest_tmp" \
-    && mv -T -f "$dest_tmp" "${mnt_dir}/elektrine-kt-witness-state.bin"; then
-    sync || true
-    printf '%s\n' "$digest" > "$stamp"
-  else
-    rm -f "$dest_tmp" || true
-  fi
-  umount "$mnt_dir"
-  mounted_data=0
-fi
+/usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain kt-witness-state --src-dir "$stage_dir" --seq-file /run/elektrine/kt-witness-state.seq
+printf '%s\n' "$digest" > "$stamp"
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-seal-kt-witness-state"
 
@@ -2339,6 +2228,13 @@ EOF
     "${ROOTFS}/etc/systemd/system/elektrine-seal-kt-witness-state.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-seal-kt-witness-state.timer"
 
+  if [[ "$PROFILE" == "mx" || "$PROFILE" == "edge" ]]; then
+    install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
+    ln -sf /etc/systemd/system/elektrine-seal-kt-witness-state.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-seal-kt-witness-state.timer"
+  fi
+fi
+
+if [[ "$PROFILE" == "node" ]]; then
   cat > "${ROOTFS}/usr/local/sbin/elektrine-seal-node-apps-state" <<'EOF'
 #!/usr/bin/env bash
 # Root-owned helper that hardware-seals /var/lib/elektrine-node-apps into the
@@ -2434,11 +2330,6 @@ EOF
     "${ROOTFS}/etc/systemd/system/elektrine-seal-node-apps-state.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-seal-node-apps-shutdown.service" \
     "${ROOTFS}/etc/systemd/system/elektrine-seal-node-apps-state.timer"
-
-  if [[ "$PROFILE" == "mx" || "$PROFILE" == "edge" ]]; then
-    install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
-    ln -sf /etc/systemd/system/elektrine-seal-kt-witness-state.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-seal-kt-witness-state.timer"
-  fi
 fi
 
 # Print read-only non-secret boot diagnostics to console, with ALL interactive
@@ -2602,31 +2493,29 @@ if [[ -d "$MOD_ROOT" ]]; then
     "${MOD_ROOT}/fs/fuse" \
     "${MOD_ROOT}/net/9p" \
     "${MOD_ROOT}/drivers/firmware/qemu_fw_cfg"*
-  if [[ "$UKI_FORBID_EXT4_DATA" == "1" ]]; then
-    rm -rf \
-      "${MOD_ROOT}/fs/ext4" \
-      "${MOD_ROOT}/fs/isofs" \
-      "${MOD_ROOT}/fs/udf" \
-      "${MOD_ROOT}/fs/fat" \
-      "${MOD_ROOT}/fs/exfat" \
-      "${MOD_ROOT}/fs/ntfs3" \
-      "${MOD_ROOT}/drivers/cdrom"
-    # Allowlist only squashfs, overlayfs, nls, and configfs under kernel/fs so
-    # no Ring-0 block or network filesystem driver (ext4, f2fs, jfs, erofs,
-    # bcachefs, nfs, etc.) can ever be autoloaded against untrusted host
-    # storage. `configfs` is an in-memory pseudo-filesystem required by
-    # `tsm.ko` -> `sev-guest.ko` on Linux 6.12+ for `/dev/sev-guest`.
-    if [[ -d "${MOD_ROOT}/fs" ]]; then
-      shopt -s nullglob
-      for fs_entry in "${MOD_ROOT}/fs"/*; do
-        fs_name="$(basename "$fs_entry")"
-        case "$fs_name" in
-          squashfs|overlayfs|nls|configfs) ;;
-          *) rm -rf "$fs_entry" ;;
-        esac
-      done
-      shopt -u nullglob
-    fi
+  rm -rf \
+    "${MOD_ROOT}/fs/ext4" \
+    "${MOD_ROOT}/fs/isofs" \
+    "${MOD_ROOT}/fs/udf" \
+    "${MOD_ROOT}/fs/fat" \
+    "${MOD_ROOT}/fs/exfat" \
+    "${MOD_ROOT}/fs/ntfs3" \
+    "${MOD_ROOT}/drivers/cdrom"
+  # Allowlist only squashfs, overlayfs, nls, and configfs under kernel/fs so
+  # no Ring-0 block or network filesystem driver (ext4, f2fs, jfs, erofs,
+  # bcachefs, nfs, etc.) can ever be autoloaded against untrusted host
+  # storage. `configfs` is an in-memory pseudo-filesystem required by
+  # `tsm.ko` -> `sev-guest.ko` on Linux 6.12+ for `/dev/sev-guest`.
+  if [[ -d "${MOD_ROOT}/fs" ]]; then
+    shopt -s nullglob
+    for fs_entry in "${MOD_ROOT}/fs"/*; do
+      fs_name="$(basename "$fs_entry")"
+      case "$fs_name" in
+        squashfs|overlayfs|nls|configfs) ;;
+        *) rm -rf "$fs_entry" ;;
+      esac
+    done
+    shopt -u nullglob
   fi
   chroot "$ROOTFS" depmod -a "$KVER"
   # Fail closed at build time if sev-guest.ko or its configfs.ko dependency
@@ -2847,11 +2736,7 @@ python3 - <<'PY' \
   "$UKI_MAID_TREE_SHA" \
   "$UKI_SUITE_TREE_SHA" \
   "$UKI_DIR_TREE_SHA" \
-  "$UKI_RSPAMD_SHA" \
-  "$UKI_FORBID_EXT4_DATA" \
-  "$UKI_MIGRATE_EXT4_TO_RAW" \
-  "$UKI_REQUIRE_SMT_DISABLED" \
-  "$UKI_EDGE_PLATFORM_CERT_MODE"
+  "$UKI_REQUIRE_SMT_DISABLED"
 import hashlib, json, os, struct, sys
 
 (
@@ -2876,12 +2761,8 @@ import hashlib, json, os, struct, sys
     maid_tree_sha,
     suite_tree_sha,
     uki_tree_sha,
-    rspamd_tree_sha,
-    forbid_ext4_data,
-    migrate_ext4_to_raw,
     require_smt_disabled,
-    edge_platform_cert_mode,
-) = sys.argv[1:27]
+) = sys.argv[1:23]
 
 def load_provider_releases(releases_path: str) -> dict:
     if not os.path.isfile(releases_path):
@@ -2993,10 +2874,9 @@ manifest = {
     "sev_snp_sealed_secrets": True,
     "require_sev_snp": True,
     "raw_vault_supported": True,
-    "forbid_ext4_data": forbid_ext4_data == "1",
-    "migrate_ext4_to_raw": forbid_ext4_data != "1" and migrate_ext4_to_raw == "1",
+    "forbid_ext4_data": True,
     "require_smt_disabled": require_smt_disabled == "1",
-    "edge_platform_cert_mode": edge_platform_cert_mode if profile == "edge" else None,
+    "edge_platform_cert_mode": "acme_ram" if profile == "edge" else None,
     "no_unmeasured_credentials": True,
     "no_gpt_auto": True,
     "nts_time_sync": True,
@@ -3016,7 +2896,6 @@ manifest = {
         "maid_node": maid_tree_sha,
         "elektrine_suite": suite_tree_sha,
         "elektrine_uki": uki_tree_sha,
-        "rspamd_config": rspamd_tree_sha,
     },
     "binaries": binaries,
     "packages": packages,

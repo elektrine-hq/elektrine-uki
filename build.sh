@@ -50,7 +50,6 @@ UKI_MTA_TREE_SHA="${UKI_MTA_TREE_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12
 UKI_MAID_TREE_SHA="${UKI_MAID_TREE_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD:maid-node 2>/dev/null || echo baked)}"
 UKI_SUITE_TREE_SHA="${UKI_SUITE_TREE_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD:elektrine-suite 2>/dev/null || echo baked)}"
 UKI_DIR_TREE_SHA="${UKI_DIR_TREE_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD:deploy/uki 2>/dev/null || echo baked)}"
-UKI_RSPAMD_SHA="${UKI_RSPAMD_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD:elektrine-mta/config/rspamd 2>/dev/null || echo static)}"
 # Never default public repo commits to the private monorepo HEAD (those SHAs do
 # not exist in the public GitHub mirrors and break third-party ./reproduce.sh).
 if [[ -z "${UKI_MTA_COMMIT:-}" && -e "${REPO_ROOT}/elektrine-mta/.git" ]]; then
@@ -103,10 +102,7 @@ CID="$(docker create \
   -e "UKI_DEBIAN_SNAPSHOT_STRICT=${UKI_DEBIAN_SNAPSHOT_STRICT:-1}" \
   -e "UKI_BUILDER_DEBIAN_SNAPSHOT=${UKI_BUILDER_DEBIAN_SNAPSHOT}" \
   -e "UKI_BOOTSTRAP_PUBKEY=${UKI_BOOTSTRAP_PUBKEY:-}" \
-  -e "UKI_FORBID_EXT4_DATA=${UKI_FORBID_EXT4_DATA:-}" \
-  -e "UKI_MIGRATE_EXT4_TO_RAW=${UKI_MIGRATE_EXT4_TO_RAW:-0}" \
   -e "UKI_REQUIRE_SMT_DISABLED=${UKI_REQUIRE_SMT_DISABLED:-0}" \
-  -e "UKI_EDGE_PLATFORM_CERT_MODE=${UKI_EDGE_PLATFORM_CERT_MODE:-acme_ram}" \
   -e "UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX=${UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX:-}" \
   -e "UKI_VCPU_COUNT=${UKI_VCPU_COUNT:-1}" \
   -e "UKI_VCPU_TYPE=${UKI_VCPU_TYPE:-EPYC-Milan}" \
@@ -115,7 +111,6 @@ CID="$(docker create \
   -e "UKI_MAID_TREE_SHA=${UKI_MAID_TREE_SHA}" \
   -e "UKI_SUITE_TREE_SHA=${UKI_SUITE_TREE_SHA}" \
   -e "UKI_DIR_TREE_SHA=${UKI_DIR_TREE_SHA}" \
-  -e "UKI_RSPAMD_SHA=${UKI_RSPAMD_SHA}" \
   -e "UKI_MTA_COMMIT=${UKI_MTA_COMMIT}" \
   -e "UKI_MAID_COMMIT=${UKI_MAID_COMMIT}" \
   -e "UKI_SUITE_COMMIT=${UKI_SUITE_COMMIT}" \

@@ -193,10 +193,7 @@ COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness 
 FROM uki-builder-base AS uki-builder-edge
 COPY --from=edge-builder /build/target/release/elektrine-edge /usr/local/bin/elektrine-edge
 COPY --from=edge-builder /build/target/release/monarch /usr/local/bin/monarch
-COPY --from=edge-builder /build/target/release/elektrine-dns-mirror /usr/local/bin/elektrine-dns-mirror
-COPY --from=edge-builder /build/target/release/elektrine-node-apps /usr/local/bin/elektrine-node-apps
 COPY --from=kt-witness-builder /build/elektrine-suite/target/release/kt-witness /usr/local/bin/kt-witness
-COPY --from=kt-witness-builder /build/elektrine-suite/target/release/elektrined /usr/local/bin/elektrined
 COPY --from=caddy-builder /out/caddy-v2 /usr/local/bin/caddy-v2
 
 FROM uki-builder-base AS uki-builder-node
