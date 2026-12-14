@@ -89,12 +89,26 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                 "ELEKTRINE_HTTP_API_LISTEN": "100.127.250.2:18080",
             },
         )
-        # Public 0.0.0.0 bind on ELEKTRINE_HTTP_API_LISTEN must be rejected.
+        # Public 0.0.0.0 bind on ELEKTRINE_HTTP_API_LISTEN must be rejected (both solo and comma-mixed),
+        # while comma-separated loopback + WireGuard CGNAT listeners are permitted.
         bad_listen = self.run_sanitize(
             "MTA_ENV_ALLOW_RE",
             "ELEKTRINE_HTTP_API_LISTEN=0.0.0.0:18080\n",
         )
         self.assertEqual(bad_listen, {})
+        bad_mixed = self.run_sanitize(
+            "MTA_ENV_ALLOW_RE",
+            "ELEKTRINE_HTTP_API_LISTEN=127.0.0.1:18080,0.0.0.0:18080\n",
+        )
+        self.assertEqual(bad_mixed, {})
+        good_multi = self.run_sanitize(
+            "MTA_ENV_ALLOW_RE",
+            "ELEKTRINE_HTTP_API_LISTEN=127.0.0.1:18080,100.127.250.2:18080\n",
+        )
+        self.assertEqual(
+            good_multi,
+            {"ELEKTRINE_HTTP_API_LISTEN": "127.0.0.1:18080,100.127.250.2:18080"},
+        )
 
     def test_edge_env_allowlist_and_url_pinning(self) -> None:
         parsed = self.run_sanitize(

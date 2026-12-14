@@ -374,9 +374,23 @@ sanitize_env_file() {
         elif [[ "$api_listen" =~ $sq_re ]]; then
           api_listen="${BASH_REMATCH[1]}"
         fi
-        # Only permit loopback or WireGuard CGNAT (100.64.0.0/10) for internal MTA/Monarch API listeners.
+        # Only permit loopback or WireGuard CGNAT (100.64.0.0/10) for internal MTA/Monarch API listeners
+        # (supports comma-separated multi-listener lists such as 127.0.0.1:18080,100.127.250.2:18080).
         local listen_re='^(127\.0\.0\.1|\[::1\]|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}):[0-9]{1,5}$'
-        [[ "$api_listen" =~ $listen_re ]] || continue
+        local listen_item="" listen_ok=1
+        local -a listen_list=()
+        IFS=',' read -ra listen_list <<<"$api_listen"
+        if [[ "${#listen_list[@]}" -eq 0 ]]; then
+          listen_ok=0
+        else
+          for listen_item in "${listen_list[@]}"; do
+            if [[ ! "$listen_item" =~ $listen_re ]]; then
+              listen_ok=0
+              break
+            fi
+          done
+        fi
+        [[ "$listen_ok" -eq 1 ]] || continue
         val="$api_listen"
         ;;
       EDGE_ECH_PUBLIC_NAME)
