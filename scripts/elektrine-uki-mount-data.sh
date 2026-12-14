@@ -700,12 +700,15 @@ NFT
     "$networkd_bin" >/dev/null 2>&1 &
     TEMP_NETWORKD_PID="$!"
     local wait_i=0
-    for wait_i in $(seq 1 12); do
-      if ip -o addr show scope global 2>/dev/null | grep -q 'inet'; then
+    for wait_i in $(seq 1 16); do
+      if ip -4 -o addr show scope global 2>/dev/null | grep -q 'inet '; then
         return 0
       fi
       sleep 0.5
     done
+    if ip -o addr show scope global 2>/dev/null | grep -q 'inet'; then
+      return 0
+    fi
   fi
 
   # Fallback: directly apply static Address=/Gateway= from imported 10-elektrine-disk-*.network
@@ -1135,6 +1138,7 @@ load_from_raw_vault_device() {
 
     local node_id=""
     node_id="$(resolve_bootstrap_node_id)"
+    echo "elektrine-uki-mount-data: entering raw-vault attested RAM bootstrap (dev=${RAW_VAULT_DEV}, node_id=${node_id}, listen=${UKI_BOOTSTRAP_LISTEN:-[::]:8449})"
     UNSEAL_DIR="$(mktemp -d "${TMPDIR:-/run}/elektrine-unseal.XXXXXX")"
     chmod 0700 "$UNSEAL_DIR"
     local ram_vault=""
@@ -1149,6 +1153,7 @@ load_from_raw_vault_device() {
       --dest-dir "$UNSEAL_DIR" \
       --listen "${UKI_BOOTSTRAP_LISTEN:-[::]:8449}" \
       --timeout-secs "${UKI_BOOTSTRAP_TIMEOUT_SECS:-300}"; then
+      echo "elektrine-uki-mount-data: ERROR raw-vault attested RAM bootstrap failed or timed out" >&2
       cleanup_attested_bootstrap_net
       rm -f "$ram_vault" || true
       rm -rf "$UNSEAL_DIR" || true
@@ -1275,9 +1280,19 @@ migrate_mounted_ext4_to_raw_vault() {
   if command -v blockdev >/dev/null 2>&1; then
     dev_bytes="$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)"
   fi
+  if [[ ! "$dev_bytes" =~ ^[0-9]+$ ]] || (( dev_bytes == 0 )); then
+    local dev_base="" sectors=0
+    dev_base="$(basename "$dev")"
+    if [[ -r "/sys/class/block/${dev_base}/size" ]]; then
+      sectors="$(cat "/sys/class/block/${dev_base}/size" 2>/dev/null || echo 0)"
+      if [[ "$sectors" =~ ^[0-9]+$ ]]; then
+        dev_bytes=$(( sectors * 512 ))
+      fi
+    fi
+  fi
   if [[ ! "$dev_bytes" =~ ^[0-9]+$ ]] || (( dev_bytes < 26214400 )); then
     echo "elektrine-uki-mount-data: WARNING skipping ELKRAW01 migration on ${dev} (size=${dev_bytes} < 25 MiB)" >&2
-    printf 'raw_migration=skipped-too-small\n' >> "$status_file"
+    printf 'raw_migration=skipped-too-small(%s)\n' "$dev_bytes" >> "$status_file"
     return 0
   fi
 
@@ -1302,10 +1317,12 @@ migrate_mounted_ext4_to_raw_vault() {
     printf 'raw_migration=skipped-copy-failed\n' >> "$status_file"
     return 0
   fi
-  if ! "$UKI_SEAL_BIN" unseal --vault "${mig_dir}/secrets.bin" --dest-dir "${mig_dir}/verify" >/dev/null 2>&1; then
-    echo "elektrine-uki-mount-data: WARNING refusing ELKRAW01 migration; pre-check unseal failed" >&2
+  local err_msg=""
+  if ! err_msg="$("$UKI_SEAL_BIN" unseal --vault "${mig_dir}/secrets.bin" --dest-dir "${mig_dir}/verify" 2>&1 >/dev/null)"; then
+    err_msg="$(printf '%s' "$err_msg" | tr '\r\n' ' ' | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-80)"
+    echo "elektrine-uki-mount-data: WARNING refusing ELKRAW01 migration; pre-check unseal failed: ${err_msg}" >&2
     rm -rf "$mig_dir" || true
-    printf 'raw_migration=skipped-preverify-failed\n' >> "$status_file"
+    printf 'raw_migration=skipped-preverify-failed(%s)\n' "${err_msg:-err}" >> "$status_file"
     return 0
   fi
   if [[ -z "$canonical_id" ]]; then
@@ -1327,20 +1344,26 @@ migrate_mounted_ext4_to_raw_vault() {
   fi
 
   if mountpoint -q "$MOUNT_DIR" 2>/dev/null; then
-    if ! umount "$MOUNT_DIR" 2>/dev/null; then
-      echo "elektrine-uki-mount-data: WARNING skipping ELKRAW01 migration; failed to unmount ${MOUNT_DIR}" >&2
+    sync || true
+    if ! err_msg="$(umount "$MOUNT_DIR" 2>&1)"; then
+      err_msg="$(printf '%s' "$err_msg" | tr '\r\n' ' ' | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-80)"
+      echo "elektrine-uki-mount-data: WARNING skipping ELKRAW01 migration; failed to unmount ${MOUNT_DIR}: ${err_msg}" >&2
       rm -rf "$mig_dir" || true
-      printf 'raw_migration=skipped-umount-failed\n' >> "$status_file"
+      printf 'raw_migration=skipped-umount-failed(%s)\n' "${err_msg:-err}" >> "$status_file"
       return 0
     fi
     MOUNTED_BY_US=0
+    if command -v udevadm >/dev/null 2>&1; then
+      udevadm settle --timeout=5 2>/dev/null || true
+    fi
   fi
 
   echo "elektrine-uki-mount-data: migrating ${dev} from legacy ext4 to ELKRAW01 raw block vault (node_id=${canonical_id:-none}, net_units=${#pre_nets[@]})"
-  if ! "$UKI_SEAL_BIN" raw-init --device "$dev" --force >/dev/null 2>&1; then
-    echo "elektrine-uki-mount-data: ERROR raw-init failed on ${dev}" >&2
+  if ! err_msg="$("$UKI_SEAL_BIN" raw-init --device "$dev" --force 2>&1 >/dev/null)"; then
+    err_msg="$(printf '%s' "$err_msg" | tr '\r\n' ' ' | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-80)"
+    echo "elektrine-uki-mount-data: ERROR raw-init failed on ${dev}: ${err_msg}" >&2
     rm -rf "$mig_dir" || true
-    printf 'raw_migration=FAILED-init\n' >> "$status_file"
+    printf 'raw_migration=FAILED-init(%s)\n' "${err_msg:-err}" >> "$status_file"
     return 0
   fi
 
@@ -1348,11 +1371,18 @@ migrate_mounted_ext4_to_raw_vault() {
   if [[ -n "$canonical_id" ]]; then
     meta_args+=(--node-id "$canonical_id")
   fi
-  if ! "$UKI_SEAL_BIN" "${meta_args[@]}" >/dev/null 2>&1 \
-    || ! "$UKI_SEAL_BIN" raw-write-vault --device "$dev" --domain secrets --vault "${mig_dir}/secrets.bin" >/dev/null 2>&1; then
-    echo "elektrine-uki-mount-data: ERROR raw-meta-set/raw-write-vault failed on ${dev}" >&2
+  if ! err_msg="$("$UKI_SEAL_BIN" "${meta_args[@]}" 2>&1 >/dev/null)"; then
+    err_msg="$(printf '%s' "$err_msg" | tr '\r\n' ' ' | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-80)"
+    echo "elektrine-uki-mount-data: ERROR raw-meta-set failed on ${dev}: ${err_msg}" >&2
     rm -rf "$mig_dir" || true
-    printf 'raw_migration=FAILED-write\n' >> "$status_file"
+    printf 'raw_migration=FAILED-meta(%s)\n' "${err_msg:-err}" >> "$status_file"
+    return 0
+  fi
+  if ! err_msg="$("$UKI_SEAL_BIN" raw-write-vault --device "$dev" --domain secrets --vault "${mig_dir}/secrets.bin" 2>&1 >/dev/null)"; then
+    err_msg="$(printf '%s' "$err_msg" | tr '\r\n' ' ' | tr -cd 'A-Za-z0-9._:/ -' | cut -c1-80)"
+    echo "elektrine-uki-mount-data: ERROR raw-write-vault failed on ${dev}: ${err_msg}" >&2
+    rm -rf "$mig_dir" || true
+    printf 'raw_migration=FAILED-write(%s)\n' "${err_msg:-err}" >> "$status_file"
     return 0
   fi
 
