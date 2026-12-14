@@ -76,8 +76,9 @@ The UKI binaries are compiled from four public repositories:
   untrusted host `ext4` or `isofs` filesystem in Ring 0. All UKI profiles
   (`mx`, `edge`, `maid`, `node`) enforce `UKI_FORBID_EXT4_DATA=1` by default,
   strip/blacklist host-channel modules (`qemu_fw_cfg`, `virtiofs`, `9p`,
-  `fuse`), and allowlist only `squashfs`, `overlayfs`, and `nls` filesystem
-  modules (stripping and blacklisting `ext4`, `isofs`, `udf`, `fat`, `exfat`,
+  `fuse`), and allowlist only `squashfs`, `overlayfs`, `nls`, and `configfs`
+  (in-memory pseudo-fs required by `tsm.ko`/`sev-guest.ko`) under `kernel/fs`
+  (stripping and blacklisting `ext4`, `isofs`, `udf`, `fat`, `exfat`,
   `ntfs3`, `f2fs`, `btrfs`, `xfs`, `erofs`, `bcachefs`, `nfs`, `cifs`, etc.).
   Booting without `/dev/sev-guest` fails closed (`REFUSED_NO_SEV_GUEST`) with
   no silent plaintext disk fallback.

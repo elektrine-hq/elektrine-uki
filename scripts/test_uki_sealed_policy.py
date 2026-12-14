@@ -1086,11 +1086,13 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         ):
             self.assertIn(secret_path, maid_unit)
 
-        # Zero-ext4 is now default across all profiles and strips/blacklists ext4/isofs kernel modules.
+        # Zero-ext4 is now default across all profiles and strips/blacklists ext4/isofs kernel modules
+        # while retaining configfs (required by tsm.ko -> sev-guest.ko for /dev/sev-guest).
         self.assertIn('install ext4 /bin/false', src)
         self.assertIn('install isofs /bin/false', src)
         self.assertIn('"${MOD_ROOT}/fs/ext4"', src)
         self.assertIn('"${MOD_ROOT}/fs/isofs"', src)
+        self.assertIn("squashfs|overlayfs|nls|configfs", src)
         self.assertIn("vpsbg_measured_releases.json", src)
 
     def test_cmdline_forbid_ext4_and_kt_min_tree_size_and_forbid_legacy_bootstrap(self) -> None:

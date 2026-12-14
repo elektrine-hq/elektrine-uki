@@ -2300,15 +2300,17 @@ if [[ -d "$MOD_ROOT" ]]; then
       "${MOD_ROOT}/fs/exfat" \
       "${MOD_ROOT}/fs/ntfs3" \
       "${MOD_ROOT}/drivers/cdrom"
-    # Allowlist only squashfs, overlayfs, and nls under kernel/fs so no other
+    # Allowlist only squashfs, overlayfs, nls, and configfs under kernel/fs so no
     # Ring-0 block or network filesystem driver (f2fs, jfs, erofs, bcachefs,
     # nfs, etc.) can ever be autoloaded against untrusted host storage.
+    # NOTE: configfs is an in-memory kernel pseudo-fs required by tsm.ko and
+    # sev-guest.ko in Linux 6.12+; stripping it prevents /dev/sev-guest from loading.
     if [[ -d "${MOD_ROOT}/fs" ]]; then
       shopt -s nullglob
       for fs_entry in "${MOD_ROOT}/fs"/*; do
         fs_name="$(basename "$fs_entry")"
         case "$fs_name" in
-          squashfs|overlayfs|nls) ;;
+          squashfs|overlayfs|nls|configfs) ;;
           *) rm -rf "$fs_entry" ;;
         esac
       done
@@ -2316,6 +2318,15 @@ if [[ -d "$MOD_ROOT" ]]; then
     fi
   fi
   chroot "$ROOTFS" depmod -a "$KVER"
+  # Fail closed at build time if module pruning broke sev-guest.ko or its
+  # configfs.ko/tsm.ko dependency chain.
+  if [[ "$UKI_FORBID_EXT4_DATA" == "1" ]]; then
+    if ! grep -q 'sev-guest\.ko' "${ROOTFS}/lib/modules/${KVER}/modules.dep" \
+      || ! find "${MOD_ROOT}/fs/configfs" -maxdepth 1 -name 'configfs.ko*' -print -quit 2>/dev/null | grep -q .; then
+      echo "ERROR: sev-guest.ko or required configfs.ko missing after module pruning" >&2
+      exit 1
+    fi
+  fi
 fi
 
 # Extract stage-1 modules (loop, squashfs, overlay + transitive deps) decompressed as .ko.
