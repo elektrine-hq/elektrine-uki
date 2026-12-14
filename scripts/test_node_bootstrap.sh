@@ -342,8 +342,35 @@ assert_eq "$([[ -f "${apps_caddy_dir}/node-apps.caddy" ]] && echo yes || echo no
 apps_caddy_content="$(cat "${apps_caddy_dir}/node-apps.caddy")"
 assert_contains "$apps_caddy_content" "https://apps01.nodes.elektrine.net, https://guild.example.org" "node-apps.caddy binds both node hostname and custom domain"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18410" "node-apps.caddy routes arblarg_node"
+assert_contains "$apps_caddy_content" "path /chat /chat/*" "node-apps.caddy routes /chat to arblarg_node"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18420" "node-apps.caddy routes social_pds"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18430" "node-apps.caddy routes ap_relay"
+
+# Regression: combining edge_proxy + node apps must NOT duplicate https://${NODE_HOSTNAME}:18443 across caddy snippets.
+combo_caddy_dir="${TMP_ROOT}/combo_caddy"
+combo_env_dir="${TMP_ROOT}/combo_role_env"
+mkdir -p "$combo_caddy_dir" "$combo_env_dir"
+(
+  NODE_ROLES="edge_proxy,ohttp_relay,arblarg_node,social_pds,ap_relay"
+  NODE_PUBLIC_ID="nod_combo01"
+  NODE_HOSTNAME="combo01.nodes.elektrine.com"
+  NODE_CUSTOM_DOMAIN="social.combo.example"
+  NODE_API_KEY="node-secret-combo"
+  EDGE_SITE_TOKEN="ess_combo_token"
+  ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_ROLE_ENV_DIR="$combo_env_dir"
+  NODE_CADDY_SNIPPET_DIR="$combo_caddy_dir"
+  NODE_RUN_DIR="${TMP_ROOT}/combo_run"
+  mkdir -p "$NODE_RUN_DIR"
+  configure_role_runtime_env
+)
+combo_edge_caddy="$(cat "${combo_caddy_dir}/node-edge.caddy")"
+combo_apps_caddy="$(cat "${combo_caddy_dir}/node-apps.caddy")"
+assert_not_contains "$combo_edge_caddy" "https://combo01.nodes.elektrine.com:18443" "node-edge.caddy omits duplicate NODE_HOSTNAME site block when node apps are enabled"
+assert_contains "$combo_apps_caddy" "https://combo01.nodes.elektrine.com:18443, https://social.combo.example:18443" "node-apps.caddy owns NODE_HOSTNAME:18443 and custom domain when edge_proxy is also enabled"
+assert_contains "$combo_apps_caddy" "disable_tlsalpn_challenge" "node-apps.caddy configures ACME TLS for :18443 behind sni_router"
+assert_contains "$combo_apps_caddy" "path /ohttp /ohttp/* /_edge/*" "node-apps.caddy forwards OHTTP and edge control paths to 127.0.0.1:18082"
+assert_contains "$combo_apps_caddy" "path /chat /chat/*" "node-apps.caddy exposes Arblarg UI at /chat alongside social_pds"
 
 # -- 5. Signed Attestation Metadata & SEV-SNP REPORT_DATA Binding ------------
 

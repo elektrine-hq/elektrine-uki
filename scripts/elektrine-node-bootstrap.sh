@@ -1887,21 +1887,34 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   fi
 
   local edge_caddy_dir="${NODE_CADDY_SNIPPET_DIR:-${NODE_RUN_DIR}/caddy}"
-  if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
-    mkdir -p "$edge_caddy_dir"
-    chmod 0750 "$edge_caddy_dir"
-    chown 0:10001 "$edge_caddy_dir" 2>/dev/null || true
-    local dns_issuer_block=""
-    if [[ -n "${EDGE_SITE_TOKEN:-}" ]]; then
-      dns_issuer_block="    issuer acme {
+  local has_arblarg=0 has_social=0 has_ap_relay=0
+  role_enabled "$NODE_ROLES" "arblarg_node" && has_arblarg=1
+  role_enabled "$NODE_ROLES" "social_pds" && has_social=1
+  role_enabled "$NODE_ROLES" "ap_relay" && has_ap_relay=1
+  local has_node_apps=0
+  if [[ "$has_arblarg" -eq 1 || "$has_social" -eq 1 || "$has_ap_relay" -eq 1 ]]; then
+    has_node_apps=1
+  fi
+
+  local dns_issuer_block=""
+  if [[ -n "${EDGE_SITE_TOKEN:-}" ]]; then
+    dns_issuer_block="    issuer acme {
       dns elektrine
       propagation_delay 5s
       propagation_timeout 90s
     }
 "
-    fi
+  fi
+
+  if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
+    mkdir -p "$edge_caddy_dir"
+    chmod 0750 "$edge_caddy_dir"
+    chown 0:10001 "$edge_caddy_dir" 2>/dev/null || true
     local node_host_block=""
-    if [[ -n "${NODE_HOSTNAME:-}" ]]; then
+    # When node apps (arblarg_node/social_pds/ap_relay) are also enabled, node-apps.caddy
+    # owns the NODE_HOSTNAME site block (and forwards /ohttp + /_edge/* to 127.0.0.1:18082)
+    # so Caddy never fails startup with a duplicate site address definition.
+    if [[ -n "${NODE_HOSTNAME:-}" && "$has_node_apps" -eq 0 ]]; then
       node_host_block="https://${NODE_HOSTNAME}:18443 {
   bind 127.0.0.1
   tls {
@@ -1969,12 +1982,7 @@ import /run/elektrine-edge/certs/platform-tls*.caddy"
     rm -f "${edge_caddy_dir}/node-edge.caddy"
   fi
 
-  local has_arblarg=0 has_social=0 has_ap_relay=0
-  role_enabled "$NODE_ROLES" "arblarg_node" && has_arblarg=1
-  role_enabled "$NODE_ROLES" "social_pds" && has_social=1
-  role_enabled "$NODE_ROLES" "ap_relay" && has_ap_relay=1
-
-  if [[ "$has_arblarg" -eq 1 || "$has_social" -eq 1 || "$has_ap_relay" -eq 1 ]]; then
+  if [[ "$has_node_apps" -eq 1 ]]; then
     mkdir -p "$edge_caddy_dir"
     chmod 0750 "$edge_caddy_dir"
     chown 0:10001 "$edge_caddy_dir" 2>/dev/null || true
@@ -1982,9 +1990,20 @@ import /run/elektrine-edge/certs/platform-tls*.caddy"
     local site_addrs=""
     local listen_suffix=""
     local bind_line=""
+    local tls_block=""
     if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
       listen_suffix=":18443"
       bind_line="  bind 127.0.0.1"
+      tls_block="  tls {
+${dns_issuer_block}    issuer acme {
+      disable_tlsalpn_challenge
+    }
+  }"
+    elif [[ -n "$dns_issuer_block" ]]; then
+      tls_block="  tls {
+${dns_issuer_block}    issuer acme {
+    }
+  }"
     fi
     if [[ -n "${NODE_HOSTNAME:-}" ]]; then
       site_addrs="https://${NODE_HOSTNAME}${listen_suffix}"
@@ -2000,10 +2019,26 @@ import /run/elektrine-edge/certs/platform-tls*.caddy"
       site_addrs="https://${listen_suffix}"
     fi
 
-    local routes=""
+    local routes="
+  @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
+  respond @internal_edge 403"
+    if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
+      routes="${routes}
+  @edge_control_paths path /ohttp /ohttp/* /_edge/*
+  handle @edge_control_paths {
+    reverse_proxy 127.0.0.1:18082 {
+      header_up Host {host}
+      header_up X-Forwarded-Proto https
+      header_up X-Elektrine-Edge-Local-Port {remote_port}
+      header_up -X-Elektrine-Edge-Proxy
+      header_up -X-Elektrine-Edge-Source
+      header_up -X-Elektrine-Edge-Source-Auth
+    }
+  }"
+    fi
     if [[ "$has_arblarg" -eq 1 ]]; then
       routes="${routes}
-  @arblarg_paths path /.well-known/_arblarg /.well-known/_arblarg/* /_arblarg/* /invite/*
+  @arblarg_paths path /chat /chat/* /.well-known/_arblarg /.well-known/_arblarg/* /_arblarg/* /invite/*
   handle @arblarg_paths {
     reverse_proxy 127.0.0.1:18410
   }"
@@ -2032,6 +2067,7 @@ import /run/elektrine-edge/certs/platform-tls*.caddy"
 
     local apps_caddy_snippet="${site_addrs} {
 ${bind_line}
+${tls_block}
   log {
     output discard
   }${routes}
