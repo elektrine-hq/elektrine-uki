@@ -448,6 +448,14 @@ net.ipv6.ip_nonlocal_bind = 1
 kernel.kexec_load_disabled = 1
 kernel.sysrq = 0
 EOF
+if [[ "$PROFILE" == "mx" || "$PROFILE" == "node" ]]; then
+  # Pre-enable IP forwarding at boot so maid-node keeps ProtectKernelTunables=yes
+  # with read-only /proc/sys; nftables forward chain drops all non-VPN traffic.
+  cat >> "${ROOTFS}/etc/sysctl.d/92-elektrine-uki.conf" <<'EOF'
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+EOF
+fi
 chmod 0644 "${ROOTFS}/etc/sysctl.d/92-elektrine-uki.conf"
 
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/modprobe-blacklist.conf" "${ROOTFS}/etc/modprobe.d/90-elektrine-blacklist.conf"
@@ -707,7 +715,7 @@ Requires=elektrine-nts-sync.service
 
 [Service]
 Environment=RAM_ONLY=true
-Environment=CREDENTIALS_FILE=/etc/elektrine-maid-credentials.env
+Environment=CREDENTIALS_FILE=/run/elektrine-maid/credentials.env
 EOF
 
 ln -sf /etc/systemd/system/elektrine-uki-mount-data.service "${ROOTFS}/etc/systemd/system/sysinit.target.wants/elektrine-uki-mount-data.service"
@@ -1297,7 +1305,7 @@ EOF
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge.service" <<'EOF'
 [Unit]
 Description=Elektrine Confidential SEV-SNP Edge Daemon
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service caddy.service elektrine-nts-sync.service
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
 Wants=network-online.target caddy.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
@@ -1357,7 +1365,7 @@ EOF
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/caddy.service.d"
   cat > "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf" <<'EOF'
 [Unit]
-After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service elektrine-nts-sync.service
+After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service elektrine-nts-sync.service elektrine-edge.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 
@@ -1392,6 +1400,8 @@ EOF
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.path" <<'EOF'
 [Unit]
 Description=Watch synced platform wildcard cert snippet for Caddy reload
+After=systemd-tmpfiles-setup.service
+Before=elektrine-edge.service
 
 [Path]
 PathChanged=/run/elektrine-edge/certs/platform-tls.caddy
