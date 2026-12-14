@@ -1351,6 +1351,7 @@ NODE_ROLE_MASK_DIGEST=${iso_digest}
 ELEKTRINE_API_BASE_URL=https://elektrine.com
 EDGE_SITE_TOKEN=edge_tok_iso
 EDGE_SITE_HMAC_SECRET=hmac_secret_must_stay_out_of_caddy
+SOCIAL_PDS_PROFILE_URL=https://maxfieldluke.com
 EOF
 iso_status="${TMP_ROOT}/mount.status"
 printf 'raw_vault_dev=/dev/nvme1n1\nstorage_mode=cmdline-ram-only-with-raw-vault\n' > "$iso_status"
@@ -1377,6 +1378,8 @@ assert_contains "$(cat "${iso_role_dir}/arblarg.env")" "NODE_RAW_VAULT_DEV=/dev/
   "arblarg.env resolves NODE_RAW_VAULT_DEV from mount status file"
 assert_contains "$(cat "${iso_role_dir}/social-pds.env")" "NODE_RAW_VAULT_DEV=/dev/nvme1n1" \
   "social-pds.env resolves NODE_RAW_VAULT_DEV from mount status file"
+assert_contains "$(cat "${iso_role_dir}/social-pds.env")" "SOCIAL_PDS_PROFILE_URL=https://maxfieldluke.com" \
+  "social-pds.env propagates SOCIAL_PDS_PROFILE_URL"
 
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
