@@ -1241,14 +1241,16 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             self.assertIn("secrets_vault=ROLLBACK_REJECTED", status.read_text(encoding="utf-8"))
             self.assertNotIn("bootstrap-listen", calls.read_text(encoding="utf-8"))
 
-        # Node profile must pin ELEKTRINE_KT_VERIFY_PUBKEY_HEX, ELEKTRINE_REQUIRE_EDGE_SEAL=1,
-        # keep MONARCH_DISABLE_LOOPBACK_CONTROL=1, harden Caddy with ProtectSystem=strict and
-        # -/run/caddy-control, and stage all sealed state via openat(O_NOFOLLOW) uki-seal stage-tree.
+        # Node profile must pin ELEKTRINE_KT_VERIFY_PUBKEY_HEX (without forcing
+        # ELEKTRINE_REQUIRE_EDGE_SEAL=1, which would 451-reject forwarding and
+        # non-private-storage mailboxes), keep MONARCH_DISABLE_LOOPBACK_CONTROL=1,
+        # harden Caddy with ProtectSystem=strict and -/run/caddy-control, and stage
+        # all sealed state via openat(O_NOFOLLOW) uki-seal stage-tree.
         build_src = BUILD_ROOTFS.read_text(encoding="utf-8")
         self.assertNotIn("MONARCH_DISABLE_LOOPBACK_CONTROL=0", build_src)
         self.assertNotIn("chown 0:10001", build_src)
         self.assertNotIn('install -d -m 0700 -o 10001 -g 10001 "$(dirname "$dst")"', build_src)
-        self.assertIn("Environment=ELEKTRINE_REQUIRE_EDGE_SEAL=1", build_src)
+        self.assertNotIn("Environment=ELEKTRINE_REQUIRE_EDGE_SEAL=1", build_src)
         self.assertIn("-/run/caddy-control", build_src)
         self.assertGreaterEqual(
             build_src.count("Environment=ELEKTRINE_KT_VERIFY_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe"),
