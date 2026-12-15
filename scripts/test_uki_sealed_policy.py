@@ -579,6 +579,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "elektrine-seal-kt-witness-state",
             "--domain kt-witness-state",
             "--domain caddy-cache",
+            "--wrap-key-env /etc/elektrine-edge/env",
             "@internal_edge path /_edge/tls/allow /_edge/tls/allow/*",
             "respond @internal_edge 403",
             "server nts.netnod.se iburst nts",

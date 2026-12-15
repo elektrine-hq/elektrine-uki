@@ -1023,6 +1023,7 @@ EOF
     cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
 {
   admin off
+  email {$EDGE_ACME_EMAIL:acme@elektrine.com}
   http_port 80
   https_port 18443
   storage file_system /run/caddy
@@ -1068,7 +1069,14 @@ https://:18443 {
       propagation_delay 5s
       propagation_timeout 90s
     }
+    issuer zerossl {
+      dns elektrine
+      propagation_delay 5s
+      propagation_timeout 90s
+    }
     issuer acme {
+    }
+    issuer zerossl {
     }
   }
   log {
@@ -1099,6 +1107,7 @@ EOF
     cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
 {
   admin off
+  email {$EDGE_ACME_EMAIL:acme@elektrine.com}
   http_port 80
   https_port 18443
   storage file_system /run/caddy
@@ -1461,7 +1470,13 @@ if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
   exit 0
 fi
 
-/usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain caddy-cache --src-dir "$stage_dir" --seq-file /run/elektrine/caddy-cache.seq
+seal_args=(raw-seal --device "$raw_vault_dev" --domain caddy-cache --src-dir "$stage_dir" --seq-file /run/elektrine/caddy-cache.seq)
+if [[ -f /etc/elektrine-edge/env && ! -L /etc/elektrine-edge/env ]]; then
+  seal_args+=(--wrap-key-env /etc/elektrine-edge/env)
+elif [[ -f /run/elektrine/node.env && ! -L /run/elektrine/node.env ]]; then
+  seal_args+=(--wrap-key-env /run/elektrine/node.env)
+fi
+/usr/local/bin/uki-seal "${seal_args[@]}"
 printf '%s\n' "$digest" > "$stamp"
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-seal-caddy-cache"
@@ -1484,7 +1499,7 @@ EOF
 Description=Periodically seal Caddy RAM ACME cache with SEV-SNP uki-seal
 
 [Timer]
-OnBootSec=5m
+OnBootSec=90s
 OnUnitActiveSec=15m
 AccuracySec=1m
 
