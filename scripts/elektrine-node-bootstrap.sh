@@ -1301,6 +1301,22 @@ load_node_env() {
     fi
   fi
 
+  if [[ -n "$ARBLARG_DOMAIN" ]]; then
+    ARBLARG_DOMAIN="$(_normalize_hostname "$ARBLARG_DOMAIN")"
+    if [[ ! "$ARBLARG_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+      echo "elektrine-node-bootstrap: ERROR invalid ARBLARG_DOMAIN: ${ARBLARG_DOMAIN}" >&2
+      return 1
+    fi
+  fi
+
+  if [[ -n "$SOCIAL_PDS_DOMAIN" ]]; then
+    SOCIAL_PDS_DOMAIN="$(_normalize_hostname "$SOCIAL_PDS_DOMAIN")"
+    if [[ ! "$SOCIAL_PDS_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+      echo "elektrine-node-bootstrap: ERROR invalid SOCIAL_PDS_DOMAIN: ${SOCIAL_PDS_DOMAIN}" >&2
+      return 1
+    fi
+  fi
+
   if [[ -n "$NODE_CONTROL_PLANE_URL" ]] && ! is_allowed_api_url "$NODE_CONTROL_PLANE_URL"; then
     echo "elektrine-node-bootstrap: ERROR untrusted NODE_CONTROL_PLANE_URL: ${NODE_CONTROL_PLANE_URL}" >&2
     return 1
@@ -1450,9 +1466,12 @@ ensure_ephemeral_node_tls_cert() {
   chown 0:10001 "$tls_dir" 2>/dev/null || true
   local cn="${NODE_HOSTNAME:-node.elektrine.com}"
   local san="DNS:${cn}"
-  if [[ -n "${NODE_CUSTOM_DOMAIN:-}" && "${NODE_CUSTOM_DOMAIN}" != "$cn" ]]; then
-    san="${san},DNS:${NODE_CUSTOM_DOMAIN}"
-  fi
+  local extra_san_host=""
+  for extra_san_host in "${NODE_CUSTOM_DOMAIN:-}" "${ARBLARG_DOMAIN:-}" "${SOCIAL_PDS_DOMAIN:-}"; do
+    if [[ -n "$extra_san_host" && ",${san}," != *",DNS:${extra_san_host},"* ]]; then
+      san="${san},DNS:${extra_san_host}"
+    fi
+  done
   local tmp_cert="" tmp_key=""
   umask 077
   tmp_cert="$(mktemp "${tls_dir}/.fullchain.tmp.XXXXXX")"
@@ -2074,16 +2093,18 @@ ${dns_issuer_block}    issuer acme
     }
   }"
     fi
-    if [[ -n "${NODE_HOSTNAME:-}" ]]; then
-      site_addrs="https://${NODE_HOSTNAME}${listen_suffix}"
-    fi
-    if [[ -n "${NODE_CUSTOM_DOMAIN:-}" && "${NODE_CUSTOM_DOMAIN}" != "${NODE_HOSTNAME:-}" ]]; then
-      if [[ -n "$site_addrs" ]]; then
-        site_addrs="${site_addrs}, https://${NODE_CUSTOM_DOMAIN}${listen_suffix}"
-      else
-        site_addrs="https://${NODE_CUSTOM_DOMAIN}${listen_suffix}"
+    local app_site_host=""
+    local seen_site_hosts=","
+    for app_site_host in "${NODE_HOSTNAME:-}" "${NODE_CUSTOM_DOMAIN:-}" "${ARBLARG_DOMAIN:-}" "${SOCIAL_PDS_DOMAIN:-}"; do
+      if [[ -n "$app_site_host" && "$seen_site_hosts" != *",${app_site_host},"* ]]; then
+        seen_site_hosts="${seen_site_hosts}${app_site_host},"
+        if [[ -n "$site_addrs" ]]; then
+          site_addrs="${site_addrs}, https://${app_site_host}${listen_suffix}"
+        else
+          site_addrs="https://${app_site_host}${listen_suffix}"
+        fi
       fi
-    fi
+    done
     if [[ -z "$site_addrs" ]]; then
       site_addrs="https://${listen_suffix}"
     fi
