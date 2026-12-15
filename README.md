@@ -86,8 +86,8 @@ bootstrap.
   inside SEV-SNP RAM via DNS-01 (Let's Encrypt primary with ZeroSSL fallback)
   and seal the Caddy cache to the `caddy-cache` slot using chip+policy+TCB
   `VCEK` mixed with the operator-attested per-host wrap secret
-  (`EDGE_CADDY_CACHE_WRAP_KEY`, falling back to `EDGE_SITE_TOKEN`) from the
-  `MEASUREMENT`-sealed `secrets` vault so ACME certificates survive UKI
+  (`EDGE_CADDY_CACHE_WRAP_KEY`, falling back to `EDGE_SITE_TOKEN` or
+  `NODE_API_KEY` on dedicated `node` UKIs) so ACME certificates survive UKI
   upgrades without re-issuance.
 
 ## Trust boundary

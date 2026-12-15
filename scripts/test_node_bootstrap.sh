@@ -1484,6 +1484,57 @@ else
   printf 'PASS: %s\n' "load_node_env rejects non-private MAIL_BRIDGE_WG_IP"
 fi
 
+# Regression: standalone social_pds enables caddy-cache sealing timer and
+# restore_node_caddy_cache unseals cached certs using --wrap-key-env after node.env loads.
+social_units="$(resolve_role_units "social_pds")"
+assert_contains "$social_units" "caddy.service" "standalone social_pds enables caddy.service"
+assert_contains "$social_units" "elektrine-edge-seal-caddy-cache.timer" \
+  "standalone social_pds enables elektrine-edge-seal-caddy-cache.timer"
+
+caddy_restore_root="${TMP_ROOT}/caddy_restore"
+mkdir -p "${caddy_restore_root}/run" "${caddy_restore_root}/caddy"
+caddy_restore_env="${caddy_restore_root}/node.env"
+printf 'NODE_API_KEY=dnk_caddy_wrap_secret_0123456789\n' > "$caddy_restore_env"
+caddy_restore_vault="${caddy_restore_root}/vault.img"
+printf 'fake-vault' > "$caddy_restore_vault"
+caddy_restore_status="${caddy_restore_root}/mount.status"
+printf 'raw_vault_dev=%s\n' "$caddy_restore_vault" > "$caddy_restore_status"
+caddy_restore_log="${caddy_restore_root}/uki-seal.args"
+mock_seal_bin="${caddy_restore_root}/mock-uki-seal"
+cat > "$mock_seal_bin" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "${MOCK_SEAL_LOG}"
+dest=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dest-dir) dest="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ -n "$dest" ]]; then
+  mkdir -p "${dest}/run/caddy/certificates/acme-v02"
+  printf 'CERT-DATA' > "${dest}/run/caddy/certificates/acme-v02/node.crt"
+fi
+EOF
+chmod +x "$mock_seal_bin"
+
+(
+  UKI_MOUNT_STATUS_FILE="$caddy_restore_status"
+  NODE_CADDY_DATA_DIR="${caddy_restore_root}/caddy"
+  NODE_RUN_DIR="${caddy_restore_root}/run"
+  NODE_CADDY_RESTORE_ALLOW_FILE_VAULT=1
+  UKI_SEAL_BIN="$mock_seal_bin"
+  MOCK_SEAL_LOG="$caddy_restore_log"
+  export MOCK_SEAL_LOG
+  restore_node_caddy_cache "$caddy_restore_env" >/dev/null
+)
+assert_contains "$(cat "$caddy_restore_log")" "--domain caddy-cache" \
+  "restore_node_caddy_cache unseals caddy-cache domain"
+assert_contains "$(cat "$caddy_restore_log")" "--wrap-key-env ${caddy_restore_env}" \
+  "restore_node_caddy_cache passes node.env as --wrap-key-env"
+assert_eq "CERT-DATA" "$(cat "${caddy_restore_root}/caddy/certificates/acme-v02/node.crt")" \
+  "restore_node_caddy_cache restores cached certificates before Caddy starts"
+
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
   exit 1

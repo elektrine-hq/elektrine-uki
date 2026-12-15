@@ -534,11 +534,11 @@ resolve_role_units() {
   fi
 
   if [[ "$need_edge_caddy" -eq 1 ]]; then
-    units+=(caddy.service)
+    units+=(caddy.service elektrine-edge-seal-caddy-cache.timer)
   fi
 
   if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
-    units+=(elektrine-edge.service elektrine-edge-seal-caddy-cache.timer)
+    units+=(elektrine-edge.service)
     if [[ "$has_edge" -eq 1 ]]; then
       units+=(elektrine-edge-export-ech.timer elektrine-edge-caddy-reload.path elektrine-edge-ingress.service)
     fi
@@ -2298,6 +2298,53 @@ post_node_heartbeat() {
   printf '%s' "$payload" | NODE_HTTP_BEARER_TOKEN="${NODE_API_KEY}" "$seal_bin" node-http-post "$endpoint" 15 >/dev/null
 }
 
+restore_node_caddy_cache() {
+  local env_file="$1"
+  local status_file="${UKI_MOUNT_STATUS_FILE:-/run/elektrine-uki-mount.status}"
+  local caddy_dir="${NODE_CADDY_DATA_DIR:-/run/caddy}"
+  local seq_file="${NODE_RUN_DIR}/caddy-cache.seq"
+
+  [[ -f "$env_file" && ! -L "$env_file" ]] || return 0
+  if [[ -d "${caddy_dir}/certificates" ]] && [[ -n "$(find "${caddy_dir}/certificates" -type f -print -quit 2>/dev/null || true)" ]]; then
+    return 0
+  fi
+
+  local raw_vault_dev=""
+  if [[ -f "$status_file" ]]; then
+    raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
+  fi
+  if [[ -z "$raw_vault_dev" ]]; then
+    return 0
+  fi
+  if [[ ! -b "$raw_vault_dev" ]]; then
+    [[ "${NODE_CADDY_RESTORE_ALLOW_FILE_VAULT:-0}" == "1" && -f "$raw_vault_dev" ]] || return 0
+  fi
+
+  local seal_bin=""
+  seal_bin="$(_uki_seal_bin 2>/dev/null || true)"
+  [[ -n "$seal_bin" && -x "$seal_bin" ]] || return 0
+
+  local caddy_stage=""
+  caddy_stage="$(mktemp -d "${TMPDIR:-/tmp}/elektrine-node-caddy-unseal.XXXXXX")"
+  chmod 0700 "$caddy_stage"
+  if "$seal_bin" raw-unseal \
+      --device "$raw_vault_dev" \
+      --domain caddy-cache \
+      --dest-dir "$caddy_stage" \
+      --seq-file "$seq_file" \
+      --wrap-key-env "$env_file" >/dev/null 2>&1 \
+    && [[ -d "${caddy_stage}/run/caddy" ]]; then
+    install -d -m 0700 "$caddy_dir"
+    cp -a "${caddy_stage}/run/caddy/." "${caddy_dir}/"
+    if [[ "$caddy_dir" == "/run/caddy" ]]; then
+      chown -R caddy:caddy /run/caddy 2>/dev/null || true
+    fi
+    echo "elektrine-node-bootstrap: restored sealed caddy-cache into ${caddy_dir}"
+  fi
+  rm -rf "$caddy_stage" || true
+  return 0
+}
+
 main() {
   local cmd="${1:-bootstrap}"
 
@@ -2323,6 +2370,7 @@ main() {
       fi
 
       load_node_env "$env_file"
+      restore_node_caddy_cache "$env_file"
 
       _write_atomic "$NODE_ROLE_MASK_FILE" 0644 "$NODE_COMPUTED_ROLE_MASK_DIGEST"
       echo "elektrine-node-bootstrap: verified roles=${NODE_ROLES} rspamd=${NODE_RSPAMD_ENABLED} role_mask_digest=${NODE_COMPUTED_ROLE_MASK_DIGEST}"
