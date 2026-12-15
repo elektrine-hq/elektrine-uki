@@ -1381,6 +1381,81 @@ assert_contains "$(cat "${iso_role_dir}/social-pds.env")" "NODE_RAW_VAULT_DEV=/d
 assert_contains "$(cat "${iso_role_dir}/social-pds.env")" "SOCIAL_PDS_PROFILE_URL=https://maxfieldluke.com" \
   "social-pds.env propagates SOCIAL_PDS_PROFILE_URL"
 
+# -- Regression: Caddy handle ordering, OHTTP/MASQUE routing, SEV-SNP flag, mail_bridge WG --
+all12_digest="$(compute_role_mask_digest "maid_exit,mta_relay,kt_witness,ohttp_relay,arblarg_node,social_pds,mail_bridge,edge_proxy,maid_entry,monarch_oracle,ap_relay,dns_secondary" "false")"
+all12_env="${TMP_ROOT}/all12_reg.env"
+cat > "$all12_env" <<EOF
+NODE_PUBLIC_ID=nod_reg0001
+NODE_HOSTNAME=reg.nodes.elektrine.com
+NODE_ROLES=maid_exit,mta_relay,kt_witness,ohttp_relay,arblarg_node,social_pds,mail_bridge,edge_proxy,maid_entry,monarch_oracle,ap_relay,dns_secondary
+NODE_RSPAMD_ENABLED=false
+NODE_API_KEY=dnk_reg_key
+NODE_ROLE_MASK_DIGEST=${all12_digest}
+ELEKTRINE_API_BASE_URL=https://elektrine.com
+MAIL_BRIDGE_WG_IP=10.200.0.1
+EOF
+load_node_env "$all12_env"
+all12_run_dir="${TMP_ROOT}/run_all12"
+all12_role_dir="${all12_run_dir}/role-env"
+all12_caddy_dir="${TMP_ROOT}/caddy_all12"
+all12_ctrl_dir="${TMP_ROOT}/caddy_ctrl_all12"
+fake_sev_guest="${TMP_ROOT}/fake_sev_guest"
+touch "$fake_sev_guest"
+mkdir -p "$all12_run_dir"
+NODE_SEV_GUEST_DEV="$fake_sev_guest" \
+NODE_RUN_DIR="$all12_run_dir" \
+NODE_ROLE_ENV_DIR="$all12_role_dir" \
+NODE_TLS_DIR="${TMP_ROOT}/tls_all12" \
+NODE_CADDY_SNIPPET_DIR="$all12_caddy_dir" \
+NODE_CONTROL_CADDY_SNIPPET_DIR="$all12_ctrl_dir" \
+NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  configure_role_runtime_env
+
+assert_contains "$(cat "${all12_ctrl_dir}/node-8443.caddy")" "handle @monarch_denied {" \
+  "node-8443.caddy wraps @monarch_denied in handle block so Caddy evaluates it before catch-all"
+assert_contains "$(cat "${all12_caddy_dir}/node-apps.caddy")" "handle @internal_edge {" \
+  "node-apps.caddy wraps @internal_edge in handle block so Caddy evaluates it before @edge_control_paths"
+assert_contains "$(cat "${all12_caddy_dir}/node-apps.caddy")" "/.well-known/ohttp-gateway" \
+  "node-apps.caddy routes /.well-known/ohttp-gateway to elektrine-edge"
+assert_contains "$(cat "${all12_caddy_dir}/node-apps.caddy")" "/.well-known/masque/udp/*" \
+  "node-apps.caddy routes /.well-known/masque/udp/* to elektrine-edge"
+assert_contains "$(cat "${all12_role_dir}/arblarg.env")" "NODE_SEV_SNP_ATTESTED=1" \
+  "arblarg.env exports NODE_SEV_SNP_ATTESTED=1 when sev-guest exists"
+assert_contains "$(cat "${all12_role_dir}/social-pds.env")" "NODE_SEV_SNP_ATTESTED=1" \
+  "social-pds.env exports NODE_SEV_SNP_ATTESTED=1 when sev-guest exists"
+assert_contains "$(cat "${all12_role_dir}/ap-relay.env")" "NODE_SEV_SNP_ATTESTED=1" \
+  "ap-relay.env exports NODE_SEV_SNP_ATTESTED=1 when sev-guest exists"
+assert_contains "$(cat "${all12_role_dir}/mail-bridge.env")" "ELEKTRINE_IMAP_BIND=10.200.0.1:1143" \
+  "mail-bridge.env binds IMAP to WireGuard IP instead of 127.0.0.1"
+assert_contains "$(cat "${all12_role_dir}/mail-bridge.env")" "ELEKTRINE_SMTP_BIND=10.200.0.1:1025" \
+  "mail-bridge.env binds SMTP to WireGuard IP"
+assert_contains "$(cat "${all12_role_dir}/mail-bridge.env")" "ELEKTRINE_WEBDAV_BIND=10.200.0.1:8081" \
+  "mail-bridge.env binds DAV to WireGuard IP"
+
+bridge_fw="$(render_nftables_rules "maid_exit,mail_bridge" "eth0")"
+assert_contains "$bridge_fw" 'iifname "wg*" tcp dport { 1025, 1143, 8081 } accept' \
+  "mail_bridge nftables permits IMAP/SMTP/DAV strictly on wg*"
+
+bad_wg_env="${TMP_ROOT}/bad_bridge_wg.env"
+cat > "$bad_wg_env" <<EOF
+NODE_PUBLIC_ID=nod_reg0002
+NODE_HOSTNAME=reg2.nodes.elektrine.com
+NODE_ROLES=maid_exit,mail_bridge
+NODE_RSPAMD_ENABLED=false
+NODE_API_KEY=dnk_reg_key
+NODE_ROLE_MASK_DIGEST=$(compute_role_mask_digest "maid_exit,mail_bridge" "false")
+ELEKTRINE_API_BASE_URL=https://elektrine.com
+MAIL_BRIDGE_WG_IP=8.8.8.8
+EOF
+if ( load_node_env "$bad_wg_env" >/dev/null 2>&1 ); then
+  FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+  printf 'FAIL: %s\n' "load_node_env accepted non-private MAIL_BRIDGE_WG_IP" >&2
+else
+  PASS_COUNT=$(( PASS_COUNT + 1 ))
+  printf 'PASS: %s\n' "load_node_env rejects non-private MAIL_BRIDGE_WG_IP"
+fi
+
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
   exit 1

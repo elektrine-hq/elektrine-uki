@@ -2054,9 +2054,10 @@ EOF
 [Unit]
 Description=Elektrine Personal SEV-SNP Mail/DAV Bridge (elektrined, WireGuard-only)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target elektrine-node-bootstrap.service elektrine-nts-sync.service
+After=network-online.target elektrine-node-bootstrap.service elektrine-nts-sync.service elektrine-maid-agent.service
 Wants=network-online.target
 Requires=elektrine-nts-sync.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -2065,7 +2066,7 @@ Group=10001
 EnvironmentFile=-/run/elektrine/role-env/mail-bridge.env
 ExecStart=/usr/local/bin/elektrined --headless
 Restart=always
-RestartSec=5s
+RestartSec=3s
 AmbientCapabilities=CAP_IPC_LOCK
 CapabilityBoundingSet=CAP_IPC_LOCK
 NoNewPrivileges=true

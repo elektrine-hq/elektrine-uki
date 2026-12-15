@@ -422,6 +422,14 @@ EOF
 EOF
   fi
 
+  if [[ "$has_bridge" -eq 1 ]]; then
+    cat <<'EOF'
+    # mail_bridge: allow personal IMAP (:1143), SMTP (:1025), and CalDAV/CardDAV (:8081)
+    # strictly over the encrypted WireGuard tunnel (never on the public interface).
+    iifname "wg*" tcp dport { 1025, 1143, 8081 } accept
+EOF
+  fi
+
   cat <<'EOF'
     counter drop
   }
@@ -1161,6 +1169,7 @@ load_node_env() {
   AP_RELAY_TOKEN=""
   MAIL_BRIDGE_BIND_MODE=""
   MAIL_BRIDGE_LEASE_URL=""
+  MAIL_BRIDGE_WG_IP=""
 
   local dq_re='^"(.*)"$'
   local sq_re="^'(.*)'$"
@@ -1256,6 +1265,7 @@ load_node_env() {
       AP_RELAY_TOKEN) AP_RELAY_TOKEN="$val" ;;
       MAIL_BRIDGE_BIND_MODE) MAIL_BRIDGE_BIND_MODE="$val" ;;
       MAIL_BRIDGE_LEASE_URL) MAIL_BRIDGE_LEASE_URL="$val" ;;
+      MAIL_BRIDGE_WG_IP) MAIL_BRIDGE_WG_IP="$val" ;;
       *)
         echo "elektrine-node-bootstrap: ERROR unknown key in ${env_file}: ${key}" >&2
         return 1
@@ -1304,6 +1314,13 @@ load_node_env() {
   if [[ -n "$MAIL_BRIDGE_LEASE_URL" ]] && ! is_allowed_api_url "$MAIL_BRIDGE_LEASE_URL"; then
     echo "elektrine-node-bootstrap: ERROR untrusted MAIL_BRIDGE_LEASE_URL: ${MAIL_BRIDGE_LEASE_URL}" >&2
     return 1
+  fi
+
+  if [[ -n "$MAIL_BRIDGE_WG_IP" ]]; then
+    if [[ ! "$MAIL_BRIDGE_WG_IP" =~ ^(10\.([0-9]{1,3}\.){2}[0-9]{1,3}|100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|127\.0\.0\.1)$ ]]; then
+      echo "elektrine-node-bootstrap: ERROR invalid non-private MAIL_BRIDGE_WG_IP: ${MAIL_BRIDGE_WG_IP}" >&2
+      return 1
+    fi
   fi
 
   if [[ -n "$KT_WITNESS_REQUIRE_EXISTING_STATE" ]]; then
@@ -1619,6 +1636,11 @@ MAID_FLEET_REGISTRATION_KEY=${MAID_FLEET_REGISTRATION_KEY}"
     fi
   fi
 
+  local sev_snp_attested=0
+  if [[ -e "${NODE_SEV_GUEST_DEV:-/dev/sev-guest}" ]]; then
+    sev_snp_attested=1
+  fi
+
   if role_enabled "$NODE_ROLES" "arblarg_node"; then
     local arblarg_env="${NODE_ROLE_ENV_DIR}/arblarg.env"
     local arblarg_body
@@ -1629,6 +1651,7 @@ ARBLARG_PERSISTENT_IDENTITY=${ARBLARG_PERSISTENT_IDENTITY:-true}
 ARBLARG_VOICE_RELAY=${ARBLARG_VOICE_RELAY:-false}
 NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
+NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
 NODE_HOSTNAME=${NODE_HOSTNAME}
 NODE_THEME_JSON=${NODE_THEME_JSON:-}"
     _write_atomic "$arblarg_env" 0600 "$arblarg_body"
@@ -1646,6 +1669,7 @@ SOCIAL_PDS_CHAR_LIMIT=${SOCIAL_PDS_CHAR_LIMIT:-5000}
 SOCIAL_PDS_ADMIN_TOKEN=${NODE_API_KEY}
 NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
+NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
 NODE_HOSTNAME=${NODE_HOSTNAME}
 NODE_THEME_JSON=${NODE_THEME_JSON:-}"
     _write_atomic "$social_env" 0600 "$social_body"
@@ -1656,6 +1680,7 @@ NODE_THEME_JSON=${NODE_THEME_JSON:-}"
     local ap_env="${NODE_ROLE_ENV_DIR}/ap-relay.env"
     local ap_body
     ap_body="AP_RELAY_TOKEN=${AP_RELAY_TOKEN:-${NODE_API_KEY}}
+NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
 NODE_HOSTNAME=${NODE_HOSTNAME}"
     _write_atomic "$ap_env" 0600 "$ap_body"
     chown 0:0 "$ap_env" 2>/dev/null || true
@@ -1669,7 +1694,13 @@ NODE_HOSTNAME=${NODE_HOSTNAME}"
       wg_ip="$(ip -4 -o addr show dev "$wg_iface" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
     fi
     if [[ -z "$wg_ip" ]]; then
-      wg_ip="${MAIL_BRIDGE_WG_IP:-127.0.0.1}"
+      if [[ -n "${MAIL_BRIDGE_WG_IP:-}" ]]; then
+        wg_ip="${MAIL_BRIDGE_WG_IP}"
+      elif role_enabled "$NODE_ROLES" "maid_exit" || role_enabled "$NODE_ROLES" "maid_entry"; then
+        wg_ip="10.200.0.1"
+      else
+        wg_ip="127.0.0.1"
+      fi
     fi
     local bridge_body
     bridge_body="ELEKTRINE_API_BASE_URL=${ELEKTRINE_API_BASE_URL%/}
@@ -1790,12 +1821,14 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
+  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
+  handle @monarch_denied {
+    respond 403
+  }
   @kt_paths path /add-checkpoint /pubkey /attestation
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
-  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
-  respond @monarch_denied 403
   @monarch_paths path /oracle /oracle/* /v1/oracle/* /api/v1/blind/*
   handle @monarch_paths {
     reverse_proxy 127.0.0.1:18081
@@ -1829,7 +1862,9 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
     output discard
   }
   @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
-  respond @monarch_denied 403
+  handle @monarch_denied {
+    respond 403
+  }
   @monarch_paths path /oracle /oracle/* /v1/oracle/* /api/v1/blind/*
   handle @monarch_paths {
     reverse_proxy 127.0.0.1:18081
@@ -1848,12 +1883,14 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
+  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
+  handle @monarch_denied {
+    respond 403
+  }
   @kt_paths path /add-checkpoint /pubkey /attestation
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
-  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
-  respond @monarch_denied 403
   handle {
     reverse_proxy 127.0.0.1:18081
   }
@@ -1881,8 +1918,12 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
     output discard
   }
   @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
-  respond @monarch_denied 403
-  reverse_proxy 127.0.0.1:18081
+  handle @monarch_denied {
+    respond 403
+  }
+  handle {
+    reverse_proxy 127.0.0.1:18081
+  }
 }"
     fi
     _write_atomic "${caddy_dir}/node-8443.caddy" 0640 "$caddy_snippet"
@@ -2024,10 +2065,12 @@ ${dns_issuer_block}    issuer acme {
 
     local routes="
   @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
-  respond @internal_edge 403"
+  handle @internal_edge {
+    respond 403
+  }"
     if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
       routes="${routes}
-  @edge_control_paths path /ohttp /ohttp/* /_edge/*
+  @edge_control_paths path /ohttp /ohttp/* /_edge/* /.well-known/ohttp-gateway /.well-known/masque/udp/*
   handle @edge_control_paths {
     reverse_proxy 127.0.0.1:18082 {
       header_up Host {host}
