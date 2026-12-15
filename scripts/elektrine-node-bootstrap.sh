@@ -1947,6 +1947,13 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
       propagation_delay 5s
       propagation_timeout 90s
     }
+    issuer acme {
+      dir https://acme.zerossl.com/v2/DV90
+      email acme@elektrine.com
+      dns elektrine
+      propagation_delay 5s
+      propagation_timeout 90s
+    }
 "
   fi
 
@@ -1963,6 +1970,11 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   bind 127.0.0.1
   tls {
 ${dns_issuer_block}    issuer acme {
+      disable_tlsalpn_challenge
+    }
+    issuer acme {
+      dir https://acme.zerossl.com/v2/DV90
+      email acme@elektrine.com
       disable_tlsalpn_challenge
     }
   }
@@ -2001,6 +2013,11 @@ ${node_host_block}https://:18443 {
   tls {
     on_demand
 ${dns_issuer_block}    issuer acme {
+      disable_tlsalpn_challenge
+    }
+    issuer acme {
+      dir https://acme.zerossl.com/v2/DV90
+      email acme@elektrine.com
       disable_tlsalpn_challenge
     }
   }
@@ -2042,10 +2059,18 @@ import /run/elektrine-edge/certs/platform-tls*.caddy"
 ${dns_issuer_block}    issuer acme {
       disable_tlsalpn_challenge
     }
+    issuer acme {
+      dir https://acme.zerossl.com/v2/DV90
+      email acme@elektrine.com
+      disable_tlsalpn_challenge
+    }
   }"
-    elif [[ -n "$dns_issuer_block" ]]; then
+    else
       tls_block="  tls {
-${dns_issuer_block}    issuer acme {
+${dns_issuer_block}    issuer acme
+    issuer acme {
+      dir https://acme.zerossl.com/v2/DV90
+      email acme@elektrine.com
     }
   }"
     fi

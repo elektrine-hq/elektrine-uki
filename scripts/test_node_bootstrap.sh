@@ -345,6 +345,8 @@ assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18410" "node-apps
 assert_contains "$apps_caddy_content" "path /chat /chat/*" "node-apps.caddy routes /chat to arblarg_node"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18420" "node-apps.caddy routes social_pds"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18430" "node-apps.caddy routes ap_relay"
+assert_contains "$apps_caddy_content" "dir https://acme.zerossl.com/v2/DV90" "standalone node-apps.caddy configures ZeroSSL ACME fallback"
+assert_contains "$apps_caddy_content" "email acme@elektrine.com" "standalone node-apps.caddy sets ACME email for ZeroSSL fallback"
 
 # Regression: combining edge_proxy + node apps must NOT duplicate https://${NODE_HOSTNAME}:18443 across caddy snippets.
 combo_caddy_dir="${TMP_ROOT}/combo_caddy"
@@ -367,10 +369,36 @@ mkdir -p "$combo_caddy_dir" "$combo_env_dir"
 combo_edge_caddy="$(cat "${combo_caddy_dir}/node-edge.caddy")"
 combo_apps_caddy="$(cat "${combo_caddy_dir}/node-apps.caddy")"
 assert_not_contains "$combo_edge_caddy" "https://combo01.nodes.elektrine.com:18443" "node-edge.caddy omits duplicate NODE_HOSTNAME site block when node apps are enabled"
+assert_contains "$combo_edge_caddy" "dir https://acme.zerossl.com/v2/DV90" "node-edge.caddy configures ZeroSSL ACME fallback"
+assert_contains "$combo_edge_caddy" "email acme@elektrine.com" "node-edge.caddy sets ACME email for ZeroSSL fallback"
 assert_contains "$combo_apps_caddy" "https://combo01.nodes.elektrine.com:18443, https://social.combo.example:18443" "node-apps.caddy owns NODE_HOSTNAME:18443 and custom domain when edge_proxy is also enabled"
 assert_contains "$combo_apps_caddy" "disable_tlsalpn_challenge" "node-apps.caddy configures ACME TLS for :18443 behind sni_router"
+assert_contains "$combo_apps_caddy" "dir https://acme.zerossl.com/v2/DV90" "node-apps.caddy behind sni_router configures ZeroSSL ACME fallback"
+assert_contains "$combo_apps_caddy" "email acme@elektrine.com" "node-apps.caddy behind sni_router sets ACME email for ZeroSSL fallback"
 assert_contains "$combo_apps_caddy" "path /ohttp /ohttp/* /_edge/*" "node-apps.caddy forwards OHTTP and edge control paths to 127.0.0.1:18082"
 assert_contains "$combo_apps_caddy" "path /chat /chat/*" "node-apps.caddy exposes Arblarg UI at /chat alongside social_pds"
+
+# Regression: edge-only node-edge.caddy configures ZeroSSL fallback on both NODE_HOSTNAME and on-demand blocks.
+edge_only_caddy_dir="${TMP_ROOT}/edge_only_caddy"
+edge_only_env_dir="${TMP_ROOT}/edge_only_role_env"
+mkdir -p "$edge_only_caddy_dir" "$edge_only_env_dir"
+(
+  NODE_ROLES="edge_proxy,ohttp_relay"
+  NODE_PUBLIC_ID="nod_edge01"
+  NODE_HOSTNAME="edge01.nodes.elektrine.com"
+  NODE_API_KEY="node-secret-edge"
+  EDGE_SITE_TOKEN="ess_edge_token"
+  ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_ROLE_ENV_DIR="$edge_only_env_dir"
+  NODE_CADDY_SNIPPET_DIR="$edge_only_caddy_dir"
+  NODE_RUN_DIR="${TMP_ROOT}/edge_only_run"
+  mkdir -p "$NODE_RUN_DIR"
+  configure_role_runtime_env
+)
+edge_only_caddy="$(cat "${edge_only_caddy_dir}/node-edge.caddy")"
+assert_contains "$edge_only_caddy" "https://edge01.nodes.elektrine.com:18443" "edge-only node-edge.caddy defines NODE_HOSTNAME site block"
+assert_contains "$edge_only_caddy" "dir https://acme.zerossl.com/v2/DV90" "edge-only node-edge.caddy configures ZeroSSL ACME fallback"
+assert_eq "4" "$(grep -c 'dir https://acme.zerossl.com/v2/DV90' "${edge_only_caddy_dir}/node-edge.caddy")" "edge-only node-edge.caddy has ZeroSSL fallback for DNS-01 and HTTP-01 on both blocks"
 
 # -- 5. Signed Attestation Metadata & SEV-SNP REPORT_DATA Binding ------------
 
