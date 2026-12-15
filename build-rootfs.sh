@@ -1069,14 +1069,17 @@ https://:18443 {
       propagation_delay 5s
       propagation_timeout 90s
     }
-    issuer zerossl {
+    issuer acme {
+      dir https://acme.zerossl.com/v2/DV90
+      email acme@elektrine.com
       dns elektrine
       propagation_delay 5s
       propagation_timeout 90s
     }
+    issuer acme
     issuer acme {
-    }
-    issuer zerossl {
+      dir https://acme.zerossl.com/v2/DV90
+      email acme@elektrine.com
     }
   }
   log {
