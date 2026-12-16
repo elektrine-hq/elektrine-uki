@@ -1161,11 +1161,13 @@ load_node_env() {
   ARBLARG_RETENTION_HOURS=""
   ARBLARG_PERSISTENT_IDENTITY=""
   ARBLARG_VOICE_RELAY=""
+  ARBLARG_BLOCKED_DOMAINS=""
   SOCIAL_PDS_DOMAIN=""
   SOCIAL_PDS_HANDLE=""
   SOCIAL_PDS_HANDLE_DOMAIN=""
   SOCIAL_PDS_PROFILE_URL=""
   SOCIAL_PDS_CHAR_LIMIT=""
+  SOCIAL_PDS_BLOCKED_DOMAINS=""
   AP_RELAY_TOKEN=""
   MAIL_BRIDGE_BIND_MODE=""
   MAIL_BRIDGE_LEASE_URL=""
@@ -1257,11 +1259,13 @@ load_node_env() {
       ARBLARG_RETENTION_HOURS) ARBLARG_RETENTION_HOURS="$val" ;;
       ARBLARG_PERSISTENT_IDENTITY) ARBLARG_PERSISTENT_IDENTITY="$val" ;;
       ARBLARG_VOICE_RELAY) ARBLARG_VOICE_RELAY="$val" ;;
+      ARBLARG_BLOCKED_DOMAINS) ARBLARG_BLOCKED_DOMAINS="$val" ;;
       SOCIAL_PDS_DOMAIN) SOCIAL_PDS_DOMAIN="$val" ;;
       SOCIAL_PDS_HANDLE) SOCIAL_PDS_HANDLE="$val" ;;
       SOCIAL_PDS_HANDLE_DOMAIN) SOCIAL_PDS_HANDLE_DOMAIN="$val" ;;
       SOCIAL_PDS_PROFILE_URL) SOCIAL_PDS_PROFILE_URL="$val" ;;
       SOCIAL_PDS_CHAR_LIMIT) SOCIAL_PDS_CHAR_LIMIT="$val" ;;
+      SOCIAL_PDS_BLOCKED_DOMAINS) SOCIAL_PDS_BLOCKED_DOMAINS="$val" ;;
       AP_RELAY_TOKEN) AP_RELAY_TOKEN="$val" ;;
       MAIL_BRIDGE_BIND_MODE) MAIL_BRIDGE_BIND_MODE="$val" ;;
       MAIL_BRIDGE_LEASE_URL) MAIL_BRIDGE_LEASE_URL="$val" ;;
@@ -1668,6 +1672,7 @@ ARBLARG_ADMIN_TOKEN=${NODE_API_KEY}
 ARBLARG_RETENTION_HOURS=${ARBLARG_RETENTION_HOURS:-24}
 ARBLARG_PERSISTENT_IDENTITY=${ARBLARG_PERSISTENT_IDENTITY:-true}
 ARBLARG_VOICE_RELAY=${ARBLARG_VOICE_RELAY:-false}
+ARBLARG_BLOCKED_DOMAINS=${ARBLARG_BLOCKED_DOMAINS:-}
 NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
 NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
@@ -1685,6 +1690,7 @@ SOCIAL_PDS_HANDLE=${SOCIAL_PDS_HANDLE:-me}
 SOCIAL_PDS_HANDLE_DOMAIN=${SOCIAL_PDS_HANDLE_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
 SOCIAL_PDS_PROFILE_URL=${SOCIAL_PDS_PROFILE_URL:-}
 SOCIAL_PDS_CHAR_LIMIT=${SOCIAL_PDS_CHAR_LIMIT:-5000}
+SOCIAL_PDS_BLOCKED_DOMAINS=${SOCIAL_PDS_BLOCKED_DOMAINS:-}
 SOCIAL_PDS_ADMIN_TOKEN=${NODE_API_KEY}
 NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
@@ -2137,7 +2143,7 @@ ${dns_issuer_block}    issuer acme
     fi
     if [[ "$has_social" -eq 1 ]]; then
       routes="${routes}
-  @social_paths path /.well-known/webfinger /.well-known/nodeinfo /.well-known/atproto-did /.well-known/did.json /nodeinfo/* /users/* /inbox /@* /xrpc/* /api/v1/* /feed.xml
+  @social_paths path /timeline /timeline/* /.well-known/webfinger /.well-known/nodeinfo /.well-known/atproto-did /.well-known/did.json /nodeinfo/* /users/* /inbox /@* /xrpc/* /api/v1/* /feed.xml
   handle @social_paths {
     reverse_proxy 127.0.0.1:18420
   }"
@@ -2366,6 +2372,102 @@ restore_node_caddy_cache() {
   return 0
 }
 
+# Fail-closed boot-time anti-rollback floor enforcement for sealed_nvme node apps.
+# Runs after network is online and BEFORE arblarg/social-pds start so a host
+# replaying an older NVMe snapshot (or cutting network to hide the floor) can
+# never boot rolled-back chat or timeline state.
+enforce_node_apps_state_floor() {
+  local retention="${NODE_APP_RETENTION:-ram}"
+  if [[ "$retention" != "sealed_nvme" ]]; then
+    return 0
+  fi
+  if ! role_enabled "${NODE_ROLES:-}" "arblarg_node" && ! role_enabled "${NODE_ROLES:-}" "social_pds"; then
+    return 0
+  fi
+
+  local api_base="${ELEKTRINE_API_BASE_URL%/}"
+  local public_id="${NODE_PUBLIC_ID:-}"
+  local api_key="${NODE_API_KEY:-}"
+  local status_file="${UKI_MOUNT_STATUS_FILE:-/run/elektrine-uki-mount.status}"
+  local seq_file="${NODE_APPS_STATE_SEQ_FILE:-${NODE_RUN_DIR}/node-apps-state.seq}"
+  local apps_dir="${NODE_APPS_STATE_DIR:-/var/lib/elektrine-node-apps}"
+
+  if [[ -z "$api_base" || -z "$public_id" || -z "$api_key" ]]; then
+    echo "elektrine-node-bootstrap: ERROR missing API credentials for sealed_nvme anti-rollback floor check" >&2
+    return 1
+  fi
+
+  local seal_bin=""
+  seal_bin="$(_uki_seal_bin)" || return 1
+
+  local floor_url="${api_base}/api/compute/${public_id}/state-floor"
+  local floor_out=""
+  if ! floor_out="$(NODE_HTTP_BEARER_TOKEN="$api_key" "$seal_bin" node-fetch-state-floor "$floor_url" 15)"; then
+    echo "elektrine-node-bootstrap: ERROR failed fetching anti-rollback state floor from ${floor_url} (fail-closed)" >&2
+    printf 'node_apps_state=FLOOR_UNREACHABLE_REJECTED\n' >> "$status_file" 2>/dev/null || true
+    rm -rf "$apps_dir"/* 2>/dev/null || true
+    return 1
+  fi
+
+  local floor_min_seq floor_sha256
+  floor_min_seq="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^min_seq=/){sub(/^min_seq=/,"",$i); print $i; exit}}' <<<"$floor_out")"
+  floor_sha256="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^state_sha256=/){sub(/^state_sha256=/,"",$i); print $i; exit}}' <<<"$floor_out")"
+
+  if [[ ! "$floor_min_seq" =~ ^[0-9]+$ ]]; then
+    echo "elektrine-node-bootstrap: ERROR malformed anti-rollback state floor output: ${floor_out}" >&2
+    rm -rf "$apps_dir"/* 2>/dev/null || true
+    return 1
+  fi
+
+  if [[ "$floor_min_seq" -eq 0 ]]; then
+    return 0
+  fi
+
+  local observed_seq="0"
+  if [[ -r "$seq_file" && ! -L "$seq_file" ]]; then
+    observed_seq="$(tr -dc '0-9' < "$seq_file" 2>/dev/null || echo 0)"
+    [[ -n "$observed_seq" ]] || observed_seq="0"
+  fi
+
+  if (( observed_seq < floor_min_seq )); then
+    echo "elektrine-node-bootstrap: ERROR ELKRAW01 node-apps-state rollback rejected (observed seq=${observed_seq} < floor min_seq=${floor_min_seq})" >&2
+    printf 'node_apps_state=ROLLBACK_REJECTED\n' >> "$status_file" 2>/dev/null || true
+    rm -rf "$apps_dir"/* 2>/dev/null || true
+    return 1
+  fi
+
+  if (( observed_seq == floor_min_seq )) && [[ -n "$floor_sha256" && -d "$apps_dir" ]]; then
+    local verify_stage=""
+    verify_stage="$(mktemp -d "${TMPDIR:-/tmp}/elektrine-floor-verify.XXXXXX")"
+    local stage_meta=""
+    local stage_uid_args=()
+    if [[ "$(id -u)" -eq 0 && "$apps_dir" == "/var/lib/elektrine-node-apps" ]]; then
+      stage_uid_args=(--require-uid 10001)
+    fi
+    stage_meta="$("$seal_bin" stage-tree \
+      --src "$apps_dir" \
+      --dst "${verify_stage}/var/lib/elektrine-node-apps" \
+      ${stage_uid_args[@]+"${stage_uid_args[@]}"} \
+      --max-depth 4 \
+      --max-file-bytes 4194304 \
+      --max-total-bytes 33554432 \
+      --max-files 512 2>/dev/null || true)"
+    rm -rf "$verify_stage" || true
+
+    local observed_sha256=""
+    observed_sha256="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^sha256=/){sub(/^sha256=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
+    if [[ "$observed_sha256" != "$floor_sha256" ]]; then
+      echo "elektrine-node-bootstrap: ERROR ELKRAW01 node-apps-state hash mismatch at seq=${observed_seq} (expected=${floor_sha256} observed=${observed_sha256:-none})" >&2
+      printf 'node_apps_state=STATE_HASH_MISMATCH_REJECTED\n' >> "$status_file" 2>/dev/null || true
+      rm -rf "$apps_dir"/* 2>/dev/null || true
+      return 1
+    fi
+  fi
+
+  echo "elektrine-node-bootstrap: verified sealed_nvme anti-rollback floor (seq=${observed_seq} >= min_seq=${floor_min_seq})"
+  return 0
+}
+
 main() {
   local cmd="${1:-bootstrap}"
 
@@ -2391,6 +2493,7 @@ main() {
       fi
 
       load_node_env "$env_file"
+      enforce_node_apps_state_floor
       restore_node_caddy_cache "$env_file"
 
       _write_atomic "$NODE_ROLE_MASK_FILE" 0644 "$NODE_COMPUTED_ROLE_MASK_DIGEST"

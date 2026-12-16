@@ -1535,6 +1535,142 @@ assert_contains "$(cat "$caddy_restore_log")" "--wrap-key-env ${caddy_restore_en
 assert_eq "CERT-DATA" "$(cat "${caddy_restore_root}/caddy/certificates/acme-v02/node.crt")" \
   "restore_node_caddy_cache restores cached certificates before Caddy starts"
 
+# Regression: enforce_node_apps_state_floor blocks rolled-back NVMe snapshots,
+# state hash substitution, and unreachable floor endpoints fail-closed before
+# arblarg/social-pds start.
+floor_root="${TMP_ROOT}/state_floor"
+mkdir -p "${floor_root}/apps" "${floor_root}/run"
+printf 'LIVE-STATE' > "${floor_root}/apps/state.json"
+printf '5\n' > "${floor_root}/run/node-apps-state.seq"
+floor_status="${floor_root}/mount.status"
+: > "$floor_status"
+mock_floor_seal="${floor_root}/mock-uki-seal"
+cat > "$mock_floor_seal" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  node-fetch-state-floor)
+    if [[ "${MOCK_FLOOR_FAIL:-0}" == "1" ]]; then
+      exit 1
+    fi
+    printf 'min_seq=%s state_sha256=%s\n' "${MOCK_FLOOR_SEQ:-5}" "${MOCK_FLOOR_SHA:-}"
+    ;;
+  stage-tree)
+    printf 'file_count=1 total_bytes=10 sha256=%s\n' "${MOCK_STAGE_SHA:-}"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$mock_floor_seal"
+
+good_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+bad_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+# 1. Matching seq and hash passes
+if (
+  NODE_APP_RETENTION="sealed_nvme"
+  NODE_ROLES="arblarg_node,social_pds"
+  ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_PUBLIC_ID="nod_floor123456"
+  NODE_API_KEY="dnk_floor_secret_0123456789"
+  UKI_MOUNT_STATUS_FILE="$floor_status"
+  NODE_APPS_STATE_SEQ_FILE="${floor_root}/run/node-apps-state.seq"
+  NODE_APPS_STATE_DIR="${floor_root}/apps"
+  UKI_SEAL_BIN="$mock_floor_seal"
+  MOCK_FLOOR_SEQ="5"
+  MOCK_FLOOR_SHA="$good_sha"
+  MOCK_STAGE_SHA="$good_sha"
+  export MOCK_FLOOR_SEQ MOCK_FLOOR_SHA MOCK_STAGE_SHA
+  enforce_node_apps_state_floor >/dev/null 2>&1
+); then
+  PASS_COUNT=$(( PASS_COUNT + 1 ))
+  printf 'PASS: %s\n' "enforce_node_apps_state_floor accepts matching seq and state hash"
+else
+  FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+  printf 'FAIL: %s\n' "enforce_node_apps_state_floor rejected matching seq and state hash" >&2
+fi
+
+# 2. Rolled-back seq (< floor) fails closed and wipes RAM state
+if (
+  NODE_APP_RETENTION="sealed_nvme"
+  NODE_ROLES="arblarg_node,social_pds"
+  ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_PUBLIC_ID="nod_floor123456"
+  NODE_API_KEY="dnk_floor_secret_0123456789"
+  UKI_MOUNT_STATUS_FILE="$floor_status"
+  NODE_APPS_STATE_SEQ_FILE="${floor_root}/run/node-apps-state.seq"
+  NODE_APPS_STATE_DIR="${floor_root}/apps"
+  UKI_SEAL_BIN="$mock_floor_seal"
+  MOCK_FLOOR_SEQ="9"
+  MOCK_FLOOR_SHA="$good_sha"
+  MOCK_STAGE_SHA="$good_sha"
+  export MOCK_FLOOR_SEQ MOCK_FLOOR_SHA MOCK_STAGE_SHA
+  enforce_node_apps_state_floor >/dev/null 2>&1
+); then
+  FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+  printf 'FAIL: %s\n' "enforce_node_apps_state_floor accepted rolled-back seq" >&2
+else
+  PASS_COUNT=$(( PASS_COUNT + 1 ))
+  printf 'PASS: %s\n' "enforce_node_apps_state_floor rejects rolled-back seq fail-closed"
+fi
+assert_contains "$(cat "$floor_status")" "node_apps_state=ROLLBACK_REJECTED" \
+  "enforce_node_apps_state_floor marks ROLLBACK_REJECTED on seq regression"
+
+# 3. Same seq with substituted state hash fails closed
+printf 'LIVE-STATE' > "${floor_root}/apps/state.json"
+: > "$floor_status"
+if (
+  NODE_APP_RETENTION="sealed_nvme"
+  NODE_ROLES="arblarg_node,social_pds"
+  ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_PUBLIC_ID="nod_floor123456"
+  NODE_API_KEY="dnk_floor_secret_0123456789"
+  UKI_MOUNT_STATUS_FILE="$floor_status"
+  NODE_APPS_STATE_SEQ_FILE="${floor_root}/run/node-apps-state.seq"
+  NODE_APPS_STATE_DIR="${floor_root}/apps"
+  UKI_SEAL_BIN="$mock_floor_seal"
+  MOCK_FLOOR_SEQ="5"
+  MOCK_FLOOR_SHA="$good_sha"
+  MOCK_STAGE_SHA="$bad_sha"
+  export MOCK_FLOOR_SEQ MOCK_FLOOR_SHA MOCK_STAGE_SHA
+  enforce_node_apps_state_floor >/dev/null 2>&1
+); then
+  FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+  printf 'FAIL: %s\n' "enforce_node_apps_state_floor accepted mismatched state hash" >&2
+else
+  PASS_COUNT=$(( PASS_COUNT + 1 ))
+  printf 'PASS: %s\n' "enforce_node_apps_state_floor rejects state hash mismatch fail-closed"
+fi
+assert_contains "$(cat "$floor_status")" "node_apps_state=STATE_HASH_MISMATCH_REJECTED" \
+  "enforce_node_apps_state_floor marks STATE_HASH_MISMATCH_REJECTED on hash tamper"
+
+# 4. Unreachable floor endpoint fails closed
+printf 'LIVE-STATE' > "${floor_root}/apps/state.json"
+: > "$floor_status"
+if (
+  NODE_APP_RETENTION="sealed_nvme"
+  NODE_ROLES="arblarg_node,social_pds"
+  ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_PUBLIC_ID="nod_floor123456"
+  NODE_API_KEY="dnk_floor_secret_0123456789"
+  UKI_MOUNT_STATUS_FILE="$floor_status"
+  NODE_APPS_STATE_SEQ_FILE="${floor_root}/run/node-apps-state.seq"
+  NODE_APPS_STATE_DIR="${floor_root}/apps"
+  UKI_SEAL_BIN="$mock_floor_seal"
+  MOCK_FLOOR_FAIL="1"
+  export MOCK_FLOOR_FAIL
+  enforce_node_apps_state_floor >/dev/null 2>&1
+); then
+  FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+  printf 'FAIL: %s\n' "enforce_node_apps_state_floor accepted unreachable floor" >&2
+else
+  PASS_COUNT=$(( PASS_COUNT + 1 ))
+  printf 'PASS: %s\n' "enforce_node_apps_state_floor fails closed when floor endpoint is unreachable"
+fi
+assert_contains "$(cat "$floor_status")" "node_apps_state=FLOOR_UNREACHABLE_REJECTED" \
+  "enforce_node_apps_state_floor marks FLOOR_UNREACHABLE_REJECTED when offline"
+
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
   exit 1

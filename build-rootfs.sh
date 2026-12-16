@@ -2297,6 +2297,19 @@ fi
 
 /usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain node-apps-state --src-dir "$stage_dir" --seq-file /run/elektrine/node-apps-state.seq
 printf '%s\n' "$digest" > "$stamp"
+
+# Immediately commit the monotonic (seq, state_sha256) floor to Elektrine so a
+# hostile host cannot replay the previous NVMe snapshot on the next reboot.
+if [[ -r /run/elektrine/node-apps-state.seq && -r /run/elektrine/node.env && ! -L /run/elektrine/node.env ]]; then
+  new_seq="$(tr -dc '0-9' < /run/elektrine/node-apps-state.seq 2>/dev/null || true)"
+  node_pub_id="$(awk -F= '$1=="NODE_PUBLIC_ID"{print substr($0,index($0,"=")+1); exit}' /run/elektrine/node.env 2>/dev/null || true)"
+  node_api_key="$(awk -F= '$1=="NODE_API_KEY"{print substr($0,index($0,"=")+1); exit}' /run/elektrine/node.env 2>/dev/null || true)"
+  api_base="$(awk -F= '$1=="ELEKTRINE_API_BASE_URL"{print substr($0,index($0,"=")+1); exit}' /run/elektrine/node.env 2>/dev/null || true)"
+  if [[ -n "$new_seq" && -n "$node_pub_id" && -n "$node_api_key" && -n "$api_base" ]]; then
+    printf '{"seq":%s,"state_sha256":"%s"}' "$new_seq" "$digest" \
+      | NODE_HTTP_BEARER_TOKEN="$node_api_key" /usr/local/bin/uki-seal node-http-post "${api_base%/}/api/compute/${node_pub_id}/state-floor" 10 >/dev/null 2>&1 || true
+  fi
+fi
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-seal-node-apps-state"
 
