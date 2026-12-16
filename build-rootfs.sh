@@ -719,6 +719,7 @@ if [[ "$PROFILE" == "mx" ]]; then
 d /run/elektrine 0750 0 10001 -
 d /run/elektrine/caddy 0750 0 10001 -
 d /run/elektrine/tls 0750 0 10001 -
+d /run/elektrine/mta-state 0750 10001 10001 -
 d /var/lib/elektrine/dkim 0750 10001 10001 -
 d /var/lib/kt-witness 0750 10001 10001 -
 EOF
@@ -797,8 +798,8 @@ Environment=ELEKTRINE_FILTER_MODE=builtin
 Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_KT_VERIFY_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
 Environment=ELEKTRINE_INBOUND_CONTROL_LISTEN=0.0.0.0:18085
-Environment=ELEKTRINE_BAYES_STATE_PATH=/var/lib/elektrine/mta-state/bayes.enc
-Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/var/lib/elektrine/mta-state/mx-tls.enc
+Environment=ELEKTRINE_BAYES_STATE_PATH=/run/elektrine/mta-state/bayes.enc
+Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/run/elektrine/mta-state/mx-tls.enc
 EnvironmentFile=/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 ExecStart=/usr/local/bin/mta-inbound
