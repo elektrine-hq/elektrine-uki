@@ -515,9 +515,12 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "RuntimeDirectory=elektrine-edge",
             "RuntimeDirectoryPreserve=yes",
             "LimitNOFILE=65536",
-            "ConditionPathExists=/run/elektrine-edge/certs/platform-tls.caddy",
+            "uki-seal sync-edge-platform-tls",
+            "uki-seal export-acme-leaf --src",
+            "control-plane-pubkey.ed25519",
             "Environment=EDGE_SNI_LISTEN_ADDR=[::]:443",
-            "protocols h1 h2",
+            "protocols h1 h2 h3",
+            "encode zstd br gzip",
             "Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443",
             "Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64",
             "Environment=EDGE_PRODUCTION=1",
@@ -546,6 +549,16 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "elektrine-maid-agent.service.d/condition.conf\" <<'EOF'",
             build_src,
             msg="elektrine-maid-agent condition.conf sorts after 20-node.conf and skips maid-node on node UKIs",
+        )
+        self.assertNotIn(
+            "import /run/elektrine-edge/certs/platform-tls",
+            build_src,
+            msg="caddy must never import Caddyfile snippets authored by unprivileged elektrine-edge",
+        )
+        self.assertNotIn(
+            "install -d -m 0750 /run/elektrine-edge/certs",
+            build_src,
+            msg="root must never write directly into elektrine-owned /run/elektrine-edge/certs",
         )
 
         self.assertIn("raw-unseal", mount_sh)

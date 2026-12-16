@@ -540,7 +540,7 @@ resolve_role_units() {
   if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
     units+=(elektrine-edge.service)
     if [[ "$has_edge" -eq 1 ]]; then
-      units+=(elektrine-edge-export-ech.timer elektrine-edge-caddy-reload.path elektrine-edge-ingress.service)
+      units+=(elektrine-edge-export-ech.timer elektrine-edge-ingress.service)
     fi
   fi
 
@@ -1850,7 +1850,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   handle @monarch_denied {
     respond 403
   }
-  @kt_paths path /add-checkpoint /pubkey /attestation
+  @kt_paths path /add-checkpoint /pubkey /attestation /dns-witness
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
@@ -1872,7 +1872,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
-  @kt_paths path /add-checkpoint /pubkey /attestation
+  @kt_paths path /add-checkpoint /pubkey /attestation /dns-witness
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
@@ -1912,7 +1912,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   handle @monarch_denied {
     respond 403
   }
-  @kt_paths path /add-checkpoint /pubkey /attestation
+  @kt_paths path /add-checkpoint /pubkey /attestation /dns-witness
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
@@ -2008,6 +2008,7 @@ ${dns_issuer_block}    issuer acme {
   }
   @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
   respond @internal_edge 403
+  encode zstd br gzip
   reverse_proxy 127.0.0.1:18082 {
     header_up Host {host}
     header_up X-Forwarded-Proto https
@@ -2051,6 +2052,7 @@ ${dns_issuer_block}    issuer acme {
   }
   @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
   respond @internal_edge 403
+  encode zstd br gzip
   reverse_proxy 127.0.0.1:18082 {
     header_up Host {host}
     header_up X-Forwarded-Proto https
@@ -2059,9 +2061,7 @@ ${dns_issuer_block}    issuer acme {
     header_up -X-Elektrine-Edge-Source
     header_up -X-Elektrine-Edge-Source-Auth
   }
-}
-
-import /run/elektrine-edge/certs/platform-tls*.caddy"
+}"
     _write_atomic "${edge_caddy_dir}/node-edge.caddy" 0640 "$edge_caddy_snippet"
     chown 0:10001 "${edge_caddy_dir}/node-edge.caddy" 2>/dev/null || true
   else

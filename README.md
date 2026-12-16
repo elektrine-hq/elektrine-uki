@@ -26,9 +26,12 @@ bootstrap.
 
 - **`mx`**: Primary mail relay (`mta-inbound`, `mta-outbound` with built-in
   `mta-filter`), `monarch`, `kt-witness`, `maid-node`, and `uki-seal`.
-- **`edge`**: Edge proxy and OHTTP relay (`elektrine-edge`, Caddy with TLS 1.3
-  ECH and RAM-only DNS-01 ACME, `monarch`, `kt-witness`, `elektrine-dns-mirror`,
-  `uki-seal`).
+- **`edge`**: Edge proxy and OHTTP relay (`elektrine-edge` with TCP/SNI routing,
+  UDP 443 HTTP/3 QUIC forwarding, Authenticated Origin Pulls, origin TLS SPKI
+  pinning, backup origin failover, `cache_epoch` purge, `stale-if-error`, and
+  custom error pages; Caddy with TLS 1.3 ECH, HTTP/3, Zstd/Brotli/Gzip
+  compression, and RAM-only DNS-01 ACME; `monarch`, `kt-witness`,
+  `elektrine-dns-mirror`, `uki-seal`).
 - **`maid`**: Stateless WireGuard exit image (`maid-node`, `uki-seal`,
   WireGuard-only `nftables` rules blocking TCP 22 and 25).
 - **`node`**: Multi-role Compute image (`elektrine-node.efi`). Only enables
@@ -84,11 +87,10 @@ bootstrap.
   signatures and expiry checks on config bundles against the pinned key.
   `edge` UKIs issue their own `elektrine.com` / `*.elektrine.com` certificates
   inside SEV-SNP RAM via DNS-01 (Let's Encrypt primary with ZeroSSL fallback)
-  and seal the Caddy cache to the `caddy-cache` slot using chip+policy+TCB
-  `VCEK` mixed with the operator-attested per-host wrap secret
-  (`EDGE_CADDY_CACHE_WRAP_KEY`, falling back to `EDGE_SITE_TOKEN` or
-  `NODE_API_KEY` on dedicated `node` UKIs) so ACME certificates survive UKI
-  upgrades without re-issuance.
+  and seal the Caddy cache (`caddy-cache` slot) strictly to `GUEST_FIELD_MEASUREMENT`
+  by default (or chip+policy+TCB `VCEK` mixed with a dedicated offline
+  `EDGE_CADDY_CACHE_WRAP_KEY`, never control-plane-shared bearer tokens) so ACME
+  private keys stay hardware-isolated.
 
 ## Trust boundary
 

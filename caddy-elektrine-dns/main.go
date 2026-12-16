@@ -113,21 +113,27 @@ func validateControlPlaneURL(raw string) error {
 	if err != nil {
 		return fmt.Errorf("invalid control_plane_url: %w", err)
 	}
-	host := u.Hostname()
+	if u.User != nil {
+		return fmt.Errorf("control_plane_url must not contain userinfo")
+	}
+	host := strings.ToLower(u.Hostname())
 	if host == "" {
 		return fmt.Errorf("control_plane_url missing host")
 	}
 	if u.Scheme == "https" {
-		return nil
+		switch host {
+		case "elektrine.com", "api.elektrine.com", "origin.elektrine.com":
+			return nil
+		}
 	}
-	if u.Scheme == "http" {
+	if u.Scheme == "http" || u.Scheme == "https" {
 		if ip := net.ParseIP(host); ip != nil {
 			if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
 				return nil
 			}
 		}
 	}
-	return fmt.Errorf("disallowed control_plane_url scheme/host: %s", u.Scheme)
+	return fmt.Errorf("disallowed control_plane_url scheme/host: %s://%s", u.Scheme, host)
 }
 
 func (p *ElektrineDNSProvider) callACME(ctx context.Context, method, fqdn, value string) error {

@@ -203,12 +203,14 @@ fi
 install -m 0755 "${REPO_SRC}/deploy/infra/templates/mx-firewall.sh" "${ROOTFS}/usr/local/sbin/elektrine-firewall"
 
 SIGNED_BOOTSTRAP_ENFORCED="false"
+install -d -m 0755 "${ROOTFS}/etc/elektrine"
 if [[ -n "$UKI_BOOTSTRAP_PUBKEY" ]]; then
-  install -d -m 0755 "${ROOTFS}/etc/elektrine"
   printf '%s\n' "$UKI_BOOTSTRAP_PUBKEY" > "${ROOTFS}/etc/elektrine/uki-bootstrap-pubkey.ed25519"
   chmod 0444 "${ROOTFS}/etc/elektrine/uki-bootstrap-pubkey.ed25519"
   SIGNED_BOOTSTRAP_ENFORCED="true"
 fi
+printf '%s\n' "$UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX" > "${ROOTFS}/etc/elektrine/control-plane-pubkey.ed25519"
+chmod 0444 "${ROOTFS}/etc/elektrine/control-plane-pubkey.ed25519"
 
 cat > "${ROOTFS}/etc/elektrine-uki-native" <<EOF
 profile=${PROFILE}
@@ -679,6 +681,7 @@ cat > "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/10-condition.
 ConditionPathExists=/etc/elektrine-maid-agent.env
 After=elektrine-uki-mount-data.service elektrine-nts-sync.service
 Requires=elektrine-nts-sync.service
+Requires=elektrine-uki-mount-data.service
 
 [Service]
 Environment=RAM_ONLY=true
@@ -770,6 +773,11 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+DevicePolicy=closed
+DeviceAllow=/dev/sev-guest rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/zero r
 InaccessiblePaths=-/.uki -/opt/elektrine-monarch -/opt/elektrine/certs -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/run/elektrine/tls -/run/elektrine/mx-tls -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 
 [Install]
@@ -819,6 +827,11 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+DevicePolicy=closed
+DeviceAllow=/dev/sev-guest rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/zero r
 InaccessiblePaths=-/.uki -/opt/elektrine-monarch -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 
 [Install]
@@ -907,6 +920,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
 DeviceAllow=/dev/null rw
@@ -1038,7 +1052,7 @@ EOF
   }
   auto_https disable_redirects
   servers {
-    protocols h1 h2
+    protocols h1 h2 h3
     max_header_size 256KiB
     timeouts {
       read_header 5s
@@ -1092,6 +1106,7 @@ https://:18443 {
   }
   @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
   respond @internal_edge 403
+  encode zstd br gzip
   reverse_proxy 127.0.0.1:18082 {
     header_up Host {host}
     header_up X-Forwarded-Proto https
@@ -1102,10 +1117,7 @@ https://:18443 {
   }
 }
 
-# Dynamically populated in RAM by elektrine-edge (/run/elektrine-edge/certs/platform-tls.caddy)
-# to serve elektrine.com & *.elektrine.com with RAM-only ACME DNS-01 certificates.
-import /run/elektrine-edge/certs/platform-tls*.caddy
-# Optional per-role dedicated node TLS endpoints (e.g. :8443 for mta_relay / kt_witness).
+# Root-rendered platform TLS and per-role Caddy snippets (never imported from unprivileged dirs).
 import /run/elektrine/caddy/*.caddy
 EOF
   else
@@ -1124,7 +1136,7 @@ EOF
   }
   auto_https disable_redirects
   servers {
-    protocols h1 h2
+    protocols h1 h2 h3
     max_header_size 256KiB
     timeouts {
       read_header 5s
@@ -1228,6 +1240,7 @@ Description=Elektrine Confidential Edge Ingress Tunnel
 ConditionPathExists=/etc/elektrine-edge/ingress.env
 After=network-online.target elektrine-uki-mount-data.service
 Wants=network-online.target
+Requires=elektrine-uki-mount-data.service
 
 [Service]
 Type=oneshot
@@ -1325,6 +1338,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
 DeviceAllow=/dev/null rw
@@ -1372,19 +1386,37 @@ StandardOutput=journal
 StandardError=journal
 EOF
   chmod 0644 "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf"
+  if [[ "$PROFILE" == "edge" ]]; then
+    cat > "${ROOTFS}/etc/systemd/system/caddy.service.d/20-edge-platform-tls.conf" <<'EOF'
+[Service]
+ExecStartPre=+/usr/local/bin/uki-seal sync-edge-platform-tls --cert-dir /run/elektrine-edge/certs --env-file /etc/elektrine-edge/env --out-dir /run/elektrine/caddy
+EOF
+    chmod 0644 "${ROOTFS}/etc/systemd/system/caddy.service.d/20-edge-platform-tls.conf"
+  fi
 
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.path" <<'EOF'
 [Unit]
-Description=Watch synced platform wildcard cert snippet for Caddy reload
+Description=Watch synced platform wildcard cert artifacts for root-validated Caddy reload
 After=systemd-tmpfiles-setup.service
 Before=elektrine-edge.service
 
 [Path]
+PathChanged=/run/elektrine-edge/certs/platform-enclave.fullchain.pem
 PathChanged=/run/elektrine-edge/certs/platform-tls.caddy
 
 [Install]
 WantedBy=multi-user.target
 EOF
+
+  cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-sync-platform-tls" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out="$(/usr/local/bin/uki-seal sync-edge-platform-tls --cert-dir /run/elektrine-edge/certs --env-file /etc/elektrine-edge/env --out-dir /run/elektrine/caddy)"
+if [[ "$out" == "changed=true" ]]; then
+  /bin/systemctl restart caddy.service
+fi
+EOF
+  chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-sync-platform-tls"
 
   cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-export-ech" <<'EOF'
 #!/usr/bin/env bash
@@ -1417,12 +1449,14 @@ EOF
 
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.service" <<'EOF'
 [Unit]
-Description=Restart Caddy after platform wildcard cert update
-ConditionPathExists=/run/elektrine-edge/certs/platform-tls.caddy
+Description=Render root-validated platform TLS Caddy snippet and restart Caddy
+ConditionPathExists=/etc/elektrine-edge/env
 
 [Service]
 Type=oneshot
-ExecStart=/bin/systemctl restart caddy.service
+ProtectSystem=strict
+ReadWritePaths=/run/elektrine/caddy /run/elektrine-edge
+ExecStart=/usr/local/sbin/elektrine-edge-sync-platform-tls
 ExecStartPost=-/usr/local/sbin/elektrine-edge-export-ech
 EOF
 
@@ -1473,12 +1507,10 @@ if [[ -z "$acme_leaf_src" ]]; then
   acme_leaf_src="$(find "${stage_dir}/run/caddy/certificates" -type f -name 'wildcard_.elektrine.com.crt' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk 'NR==1{print $2}' || true)"
 fi
 if [[ -n "$acme_leaf_src" && -f "$acme_leaf_src" && ! -L "$acme_leaf_src" ]]; then
-  install -d -m 0750 /run/elektrine-edge/certs
-  install -m 0644 "$acme_leaf_src" /run/elektrine-edge/certs/acme-leaf.crt.tmp
-  mv -f /run/elektrine-edge/certs/acme-leaf.crt.tmp /run/elektrine-edge/certs/acme-leaf.crt
+  /usr/local/bin/uki-seal export-acme-leaf --src "$acme_leaf_src" --out-dir /run/elektrine/edge-acme
 fi
 
-stamp="/run/elektrine-edge-caddy-cache.sha256"
+stamp="/run/elektrine/edge-caddy-cache.sha256"
 if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
   exit 0
 fi
@@ -1502,6 +1534,8 @@ Requires=elektrine-uki-mount-data.service
 
 [Service]
 Type=oneshot
+ProtectSystem=strict
+ReadWritePaths=/run/elektrine /dev
 PrivateTmp=true
 LimitCORE=0
 ExecStart=/usr/local/sbin/elektrine-edge-seal-caddy-cache
@@ -1602,6 +1636,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
 DeviceAllow=/dev/null rw
@@ -1801,6 +1836,11 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+DevicePolicy=closed
+DeviceAllow=/dev/sev-guest rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/zero r
 InaccessiblePaths=-/.uki -/opt/elektrine-monarch -/opt/elektrine/certs -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/run/caddy -/run/caddy-control -/run/elektrine/tls -/run/elektrine/mx-tls -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/run/elektrine/caddy-acme.env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 
 [Install]
@@ -1844,6 +1884,11 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+DevicePolicy=closed
+DeviceAllow=/dev/sev-guest rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/zero r
 InaccessiblePaths=-/.uki -/opt/elektrine-monarch -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/run/caddy -/run/caddy-control -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/run/elektrine/caddy-acme.env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 
 [Install]
@@ -1871,6 +1916,7 @@ ConditionPathExists=
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
 After=elektrine-uki-mount-data.service elektrine-nts-sync.service
 Requires=elektrine-nts-sync.service
+Requires=elektrine-uki-mount-data.service
 
 [Service]
 EnvironmentFile=
@@ -1939,6 +1985,9 @@ LockPersonality=true
 [Install]
 WantedBy=multi-user.target
 EOF
+    if [[ "$UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX" != "c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a" ]]; then
+      sed -i "s|DNS_MIRROR_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a|DNS_MIRROR_ED25519_PUBKEY_HEX=${UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX}|g" "${ROOTFS}/etc/systemd/system/elektrine-dns-mirror.service"
+    fi
 
     cat > "${ROOTFS}/etc/systemd/system/elektrine-arblarg-node.service" <<'EOF'
 [Unit]
@@ -2300,26 +2349,51 @@ file_count="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^file_count=/){sub(/^file_count=
 digest="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^sha256=/){sub(/^sha256=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
 [[ "${file_count:-0}" -gt 0 && -n "$digest" ]] || exit 0
 
-stamp="/run/elektrine-node-apps-state.sha256"
+stamp="/run/elektrine/node-apps-state.sha256"
 if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
   exit 0
 fi
 
 /usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain node-apps-state --src-dir "$stage_dir" --seq-file /run/elektrine/node-apps-state.seq
-printf '%s\n' "$digest" > "$stamp"
 
-# Immediately commit the monotonic (seq, state_sha256) floor to Elektrine so a
-# hostile host cannot replay the previous NVMe snapshot on the next reboot.
+# Commit the monotonic (seq, state_sha256) floor to Elektrine before advancing
+# $stamp so dropped floor commits retry on the next tick instead of silently
+# widening a rollback window.
+floor_committed=0
 if [[ -r /run/elektrine/node-apps-state.seq && -r /run/elektrine/node.env && ! -L /run/elektrine/node.env ]]; then
   new_seq="$(tr -dc '0-9' < /run/elektrine/node-apps-state.seq 2>/dev/null || true)"
-  node_pub_id="$(awk -F= '$1=="NODE_PUBLIC_ID"{print substr($0,index($0,"=")+1); exit}' /run/elektrine/node.env 2>/dev/null || true)"
-  node_api_key="$(awk -F= '$1=="NODE_API_KEY"{print substr($0,index($0,"=")+1); exit}' /run/elektrine/node.env 2>/dev/null || true)"
-  api_base="$(awk -F= '$1=="ELEKTRINE_API_BASE_URL"{print substr($0,index($0,"=")+1); exit}' /run/elektrine/node.env 2>/dev/null || true)"
-  if [[ -n "$new_seq" && -n "$node_pub_id" && -n "$node_api_key" && -n "$api_base" ]]; then
-    printf '{"seq":%s,"state_sha256":"%s"}' "$new_seq" "$digest" \
-      | NODE_HTTP_BEARER_TOKEN="$node_api_key" /usr/local/bin/uki-seal node-http-post "${api_base%/}/api/compute/${node_pub_id}/state-floor" 10 >/dev/null 2>&1 || true
+  read_env_val() {
+    local k="$1" v=""
+    v="$(awk -F= -v key="$k" '$1==key{print substr($0,index($0,"=")+1); exit}' /run/elektrine/node.env 2>/dev/null || true)"
+    v="${v%$'\r'}"
+    v="${v#\"}"
+    v="${v%\"}"
+    v="${v#\'}"
+    v="${v%\'}"
+    printf '%s' "$v"
+  }
+  node_pub_id="$(read_env_val NODE_PUBLIC_ID)"
+  node_api_key="$(read_env_val NODE_API_KEY)"
+  api_base="$(read_env_val ELEKTRINE_API_BASE_URL)"
+  if [[ -z "$api_base" ]]; then
+    api_base="https://elektrine.com"
+  fi
+  if [[ -n "$new_seq" && -n "$node_pub_id" && -n "$node_api_key" ]]; then
+    for attempt in 1 2 3; do
+      if printf '{"seq":%s,"state_sha256":"%s"}' "$new_seq" "$digest" \
+        | NODE_HTTP_BEARER_TOKEN="$node_api_key" /usr/local/bin/uki-seal node-http-post "${api_base%/}/api/compute/${node_pub_id}/state-floor" 10 >/dev/null 2>&1; then
+        floor_committed=1
+        break
+      fi
+      sleep 2
+    done
+    if [[ "$floor_committed" -ne 1 ]]; then
+      echo "elektrine-seal-node-apps-state: WARN failed to commit monotonic state-floor seq=${new_seq}; will retry" >&2
+      exit 1
+    fi
   fi
 fi
+printf '%s\n' "$digest" > "$stamp"
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-seal-node-apps-state"
 

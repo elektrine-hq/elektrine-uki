@@ -452,8 +452,13 @@ install_secrets_from_root() {
 
   if [[ -d "${secret_root}/etc/systemd/network" && ! -L "${secret_root}/etc/systemd/network" ]]; then
     shopt -s nullglob
+    local -a auth_net_units=("${secret_root}/etc/systemd/network"/10-elektrine-disk-*.network)
+    if [[ "${#auth_net_units[@]}" -gt 0 ]]; then
+      # Replace any unauthenticated ELKMTA01 network units once authenticated vault units exist.
+      rm -f "${SYSTEMD_NET_OUT_DIR}"/10-elektrine-disk-*.network 2>/dev/null || true
+    fi
     local net_src net_base
-    for net_src in "${secret_root}/etc/systemd/network"/10-elektrine-disk-*.network; do
+    for net_src in "${auth_net_units[@]}"; do
       [[ -f "$net_src" && ! -L "$net_src" ]] || continue
       net_base="$(basename "$net_src")"
       [[ "$net_base" =~ ^10-elektrine-disk-[A-Za-z0-9._-]+\.network$ ]] || continue
@@ -481,8 +486,10 @@ resolve_bootstrap_node_id() {
     raw="$(printf '%s' "$UKI_BOOTSTRAP_NODE_ID" | tr -d '[:space:]')"
   fi
   if [[ -z "$raw" && -r "${UKI_CMDLINE_FILE:-/proc/cmdline}" ]]; then
+    local -a cmd_tokens=()
     local tok=""
-    for tok in $(cat "${UKI_CMDLINE_FILE:-/proc/cmdline}" 2>/dev/null || true); do
+    IFS=' ' read -r -a cmd_tokens < "${UKI_CMDLINE_FILE:-/proc/cmdline}" || true
+    for tok in "${cmd_tokens[@]}"; do
       case "$tok" in
         elektrine.node_id=*)
           raw="${tok#elektrine.node_id=}"
@@ -783,8 +790,10 @@ resolve_cmdline_min_seqs() {
   local cmdline_file="${UKI_CMDLINE_FILE:-/proc/cmdline}"
   [[ -r "$cmdline_file" ]] || return 0
 
+  local -a cmd_tokens=()
   local tok="" val=""
-  for tok in $(cat "$cmdline_file" 2>/dev/null || true); do
+  IFS=' ' read -r -a cmd_tokens < "$cmdline_file" || true
+  for tok in "${cmd_tokens[@]}"; do
     case "$tok" in
       elektrine.node_apps_min_seq=*)
         val="${tok#elektrine.node_apps_min_seq=}"
@@ -1029,15 +1038,27 @@ load_from_raw_vault_device() {
   fi
 
   if ! restore_raw_state_slots "$status_file"; then
-    # Fail closed: scrub already-installed runtime env files so downstream
-    # daemons cannot start with wiped state after a state-slot rollback rejection.
+    # Fail closed: scrub ALL already-installed runtime env, certs, DKIM, and WG
+    # files so no downstream daemon can start with unsealed secrets after a
+    # state-slot rollback rejection.
     local ram_root="${ELEKTRINE_RAM_ROOT:-}"
     rm -f \
       "${ram_root}/etc/elektrine-kt-witness.env" \
+      "${ram_root}/etc/elektrine-maid-agent.env" \
+      "${ram_root}/etc/elektrine-maid-credentials.env" \
       "${ram_root}/opt/elektrine-mta/mta.env" \
       "${ram_root}/opt/elektrine-monarch/monarch.env" \
       "${ram_root}/etc/elektrine-edge/env" \
-      "${ram_root}/run/elektrine/node.env" 2>/dev/null || true
+      "${ram_root}/etc/elektrine-edge/ingress.env" \
+      "${ram_root}/run/elektrine/caddy-acme.env" \
+      "${ram_root}/run/elektrine/node.env" \
+      "${SYSTEMD_NET_OUT_DIR}"/20-elektrine-wg-mesh.* 2>/dev/null || true
+    rm -rf \
+      "${ram_root}/opt/elektrine/certs" \
+      "${ram_root}/run/elektrine/mx-tls" \
+      "${ram_root}/var/lib/elektrine/dkim" \
+      "${ram_root}/etc/elektrine/legacy-dkim" \
+      "${WG_KEY_OUT_DIR}" 2>/dev/null || true
     return 1
   fi
 }
