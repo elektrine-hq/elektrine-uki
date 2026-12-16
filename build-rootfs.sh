@@ -1465,7 +1465,12 @@ digest="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^sha256=/){sub(/^sha256=/,"",$i); pr
 # Export ONLY the public ACME leaf certificate (never any .key file) so
 # unprivileged elektrine-edge can bind its in-RAM TLS SPKI into SEV-SNP
 # REPORT_DATA v3 without accessing Caddy's private keys.
-acme_leaf_src="$(find "${stage_dir}/run/caddy/certificates" -type f \( -name 'wildcard_.elektrine.com.crt' -o -name 'elektrine.com.crt' \) 2>/dev/null | head -n 1 || true)"
+# Prefer the exact apex cert (elektrine.com.crt, newest mtime) over a wildcard
+# cert because Caddy serves the exact-match cert for SNI=elektrine.com.
+acme_leaf_src="$(find "${stage_dir}/run/caddy/certificates" -type f -name 'elektrine.com.crt' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk 'NR==1{print $2}' || true)"
+if [[ -z "$acme_leaf_src" ]]; then
+  acme_leaf_src="$(find "${stage_dir}/run/caddy/certificates" -type f -name 'wildcard_.elektrine.com.crt' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk 'NR==1{print $2}' || true)"
+fi
 if [[ -n "$acme_leaf_src" && -f "$acme_leaf_src" && ! -L "$acme_leaf_src" ]]; then
   install -d -m 0750 /run/elektrine-edge/certs
   install -m 0644 "$acme_leaf_src" /run/elektrine-edge/certs/acme-leaf.crt.tmp
