@@ -1106,6 +1106,10 @@ https://:18443 {
   }
   @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
   respond @internal_edge 403
+  header {
+    Alt-Svc `h3=":443"; ma=86400`
+    defer
+  }
   encode zstd gzip
   reverse_proxy 127.0.0.1:18082 {
     header_up Host {host}

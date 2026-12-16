@@ -1987,6 +1987,10 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
     chmod 0750 "$edge_caddy_dir"
     chown 0:10001 "$edge_caddy_dir" 2>/dev/null || true
     local node_host_block=""
+    local alt_svc_block='  header {
+    Alt-Svc `h3=":443"; ma=86400`
+    defer
+  }'
     # When node apps (arblarg_node/social_pds/ap_relay) are also enabled, node-apps.caddy
     # owns the NODE_HOSTNAME site block (and forwards /ohttp + /_edge/* to 127.0.0.1:18082)
     # so Caddy never fails startup with a duplicate site address definition.
@@ -2008,6 +2012,7 @@ ${dns_issuer_block}    issuer acme {
   }
   @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
   respond @internal_edge 403
+${alt_svc_block}
   encode zstd gzip
   reverse_proxy 127.0.0.1:18082 {
     header_up Host {host}
@@ -2052,6 +2057,7 @@ ${dns_issuer_block}    issuer acme {
   }
   @internal_edge path /_edge/tls/allow /_edge/tls/allow/*
   respond @internal_edge 403
+${alt_svc_block}
   encode zstd gzip
   reverse_proxy 127.0.0.1:18082 {
     header_up Host {host}
@@ -2077,9 +2083,15 @@ ${dns_issuer_block}    issuer acme {
     local listen_suffix=""
     local bind_line=""
     local tls_block=""
+    local apps_alt_svc_block=""
     if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
       listen_suffix=":18443"
       bind_line="  bind 127.0.0.1"
+      apps_alt_svc_block='
+  header {
+    Alt-Svc `h3=":443"; ma=86400`
+    defer
+  }'
       tls_block="  tls {
 ${dns_issuer_block}    issuer acme {
       disable_tlsalpn_challenge
@@ -2168,7 +2180,7 @@ ${bind_line}
 ${tls_block}
   log {
     output discard
-  }${routes}
+  }${apps_alt_svc_block}${routes}
   handle {
     reverse_proxy ${default_upstream}
   }

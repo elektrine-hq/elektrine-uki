@@ -520,6 +520,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "control-plane-pubkey.ed25519",
             "Environment=EDGE_SNI_LISTEN_ADDR=[::]:443",
             "protocols h1 h2 h3",
+            'Alt-Svc `h3=":443"; ma=86400`',
             "encode zstd gzip",
             "Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443",
             "Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64",
