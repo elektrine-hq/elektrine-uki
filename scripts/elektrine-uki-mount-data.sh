@@ -450,6 +450,20 @@ install_secrets_from_root() {
 
   copy_regular_tree "${secret_root}/var/lib/kt-witness" "${ram_root}/var/lib/kt-witness" "0600" "$owner_mta" "0750"
 
+  if [[ -d "${secret_root}/etc/systemd/network" && ! -L "${secret_root}/etc/systemd/network" ]]; then
+    shopt -s nullglob
+    local net_src net_base
+    for net_src in "${secret_root}/etc/systemd/network"/10-elektrine-disk-*.network; do
+      [[ -f "$net_src" && ! -L "$net_src" ]] || continue
+      net_base="$(basename "$net_src")"
+      [[ "$net_base" =~ ^10-elektrine-disk-[A-Za-z0-9._-]+\.network$ ]] || continue
+      install -d -m 0755 "$SYSTEMD_NET_OUT_DIR"
+      cp "$net_src" "${SYSTEMD_NET_OUT_DIR}/${net_base}"
+      chmod 0644 "${SYSTEMD_NET_OUT_DIR}/${net_base}"
+    done
+    shopt -u nullglob
+  fi
+
   if [[ -f "${secret_root}/etc/wireguard/wg-mesh.conf" && ! -L "${secret_root}/etc/wireguard/wg-mesh.conf" ]]; then
     if [[ -x "$WG_IMPORT_BIN" ]] && "$WG_IMPORT_BIN" "${secret_root}/etc/wireguard/wg-mesh.conf" "$SYSTEMD_NET_OUT_DIR" "$WG_KEY_OUT_DIR"; then
       printf 'wg_mesh=configured\n' >> "$status_file"
@@ -687,6 +701,38 @@ run_ram_only_attested_bootstrap() {
   rm -f "$ram_vault" || true
 
   install_secrets_from_root "$UNSEAL_DIR" "$status_file"
+
+  if [[ -r "$cmdline_file" ]] && grep -qE '(^|[[:space:]])elektrine\.init_raw_vault=1([[:space:]]|$)' "$cmdline_file" 2>/dev/null; then
+    local init_dev="" cand=""
+    for cand in /dev/vda /dev/sda /dev/nvme0n1; do
+      if [[ -b "$cand" ]]; then
+        init_dev="$cand"
+        break
+      fi
+    done
+    if [[ -n "$init_dev" ]]; then
+      echo "elektrine-uki-mount-data: initializing ELKRAW01 raw vault on ${init_dev}"
+      if "$UKI_SEAL_BIN" raw-init --device "$init_dev" --force >/dev/null 2>&1 \
+        && "$UKI_SEAL_BIN" raw-seal --device "$init_dev" --domain secrets --src-dir "$UNSEAL_DIR" >/dev/null 2>&1; then
+        local canonical_id=""
+        canonical_id="$(extract_canonical_node_id_from_dir "$UNSEAL_DIR")"
+        if [[ -n "$canonical_id" ]]; then
+          "$UKI_SEAL_BIN" raw-meta-set --device "$init_dev" --node-id "$canonical_id" --network-dir "$SYSTEMD_NET_OUT_DIR" >/dev/null 2>&1 || true
+        else
+          "$UKI_SEAL_BIN" raw-meta-set --device "$init_dev" --network-dir "$SYSTEMD_NET_OUT_DIR" >/dev/null 2>&1 || true
+        fi
+        RAW_VAULT_DEV="$init_dev"
+        printf 'raw_vault_dev=%s\n' "$init_dev" >> "$status_file"
+        printf 'secrets_vault=sealed-raw-initialized (sev-snp-vcek-policy-measurement)\n' >> "$status_file"
+        rm -rf "$UNSEAL_DIR" || true
+        UNSEAL_DIR=""
+        return 0
+      else
+        echo "elektrine-uki-mount-data: WARN failed to initialize ELKRAW01 on ${init_dev}; continuing RAM-only" >&2
+      fi
+    fi
+  fi
+
   rm -rf "$UNSEAL_DIR" || true
   UNSEAL_DIR=""
   printf 'secrets_vault=attested-ram-bootstrapped-ephemeral (zero-disk)\n' >> "$status_file"
