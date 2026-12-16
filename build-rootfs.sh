@@ -796,6 +796,9 @@ Environment=ELEKTRINE_TLS_KEY=/run/elektrine/mx-tls/privkey.pem
 Environment=ELEKTRINE_FILTER_MODE=builtin
 Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_KT_VERIFY_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
+Environment=ELEKTRINE_INBOUND_CONTROL_LISTEN=0.0.0.0:18085
+Environment=ELEKTRINE_BAYES_STATE_PATH=/var/lib/elektrine/mta-state/bayes.enc
+Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/var/lib/elektrine/mta-state/mx-tls.enc
 EnvironmentFile=/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 ExecStart=/usr/local/bin/mta-inbound
@@ -807,6 +810,7 @@ LimitCORE=0
 MemoryMax=512M
 NoNewPrivileges=true
 ProtectSystem=strict
+ReadWritePaths=-/var/lib/elektrine/mta-state -/run/elektrine/mta-state
 PrivateTmp=true
 ProtectHome=true
 ProtectControlGroups=true
