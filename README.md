@@ -29,9 +29,9 @@ bootstrap.
 - **`edge`**: Edge proxy and OHTTP relay (`elektrine-edge` with TCP/SNI routing,
   UDP 443 HTTP/3 QUIC forwarding, Authenticated Origin Pulls, origin TLS SPKI
   pinning, backup origin failover, `cache_epoch` purge, `stale-if-error`, and
-  custom error pages; Caddy with TLS 1.3 ECH, HTTP/3, Zstd/Brotli/Gzip
-  compression, and RAM-only DNS-01 ACME; `monarch`, `kt-witness`,
-  `elektrine-dns-mirror`, `uki-seal`).
+  custom error pages; Caddy with TLS 1.3 ECH, HTTP/3, Zstd/Gzip compression,
+  and RAM-only DNS-01 ACME; `monarch`, `kt-witness`, `elektrine-dns-mirror`,
+  `uki-seal`).
 - **`maid`**: Stateless WireGuard exit image (`maid-node`, `uki-seal`,
   WireGuard-only `nftables` rules blocking TCP 22 and 25).
 - **`node`**: Multi-role Compute image (`elektrine-node.efi`). Only enables
