@@ -38,7 +38,10 @@ bootstrap.
   roles matching the hardware-bound `role_mask_digest`
   (`arblarg_node`, `social_pds`, `ap_relay`, `mail_bridge`, `maid_exit`,
   `mta_relay`, `edge_proxy`, `kt_witness`, `ohttp_relay`, `monarch_oracle`,
-  `dns_secondary`, `maid_entry`).
+  `dns_secondary`, `maid_entry`). Builds also publish an Ed25519-signed
+  `latest/node-releases.json` catalog (verified fail-closed by Compute against
+  `deploy/host/elektrine-artifact-signing.pub`) so new releases auto-pin for
+  Dedicated Compute and customers can pick releases or opt into auto-updates.
 
 ## How it works
 
