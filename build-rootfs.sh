@@ -757,6 +757,7 @@ Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 ExecStart=/usr/local/bin/mta-outbound
+ExecStopPost=-+/usr/local/sbin/elektrine-seal-mta-state
 Restart=always
 RestartSec=2
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
@@ -811,6 +812,7 @@ Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/run/elektrine/mta-state/mx-tls.enc
 EnvironmentFile=/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 ExecStart=/usr/local/bin/mta-inbound
+ExecStopPost=-+/usr/local/sbin/elektrine-seal-mta-state
 Restart=always
 RestartSec=2
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
@@ -1824,6 +1826,7 @@ Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 ExecStart=/usr/local/bin/mta-outbound
+ExecStopPost=-+/usr/local/sbin/elektrine-seal-mta-state
 Restart=always
 RestartSec=2
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
@@ -1869,10 +1872,13 @@ Environment=ELEKTRINE_SMTP_LISTEN_V6=[::]:25
 Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
 Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_KT_VERIFY_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
+Environment=ELEKTRINE_BAYES_STATE_PATH=/run/elektrine/mta-state/bayes.enc
+Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/run/elektrine/mta-state/mx-tls.enc
 EnvironmentFile=-/run/elektrine/role-env/mta.env
 EnvironmentFile=-/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 ExecStart=/usr/local/bin/mta-inbound
+ExecStopPost=-+/usr/local/sbin/elektrine-seal-mta-state
 Restart=always
 RestartSec=2
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
@@ -1881,6 +1887,7 @@ LimitCORE=0
 MemoryMax=512M
 NoNewPrivileges=true
 ProtectSystem=strict
+ReadWritePaths=-/run/elektrine/mta-state
 PrivateTmp=true
 ProtectHome=true
 ProtectControlGroups=true
@@ -2140,8 +2147,8 @@ ReadWritePaths=/var/lib/elektrine-node-apps/mail-bridge
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-PrivateDevices=true
 DevicePolicy=closed
+DeviceAllow=/dev/sev-guest rw
 ProtectKernelTunables=true
 ProtectKernelModules=true
 InaccessiblePaths=-/.uki -/opt/elektrine-mta -/opt/elektrine-monarch -/opt/elektrine/certs -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg /var/lib/elektrine-node-apps/arblarg /var/lib/elektrine-node-apps/social-pds -/run/caddy -/run/caddy-control -/run/elektrine/tls -/run/elektrine/mx-tls -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/run/elektrine/caddy-acme.env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
@@ -2312,6 +2319,111 @@ EOF
   if [[ "$PROFILE" == "mx" || "$PROFILE" == "edge" ]]; then
     install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
     ln -sf /etc/systemd/system/elektrine-seal-kt-witness-state.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-seal-kt-witness-state.timer"
+  fi
+fi
+
+if [[ "$PROFILE" == "mx" || "$PROFILE" == "node" ]]; then
+  cat > "${ROOTFS}/usr/local/sbin/elektrine-seal-mta-state" <<'EOF'
+#!/usr/bin/env bash
+# Root-owned helper that hardware-seals MTA runtime state (/run/elektrine/mta-state
+# for bayes.enc + mx-tls.enc, and /var/lib/elektrine/dkim for enclave/synced DKIM keys)
+# into the ELKRAW01 `mta-state` A/B vault via AMD SEV-SNP uki-seal.
+set -euo pipefail
+
+[[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal ]] || exit 0
+
+status_file="/run/elektrine-uki-mount.status"
+raw_vault_dev=""
+if [[ -f "$status_file" ]]; then
+  raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
+fi
+[[ -n "$raw_vault_dev" && -b "$raw_vault_dev" ]] || exit 0
+
+stage_dir="$(mktemp -d /tmp/elektrine-mta-state-stage.XXXXXX)"
+trap 'rm -rf "$stage_dir" || true' EXIT
+
+total_staged=0
+combined_digests=""
+
+if [[ -d /run/elektrine/mta-state && ! -L /run/elektrine/mta-state ]]; then
+  meta="$(/usr/local/bin/uki-seal stage-tree \
+    --src /run/elektrine/mta-state \
+    --dst "${stage_dir}/run/elektrine/mta-state" \
+    --require-uid 10001 \
+    --max-depth 2 \
+    --max-file-bytes 2097152 \
+    --max-total-bytes 3145728 \
+    --max-files 32 2>/dev/null || true)"
+  cnt="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^file_count=/){sub(/^file_count=/,"",$i); print $i; exit}}' <<<"$meta")"
+  dig="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^sha256=/){sub(/^sha256=/,"",$i); print $i; exit}}' <<<"$meta")"
+  if [[ "${cnt:-0}" -gt 0 && -n "$dig" ]]; then
+    total_staged=$((total_staged + cnt))
+    combined_digests="${combined_digests}mta-state:${dig};"
+  fi
+fi
+
+if [[ -d /var/lib/elektrine/dkim && ! -L /var/lib/elektrine/dkim ]]; then
+  meta="$(/usr/local/bin/uki-seal stage-tree \
+    --src /var/lib/elektrine/dkim \
+    --dst "${stage_dir}/var/lib/elektrine/dkim" \
+    --require-uid 10001 \
+    --max-depth 2 \
+    --max-file-bytes 131072 \
+    --max-total-bytes 1048576 \
+    --max-files 256 2>/dev/null || true)"
+  cnt="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^file_count=/){sub(/^file_count=/,"",$i); print $i; exit}}' <<<"$meta")"
+  dig="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^sha256=/){sub(/^sha256=/,"",$i); print $i; exit}}' <<<"$meta")"
+  if [[ "${cnt:-0}" -gt 0 && -n "$dig" ]]; then
+    total_staged=$((total_staged + cnt))
+    combined_digests="${combined_digests}dkim:${dig};"
+  fi
+fi
+
+[[ "$total_staged" -gt 0 && -n "$combined_digests" ]] || exit 0
+
+stamp="/run/elektrine/mta-state.sha256"
+if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$combined_digests" ]]; then
+  exit 0
+fi
+
+/usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain mta-state --src-dir "$stage_dir" --seq-file /run/elektrine/mta-state.seq
+printf '%s\n' "$combined_digests" > "$stamp"
+EOF
+  chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-seal-mta-state"
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-seal-mta-state.service" <<'EOF'
+[Unit]
+Description=Seal MTA runtime state (Bayes, enclave MX TLS, DKIM) with AMD SEV-SNP uki-seal
+After=elektrine-mta-inbound.service elektrine-mta-outbound.service elektrine-uki-mount-data.service
+Requires=elektrine-uki-mount-data.service
+
+[Service]
+Type=oneshot
+PrivateTmp=true
+LimitCORE=0
+ExecStart=/usr/local/sbin/elektrine-seal-mta-state
+EOF
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-seal-mta-state.timer" <<'EOF'
+[Unit]
+Description=Periodically seal MTA runtime state with AMD SEV-SNP uki-seal
+
+[Timer]
+OnBootSec=3m
+OnUnitActiveSec=5m
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  chmod 0644 \
+    "${ROOTFS}/etc/systemd/system/elektrine-seal-mta-state.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-seal-mta-state.timer"
+
+  if [[ "$PROFILE" == "mx" ]]; then
+    install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
+    ln -sf /etc/systemd/system/elektrine-seal-mta-state.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-seal-mta-state.timer"
   fi
 fi
 
@@ -2947,6 +3059,7 @@ for rel in [
     "usr/local/sbin/elektrine-node-bootstrap",
     "usr/local/sbin/elektrine-uki-mount-data",
     "usr/local/sbin/elektrine-seal-kt-witness-state",
+    "usr/local/sbin/elektrine-seal-mta-state",
     "usr/local/sbin/elektrine-cert-sync",
     "usr/local/sbin/elektrine-mx-firewall-sets",
     "usr/local/sbin/elektrine-edge-ingress-tunnel",

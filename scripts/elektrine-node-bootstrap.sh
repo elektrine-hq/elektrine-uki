@@ -424,9 +424,9 @@ EOF
 
   if [[ "$has_bridge" -eq 1 ]]; then
     cat <<'EOF'
-    # mail_bridge: allow personal IMAP (:1143), SMTP (:1025), and CalDAV/CardDAV (:8081)
-    # strictly over the encrypted WireGuard tunnel (never on the public interface).
-    iifname "wg*" tcp dport { 1025, 1143, 8081 } accept
+    # mail_bridge: allow personal IMAP (:1143), SMTP (:1025), Setup UI (:8080), and
+    # CalDAV/CardDAV (:8081) strictly over the encrypted WireGuard tunnel (never public).
+    iifname "wg*" tcp dport { 1025, 1143, 8080, 8081 } accept
 EOF
   fi
 
@@ -526,7 +526,7 @@ resolve_role_units() {
   if [[ "$has_mta" -eq 1 ]]; then
     # Spam, malware, DNSBL, and SPF/DKIM/DMARC filtering run natively in-process
     # inside mta-inbound / mta-outbound via pure-Rust mta-filter (no Rspamd unit).
-    units+=(elektrine-mta-outbound.service elektrine-mta-inbound.service)
+    units+=(elektrine-mta-outbound.service elektrine-mta-inbound.service elektrine-seal-mta-state.timer)
   fi
 
   if [[ "$need_control_tls" -eq 1 ]]; then
@@ -1648,6 +1648,10 @@ SERVER_ID=${MAID_SERVER_ID}"
       maid_body="${maid_body}
 MAID_FLEET_REGISTRATION_KEY=${MAID_FLEET_REGISTRATION_KEY}"
     fi
+    if role_enabled "$NODE_ROLES" "mail_bridge"; then
+      maid_body="${maid_body}
+MAID_WG_ALLOW_TCP_PORTS=1025,1143,8080,8081"
+    fi
     _write_atomic "$maid_env" 0600 "$maid_body"
   fi
 
@@ -1730,11 +1734,13 @@ NODE_HOSTNAME=${NODE_HOSTNAME}"
     local bridge_body
     bridge_body="ELEKTRINE_API_BASE_URL=${ELEKTRINE_API_BASE_URL%/}
 ELEKTRINE_VAULT_PATH=/var/lib/elektrine-node-apps/mail-bridge
+ELEKTRINE_UI_BIND=${wg_ip}:8080
 ELEKTRINE_IMAP_BIND=${wg_ip}:1143
 ELEKTRINE_SMTP_BIND=${wg_ip}:1025
 ELEKTRINE_WEBDAV_BIND=${wg_ip}:8081
 MAIL_BRIDGE_BIND_MODE=${MAIL_BRIDGE_BIND_MODE:-wireguard_only}
 MAIL_BRIDGE_LEASE_URL=${MAIL_BRIDGE_LEASE_URL:-}
+NODE_PUBLIC_ID=${NODE_PUBLIC_ID}
 NODE_API_KEY=${NODE_API_KEY}
 NODE_HOSTNAME=${NODE_HOSTNAME}"
     _write_atomic "$bridge_env" 0600 "$bridge_body"

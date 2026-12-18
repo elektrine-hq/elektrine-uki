@@ -64,14 +64,16 @@ bootstrap.
   derives a sealing key from `/dev/sev-guest` (`VCEK` bound to
   `GUEST_POLICY | MEASUREMENT | TCB_VERSION`), checking `DEBUG == 0`,
   `MIGRATE_MA == 0`, `VMPL == 0`, and minimum TCB floors. Secrets and state
-  (`secrets`, `kt-witness-state`, `caddy-cache`, `node-apps-state`) are stored
-  in A/B double-buffered raw block slots authenticated with AEAD and monotonic
-  sequence numbers (`VAULT_FLAG_SEQ_BOUND`), so the guest kernel never mounts a
-  host `ext4` or `isofs` filesystem.
+  (`secrets`, `kt-witness-state`, `caddy-cache`, `node-apps-state`, `mta-state`)
+  are stored in A/B double-buffered raw block slots authenticated with AEAD and
+  monotonic sequence numbers (`VAULT_FLAG_SEQ_BOUND`), so the guest kernel never
+  mounts a host `ext4` or `isofs` filesystem.
   Host-channel and disk filesystem kernel modules (`ext4`, `isofs`, `fuse`,
   `qemu_fw_cfg`, `virtiofs`, `9p`, etc.) are stripped and blacklisted.
 - **`/dev/sev-guest` isolation**: Daemons that do not attest run with
   `PrivateDevices=true` and `DevicePolicy=closed`. Daemons that do attest
+  (including `mta-inbound`, `mta-outbound`, `maid-node`, `kt-witness`,
+  `elektrine-edge`, and headless `elektrined` for sealed `mail_bridge` leases)
   install an irreversible seccomp filter blocking `SNP_GET_DERIVED_KEY` before
   starting their main loop, so they can request attestation reports without
   accessing sealing keys.

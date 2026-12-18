@@ -244,6 +244,7 @@ assert_contains "$nft_all" "tcp dport 22 counter drop" "all roles still block TC
 units_mta_no_rspamd="$(resolve_role_units "mta_relay" "false")"
 assert_contains "$units_mta_no_rspamd" "elektrine-mta-outbound.service" "mta_relay enables mta-outbound"
 assert_contains "$units_mta_no_rspamd" "elektrine-mta-inbound.service" "mta_relay enables mta-inbound"
+assert_contains "$units_mta_no_rspamd" "elektrine-seal-mta-state.timer" "mta_relay enables sealed mta-state timer"
 assert_contains "$units_mta_no_rspamd" "elektrine-node-control-tls.service" "mta_relay enables isolated control TLS wrapper for :8443"
 assert_not_contains "$units_mta_no_rspamd" "caddy.service" "mta_relay alone does not start public edge caddy.service"
 assert_not_contains "$units_mta_no_rspamd" "elektrine-rspamd.service" "mta_relay with rspamd=false does not start rspamd"
@@ -1454,16 +1455,22 @@ assert_contains "$(cat "${all12_role_dir}/social-pds.env")" "NODE_SEV_SNP_ATTEST
   "social-pds.env exports NODE_SEV_SNP_ATTESTED=1 when sev-guest exists"
 assert_contains "$(cat "${all12_role_dir}/ap-relay.env")" "NODE_SEV_SNP_ATTESTED=1" \
   "ap-relay.env exports NODE_SEV_SNP_ATTESTED=1 when sev-guest exists"
+assert_contains "$(cat "${all12_role_dir}/mail-bridge.env")" "ELEKTRINE_UI_BIND=10.200.0.1:8080" \
+  "mail-bridge.env binds Setup UI to WireGuard IP"
+assert_contains "$(cat "${all12_role_dir}/mail-bridge.env")" "NODE_PUBLIC_ID=" \
+  "mail-bridge.env exports NODE_PUBLIC_ID for attested sealed lease exchange"
 assert_contains "$(cat "${all12_role_dir}/mail-bridge.env")" "ELEKTRINE_IMAP_BIND=10.200.0.1:1143" \
   "mail-bridge.env binds IMAP to WireGuard IP instead of 127.0.0.1"
 assert_contains "$(cat "${all12_role_dir}/mail-bridge.env")" "ELEKTRINE_SMTP_BIND=10.200.0.1:1025" \
   "mail-bridge.env binds SMTP to WireGuard IP"
 assert_contains "$(cat "${all12_role_dir}/mail-bridge.env")" "ELEKTRINE_WEBDAV_BIND=10.200.0.1:8081" \
   "mail-bridge.env binds DAV to WireGuard IP"
+assert_contains "$(cat "${all12_role_dir}/maid.env")" "MAID_WG_ALLOW_TCP_PORTS=1025,1143,8080,8081" \
+  "maid.env allowlists mail_bridge TCP ports in maid-node iptables"
 
 bridge_fw="$(render_nftables_rules "maid_exit,mail_bridge" "eth0")"
-assert_contains "$bridge_fw" 'iifname "wg*" tcp dport { 1025, 1143, 8081 } accept' \
-  "mail_bridge nftables permits IMAP/SMTP/DAV strictly on wg*"
+assert_contains "$bridge_fw" 'iifname "wg*" tcp dport { 1025, 1143, 8080, 8081 } accept' \
+  "mail_bridge nftables permits IMAP/SMTP/Setup UI/DAV strictly on wg*"
 
 bad_wg_env="${TMP_ROOT}/bad_bridge_wg.env"
 cat > "$bad_wg_env" <<EOF

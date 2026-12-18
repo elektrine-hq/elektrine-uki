@@ -284,7 +284,7 @@ sanitize_env_file() {
 # ELEKTRINE_KT_VERIFY_PUBKEY_HEX) are intentionally EXCLUDED from these
 # allowlists because systemd applies EnvironmentFile= AFTER Environment=
 # regardless of line order.
-MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_SEAL_ED25519_SEED_HEX|KT_WITNESS_ALLOW_CIDRS|SMTP_RATE_EXEMPT_CIDRS|ELEKTRINE_MX_ENCLAVE_TLS|ELEKTRINE_STATE_SEAL_KEY_HEX|ELEKTRINE_INBOUND_CONTROL_API_KEY)$'
+MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_SEAL_ED25519_SEED_HEX|KT_WITNESS_ALLOW_CIDRS|SMTP_RATE_EXEMPT_CIDRS|ELEKTRINE_MX_ENCLAVE_TLS|ELEKTRINE_STATE_SEAL_KEY_HEX|ELEKTRINE_INBOUND_CONTROL_API_KEY|STEALTH_COVER_INTERVAL_SECS|STEALTH_COVER_SINK_ADDR|STEALTH_COVER_FROM_ADDR)$'
 MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|ELEKTRINE_HTTP_API_LISTEN)$'
 MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY)$'
 KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_PEER_PUBKEYS|KT_WITNESS_REQUIRE_PEER_FLOOR|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE|KT_WITNESS_ALLOW_CIDRS)$'
@@ -924,6 +924,45 @@ restore_raw_state_slots() {
     slot_rc=1
   fi
   rm -rf "$apps_stage" || true
+
+  # Optional raw-slot MTA runtime state restore (Bayes, enclave MX TLS, runtime DKIM).
+  local mta_stage=""
+  mta_stage="$(mktemp -d "${TMPDIR:-/run}/elektrine-mta-state-unseal.XXXXXX")"
+  chmod 0700 "$mta_stage"
+  local mta_seq_file="${ram_root}/run/elektrine/mta-state.seq"
+  local -a mta_unseal_args=(raw-unseal --device "$RAW_VAULT_DEV" --domain mta-state --dest-dir "$mta_stage" --seq-file "$mta_seq_file")
+  if "$UKI_SEAL_BIN" "${mta_unseal_args[@]}" >/dev/null 2>&1; then
+    local restored_mta=0
+    if [[ -d "${mta_stage}/run/elektrine/mta-state" ]]; then
+      local mta_state_dest="${ram_root}/run/elektrine/mta-state"
+      install -d -m 0750 "$mta_state_dest"
+      cp -a "${mta_stage}/run/elektrine/mta-state/." "${mta_state_dest}/"
+      if [[ -z "$ram_root" ]]; then
+        chown -R 10001:10001 "$mta_state_dest" 2>/dev/null || true
+      fi
+      restored_mta=1
+    fi
+    if [[ -d "${mta_stage}/var/lib/elektrine/dkim" ]]; then
+      local dkim_dest="${ram_root}/var/lib/elektrine/dkim"
+      install -d -m 0750 "$dkim_dest"
+      cp -a "${mta_stage}/var/lib/elektrine/dkim/." "${dkim_dest}/"
+      if [[ -z "$ram_root" ]]; then
+        chown -R 10001:10001 "$dkim_dest" 2>/dev/null || true
+      fi
+      restored_mta=1
+    fi
+    if [[ "$restored_mta" -eq 1 ]]; then
+      printf 'mta_state=unsealed-raw\n' >> "$status_file"
+      if [[ -f "$mta_seq_file" ]]; then
+        local mta_seq=""
+        mta_seq="$(tr -dc '0-9' < "$mta_seq_file" 2>/dev/null || true)"
+        if [[ -n "$mta_seq" ]]; then
+          printf 'mta_state_seq=%s\n' "$mta_seq" >> "$status_file"
+        fi
+      fi
+    fi
+  fi
+  rm -rf "$mta_stage" || true
 
   return "$slot_rc"
 }
