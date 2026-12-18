@@ -718,6 +718,10 @@ assert_contains "$kt_generated" "KT_WITNESS_LOG_PUBKEY=dGVzdHB1YmtleQ==" \
   "configure_role_runtime_env forwards KT_WITNESS_LOG_PUBKEY"
 assert_contains "$kt_generated" "KT_WITNESS_LOGS=elektrine.com/kt/v1|dGVzdHB1YmtleQ==" \
   "configure_role_runtime_env forwards KT_WITNESS_LOGS"
+assert_contains "$mta_generated" "ELEKTRINE_PRIMARY_DOMAIN=full.nodes.elektrine.com" \
+  "configure_role_runtime_env writes ELEKTRINE_PRIMARY_DOMAIN for mta-outbound"
+assert_contains "$mta_generated" "ELEKTRINE_PRIMARY_DOMAINS=full.nodes.elektrine.com" \
+  "configure_role_runtime_env writes ELEKTRINE_PRIMARY_DOMAINS for mta-inbound"
 assert_contains "$mta_generated" "ELEKTRINE_TLS_CERT=${TMP_ROOT}/tls/fullchain.pem" \
   "configure_role_runtime_env provisions ephemeral TLS cert for mta_relay"
 assert_contains "$mta_generated" "ELEKTRINE_TLS_KEY=${TMP_ROOT}/tls/privkey.pem" \
