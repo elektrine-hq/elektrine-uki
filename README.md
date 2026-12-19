@@ -95,7 +95,13 @@ bootstrap.
   and seal the Caddy cache (`caddy-cache` slot) strictly to `GUEST_FIELD_MEASUREMENT`
   by default (or chip+policy+TCB `VCEK` mixed with a dedicated offline
   `EDGE_CADDY_CACHE_WRAP_KEY`, never control-plane-shared bearer tokens) so ACME
-  private keys stay hardware-isolated.
+  private keys stay hardware-isolated. Dedicated `node` UKIs apply the same
+  upgrade-surviving wrap binding to `node-apps-state` via a per-node
+  `NODE_APPS_STATE_WRAP_KEY` (with 16 MiB A/B raw vault slots on NVMe disks
+  >= 161 MiB, keeping 4 MiB compatibility for legacy/small disks), while
+  `secrets`, `kt-witness-state`, and `mta-state` remain strictly
+  measurement-bound. Theme config is passed via `NODE_THEME_B64` (URL-safe
+  base64) alongside the legacy `NODE_THEME_JSON` fallback.
 
 ## Trust boundary
 

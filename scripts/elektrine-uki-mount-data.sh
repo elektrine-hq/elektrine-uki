@@ -286,12 +286,12 @@ sanitize_env_file() {
 # regardless of line order.
 MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_SEAL_ED25519_SEED_HEX|KT_WITNESS_ALLOW_CIDRS|SMTP_RATE_EXEMPT_CIDRS|ELEKTRINE_MX_ENCLAVE_TLS|ELEKTRINE_STATE_SEAL_KEY_HEX|ELEKTRINE_INBOUND_CONTROL_API_KEY|STEALTH_COVER_INTERVAL_SECS|STEALTH_COVER_SINK_ADDR|STEALTH_COVER_FROM_ADDR)$'
 MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|ELEKTRINE_HTTP_API_LISTEN)$'
-MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY)$'
+MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY|MAID_NODE_MODE)$'
 KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_PEER_PUBKEYS|KT_WITNESS_REQUIRE_PEER_FLOOR|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE|KT_WITNESS_ALLOW_CIDRS)$'
 EDGE_ENV_ALLOW_RE='^(EDGE_SITE_ID|EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CADDY_CACHE_WRAP_KEY|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ECH_PUBLIC_NAME|EDGE_PLATFORM_DOMAIN|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS)$'
 CADDY_ACME_ENV_ALLOW_RE='^(EDGE_CONTROL_PLANE_URL|EDGE_SITE_TOKEN|EDGE_ECH_PUBLIC_NAME)$'
 EDGE_INGRESS_ENV_ALLOW_RE='^(INGRESS_GRE_IFACE|INGRESS_LOCAL_PUBLIC_IP|INGRESS_REMOTE_PUBLIC_IP|INGRESS_GRE_MTU|INGRESS_TUNNEL_CIDR|INGRESS_PEER_TUNNEL_IP|INGRESS_LOCAL_TUNNEL_IP)$'
-NODE_ENV_ALLOW_RE='^(NODE_PUBLIC_ID|NODE_HOSTNAME|NODE_ROLES|NODE_RSPAMD_ENABLED|NODE_API_KEY|NODE_WEBHOOK_SECRET|ELEKTRINE_API_BASE_URL|NODE_CONTROL_PLANE_URL|NODE_CONTROL_PLANE_HOST|NODE_ROLE_MASK_DIGEST|NODE_CUSTOM_DOMAIN|NODE_PUBLIC_IFACE|NODE_HEARTBEAT_INTERVAL_SECS|NODE_KT_WITNESS_PUBLIC_KEY|NODE_MONARCH_R255_PUBKEY_HEX|NODE_WG_PUBLIC_KEY|NODE_ONION_ADDRESS|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CADDY_CACHE_WRAP_KEY|EDGE_OHTTP_GATEWAY_URL|MAID_SERVER_ID|MAID_FLEET_REGISTRATION_KEY|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_PEER_PUBKEYS|KT_WITNESS_REQUIRE_PEER_FLOOR|NODE_APP_RETENTION|NODE_THEME_JSON|ARBLARG_DOMAIN|ARBLARG_RETENTION_HOURS|ARBLARG_PERSISTENT_IDENTITY|ARBLARG_VOICE_RELAY|SOCIAL_PDS_DOMAIN|SOCIAL_PDS_HANDLE|SOCIAL_PDS_HANDLE_DOMAIN|SOCIAL_PDS_PROFILE_URL|SOCIAL_PDS_CHAR_LIMIT|AP_RELAY_TOKEN|MAIL_BRIDGE_BIND_MODE|MAIL_BRIDGE_LEASE_URL|MAIL_BRIDGE_WG_IP)$'
+NODE_ENV_ALLOW_RE='^(NODE_PUBLIC_ID|NODE_HOSTNAME|NODE_ROLES|NODE_RSPAMD_ENABLED|NODE_API_KEY|NODE_WEBHOOK_SECRET|ELEKTRINE_API_BASE_URL|NODE_CONTROL_PLANE_URL|NODE_CONTROL_PLANE_HOST|NODE_ROLE_MASK_DIGEST|NODE_CUSTOM_DOMAIN|NODE_PUBLIC_IFACE|NODE_HEARTBEAT_INTERVAL_SECS|NODE_KT_WITNESS_PUBLIC_KEY|NODE_MONARCH_R255_PUBKEY_HEX|NODE_WG_PUBLIC_KEY|NODE_ONION_ADDRESS|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CADDY_CACHE_WRAP_KEY|EDGE_OHTTP_GATEWAY_URL|MAID_SERVER_ID|MAID_FLEET_REGISTRATION_KEY|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_PEER_PUBKEYS|KT_WITNESS_REQUIRE_PEER_FLOOR|NODE_APP_RETENTION|NODE_APPS_STATE_WRAP_KEY|NODE_THEME_JSON|NODE_THEME_B64|ARBLARG_DOMAIN|ARBLARG_RETENTION_HOURS|ARBLARG_PERSISTENT_IDENTITY|ARBLARG_VOICE_RELAY|ARBLARG_BLOCKED_DOMAINS|SOCIAL_PDS_DOMAIN|SOCIAL_PDS_HANDLE|SOCIAL_PDS_HANDLE_DOMAIN|SOCIAL_PDS_PROFILE_URL|SOCIAL_PDS_CHAR_LIMIT|SOCIAL_PDS_BLOCKED_DOMAINS|AP_RELAY_TOKEN|MAIL_BRIDGE_BIND_MODE|MAIL_BRIDGE_LEASE_URL|MAIL_BRIDGE_WG_IP)$'
 
 copy_regular_tree() {
   local src_root="$1"
@@ -619,10 +619,12 @@ NFT
               ;;
             Gateway=*)
               if [[ -n "$gw" && ( -z "$route_dest" || "$route_dest" == "0.0.0.0/0" || "$route_dest" == "::/0" ) ]]; then
+                local ip_fam=()
+                [[ "$gw" == *:* ]] && ip_fam=(-6)
                 if [[ "$onlink" -eq 1 ]]; then
-                  ip route replace default via "$gw" dev "$iface" onlink 2>/dev/null || true
+                  ip "${ip_fam[@]}" route replace default via "$gw" dev "$iface" onlink 2>/dev/null || true
                 else
-                  ip route replace default via "$gw" dev "$iface" 2>/dev/null || true
+                  ip "${ip_fam[@]}" route replace default via "$gw" dev "$iface" 2>/dev/null || true
                 fi
               fi
               gw="${line#Gateway=}"
@@ -633,10 +635,12 @@ NFT
               ;;
             "["*)
               if [[ -n "$gw" && ( -z "$route_dest" || "$route_dest" == "0.0.0.0/0" || "$route_dest" == "::/0" ) ]]; then
+                local ip_fam=()
+                [[ "$gw" == *:* ]] && ip_fam=(-6)
                 if [[ "$onlink" -eq 1 ]]; then
-                  ip route replace default via "$gw" dev "$iface" onlink 2>/dev/null || true
+                  ip "${ip_fam[@]}" route replace default via "$gw" dev "$iface" onlink 2>/dev/null || true
                 else
-                  ip route replace default via "$gw" dev "$iface" 2>/dev/null || true
+                  ip "${ip_fam[@]}" route replace default via "$gw" dev "$iface" 2>/dev/null || true
                 fi
               fi
               gw=""
@@ -646,16 +650,37 @@ NFT
           esac
         done < "$netf"
         if [[ -n "$gw" && ( -z "$route_dest" || "$route_dest" == "0.0.0.0/0" || "$route_dest" == "::/0" ) ]]; then
+          local ip_fam=()
+          [[ "$gw" == *:* ]] && ip_fam=(-6)
           if [[ "$onlink" -eq 1 ]]; then
-            ip route replace default via "$gw" dev "$iface" onlink 2>/dev/null || true
+            ip "${ip_fam[@]}" route replace default via "$gw" dev "$iface" onlink 2>/dev/null || true
           else
-            ip route replace default via "$gw" dev "$iface" 2>/dev/null || true
+            ip "${ip_fam[@]}" route replace default via "$gw" dev "$iface" 2>/dev/null || true
           fi
         fi
       done
       shopt -u nullglob
     fi
   fi
+}
+
+find_raw_vault_init_device() {
+  if [[ -n "${ELEKTRINE_RAW_VAULT_DEV:-}" && ( -b "${ELEKTRINE_RAW_VAULT_DEV}" || ( "${UKI_INIT_RAW_ALLOW_FILE:-0}" == "1" && -f "${ELEKTRINE_RAW_VAULT_DEV}" ) ) ]]; then
+    printf '%s\n' "${ELEKTRINE_RAW_VAULT_DEV}"
+    return 0
+  fi
+  if [[ -b /dev/disk/by-partlabel/elektrine-vault ]]; then
+    readlink -f /dev/disk/by-partlabel/elektrine-vault
+    return 0
+  fi
+  local cand=""
+  for cand in /dev/vdb /dev/sdb /dev/nvme1n1 /dev/vda /dev/sda /dev/nvme0n1; do
+    if [[ -b "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
 }
 
 run_ram_only_attested_bootstrap() {
@@ -710,13 +735,8 @@ run_ram_only_attested_bootstrap() {
   install_secrets_from_root "$UNSEAL_DIR" "$status_file"
 
   if [[ -r "$cmdline_file" ]] && grep -qE '(^|[[:space:]])elektrine\.init_raw_vault=1([[:space:]]|$)' "$cmdline_file" 2>/dev/null; then
-    local init_dev="" cand=""
-    for cand in /dev/vda /dev/sda /dev/nvme0n1; do
-      if [[ -b "$cand" ]]; then
-        init_dev="$cand"
-        break
-      fi
-    done
+    local init_dev=""
+    init_dev="$(find_raw_vault_init_device || true)"
     if [[ -n "$init_dev" ]]; then
       echo "elektrine-uki-mount-data: initializing ELKRAW01 raw vault on ${init_dev}"
       if "$UKI_SEAL_BIN" raw-init --device "$init_dev" --force >/dev/null 2>&1 \
@@ -891,18 +911,32 @@ restore_raw_state_slots() {
   fi
   rm -rf "$kt_stage" || true
 
-  # Optional raw-slot sovereign node apps state restore (arblarg_node / social_pds).
+  # Optional raw-slot sovereign node apps state restore (arblarg_node / social_pds / mail_bridge).
   local apps_stage=""
   apps_stage="$(mktemp -d "${TMPDIR:-/run}/elektrine-node-apps-unseal.XXXXXX")"
   chmod 0700 "$apps_stage"
   local apps_seq_file="${ram_root}/run/elektrine/node-apps-state.seq"
+  local apps_node_env="${ram_root}/run/elektrine/node.env"
   local -a apps_unseal_args=(raw-unseal --device "$RAW_VAULT_DEV" --domain node-apps-state --dest-dir "$apps_stage" --seq-file "$apps_seq_file")
+  if [[ -f "$apps_node_env" && ! -L "$apps_node_env" ]]; then
+    apps_unseal_args+=(--wrap-key-env "$apps_node_env")
+  fi
   local apps_min_seq_enforced=0
   if [[ -n "${UKI_NODE_APPS_MIN_SEQ:-}" && "${UKI_NODE_APPS_MIN_SEQ}" =~ ^[0-9]+$ && "${UKI_NODE_APPS_MIN_SEQ}" -gt 0 ]]; then
     apps_unseal_args+=(--min-seq "${UKI_NODE_APPS_MIN_SEQ}")
     apps_min_seq_enforced=1
   fi
-  if "$UKI_SEAL_BIN" "${apps_unseal_args[@]}" >/dev/null 2>&1 \
+  local defer_node_apps_to_bootstrap=0
+  if [[ "${cmdline_node_bootstrap:-0}" -eq 1 && ! -f "$apps_node_env" ]]; then
+    local apps_binding=""
+    apps_binding="$("$UKI_SEAL_BIN" raw-binding --device "$RAW_VAULT_DEV" --domain node-apps-state 2>/dev/null || true)"
+    if [[ "$apps_binding" == *"binding=vcek-policy-tcb-wrap"* ]]; then
+      defer_node_apps_to_bootstrap=1
+    fi
+  fi
+  if [[ "$defer_node_apps_to_bootstrap" -eq 1 ]]; then
+    printf 'node_apps_state=deferred-awaiting-node-env\n' >> "$status_file"
+  elif "$UKI_SEAL_BIN" "${apps_unseal_args[@]}" >/dev/null 2>&1 \
     && [[ -d "${apps_stage}/var/lib/elektrine-node-apps" ]]; then
     local apps_dest="${ram_root}/var/lib/elektrine-node-apps"
     install -d -m 0750 "$apps_dest"
@@ -1199,8 +1233,35 @@ main() {
     if [[ "$missing_raw_rollback" -eq 1 ]]; then
       secret_rc=1
     elif [[ "$cmdline_node_bootstrap" -eq 1 ]]; then
-      printf 'storage_mode=cmdline-ram-only\n' >> "$status_file"
-      echo "elektrine-uki-mount-data: dedicated node cmdline bootstrap (RAM-only)"
+      local cmdline_raw_inited=0
+      if [[ -r "$cmdline_file" ]] \
+        && grep -qE '(^|[[:space:]])elektrine\.init_raw_vault=1([[:space:]]|$)' "$cmdline_file" 2>/dev/null \
+        && is_sev_guest_present \
+        && [[ -x "$UKI_SEAL_BIN" ]]; then
+        local init_dev=""
+        init_dev="$(find_raw_vault_init_device || true)"
+        if [[ -n "$init_dev" ]]; then
+          echo "elektrine-uki-mount-data: initializing ELKRAW01 raw vault on ${init_dev} for dedicated node"
+          if "$UKI_SEAL_BIN" raw-init --device "$init_dev" --force >/dev/null 2>&1; then
+            local init_node_id=""
+            init_node_id="$(resolve_bootstrap_node_id 2>/dev/null || true)"
+            if [[ -n "$init_node_id" ]]; then
+              "$UKI_SEAL_BIN" raw-meta-set --device "$init_dev" --node-id "$init_node_id" >/dev/null 2>&1 || true
+            fi
+            RAW_VAULT_DEV="$init_dev"
+            printf 'raw_vault_dev=%s\n' "$init_dev" >> "$status_file"
+            printf 'storage_mode=cmdline-ram-only-with-raw-vault\n' >> "$status_file"
+            printf 'raw_vault_initialized=true\n' >> "$status_file"
+            cmdline_raw_inited=1
+          else
+            echo "elektrine-uki-mount-data: WARN failed to initialize ELKRAW01 on ${init_dev}; continuing RAM-only" >&2
+          fi
+        fi
+      fi
+      if [[ "$cmdline_raw_inited" -eq 0 ]]; then
+        printf 'storage_mode=cmdline-ram-only\n' >> "$status_file"
+        echo "elektrine-uki-mount-data: dedicated node cmdline bootstrap (RAM-only)"
+      fi
     elif is_sev_guest_present; then
       printf 'storage_mode=ram-only-no-disk\n' >> "$status_file"
       if ! run_ram_only_attested_bootstrap "$status_file"; then

@@ -428,7 +428,7 @@ net.ipv6.ip_nonlocal_bind = 1
 kernel.kexec_load_disabled = 1
 kernel.sysrq = 0
 EOF
-if [[ "$PROFILE" == "mx" || "$PROFILE" == "node" ]]; then
+if [[ "$PROFILE" == "mx" || "$PROFILE" == "maid" || "$PROFILE" == "node" ]]; then
   # Pre-enable IP forwarding at boot so maid-node keeps ProtectKernelTunables=yes
   # with read-only /proc/sys; nftables forward chain drops all non-VPN traffic.
   cat >> "${ROOTFS}/etc/sysctl.d/92-elektrine-uki.conf" <<'EOF'
@@ -685,7 +685,7 @@ Requires=elektrine-uki-mount-data.service
 
 [Service]
 Environment=RAM_ONLY=true
-Environment=CREDENTIALS_FILE=/run/elektrine-maid/credentials.env
+Environment=CREDENTIALS_FILE=/etc/elektrine-maid-credentials.env
 EOF
 
 ln -sf /etc/systemd/system/elektrine-uki-mount-data.service "${ROOTFS}/etc/systemd/system/sysinit.target.wants/elektrine-uki-mount-data.service"
@@ -726,14 +726,6 @@ d /run/elektrine/mta-state 0750 10001 10001 -
 d /var/lib/elektrine/dkim 0750 10001 10001 -
 d /var/lib/kt-witness 0750 10001 10001 -
 EOF
-  if [[ "$PROFILE" == "node" ]]; then
-    cat >> "${ROOTFS}/etc/tmpfiles.d/elektrine-mta.conf" <<'EOF'
-d /var/lib/elektrine-node-apps 0750 10001 10001 -
-d /var/lib/elektrine-node-apps/arblarg 0750 10001 10001 -
-d /var/lib/elektrine-node-apps/social-pds 0750 10001 10001 -
-d /var/lib/elektrine-node-apps/mail-bridge 0750 10001 10001 -
-EOF
-  fi
   chmod 0644 "${ROOTFS}/etc/tmpfiles.d/elektrine-mta.conf"
 
   cat > "${ROOTFS}/etc/systemd/system/elektrine-mta-outbound.service" <<'EOF'
@@ -1497,7 +1489,7 @@ stage_meta="$(/usr/local/bin/uki-seal stage-tree \
   --require-uid "$caddy_uid" \
   --max-depth 8 \
   --max-file-bytes 4194304 \
-  --max-total-bytes 33554432 \
+  --max-total-bytes 11534336 \
   --max-files 512)" || exit 0
 file_count="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^file_count=/){sub(/^file_count=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
 digest="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^sha256=/){sub(/^sha256=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
@@ -1741,6 +1733,7 @@ d /run/elektrine 0750 0 10001 -
 d /run/elektrine/caddy 0750 0 10001 -
 d /run/elektrine/caddy-control 0750 0 10001 -
 d /run/elektrine/tls 0750 0 10001 -
+d /run/elektrine/mta-state 0750 10001 10001 -
 d /run/caddy 0700 caddy caddy -
 d /run/caddy-control 0700 caddy caddy -
 d /run/elektrine-edge 0750 elektrine elektrine -
@@ -2268,8 +2261,8 @@ stage_meta="$(/usr/local/bin/uki-seal stage-tree \
   --only-file state.json \
   --require-uid 10001 \
   --max-depth 1 \
-  --max-file-bytes 16777216 \
-  --max-total-bytes 16777216 \
+  --max-file-bytes 11534336 \
+  --max-total-bytes 11534336 \
   --max-files 1)" || exit 0
 file_count="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^file_count=/){sub(/^file_count=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
 total_bytes="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^total_bytes=/){sub(/^total_bytes=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
@@ -2459,7 +2452,7 @@ stage_meta="$(/usr/local/bin/uki-seal stage-tree \
   --require-uid 10001 \
   --max-depth 4 \
   --max-file-bytes 4194304 \
-  --max-total-bytes 33554432 \
+  --max-total-bytes 11534336 \
   --max-files 512)" || exit 0
 file_count="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^file_count=/){sub(/^file_count=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
 digest="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^sha256=/){sub(/^sha256=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
@@ -2470,7 +2463,11 @@ if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
   exit 0
 fi
 
-/usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain node-apps-state --src-dir "$stage_dir" --seq-file /run/elektrine/node-apps-state.seq
+seal_args=(raw-seal --device "$raw_vault_dev" --domain node-apps-state --src-dir "$stage_dir" --seq-file /run/elektrine/node-apps-state.seq)
+if [[ -f /run/elektrine/node.env && ! -L /run/elektrine/node.env ]]; then
+  seal_args+=(--wrap-key-env /run/elektrine/node.env)
+fi
+/usr/local/bin/uki-seal "${seal_args[@]}"
 
 # Commit the monotonic (seq, state_sha256) floor to Elektrine before advancing
 # $stamp so dropped floor commits retry on the next tick instead of silently
@@ -2529,7 +2526,7 @@ EOF
   cat > "${ROOTFS}/etc/systemd/system/elektrine-seal-node-apps-shutdown.service" <<'EOF'
 [Unit]
 Description=Final shutdown seal of sovereign node apps state into ELKRAW01
-After=elektrine-uki-mount-data.service elektrine-arblarg-node.service elektrine-social-pds.service
+After=elektrine-uki-mount-data.service elektrine-arblarg-node.service elektrine-social-pds.service elektrine-mail-bridge.service
 Before=shutdown.target reboot.target halt.target
 
 [Service]

@@ -341,7 +341,9 @@ mkdir -p "$apps_caddy_dir" "$apps_env_dir"
 )
 assert_eq "$([[ -f "${apps_caddy_dir}/node-apps.caddy" ]] && echo yes || echo no)" "yes" "arblarg/social/ap_relay writes node-apps.caddy"
 apps_caddy_content="$(cat "${apps_caddy_dir}/node-apps.caddy")"
-assert_contains "$apps_caddy_content" "https://apps01.nodes.elektrine.net, https://guild.example.org" "node-apps.caddy binds both node hostname and custom domain"
+assert_contains "$apps_caddy_content" "https://apps01.nodes.elektrine.net:443, https://guild.example.org:443" "standalone node-apps.caddy binds port 443 for both node hostname and custom domain"
+assert_contains "$apps_caddy_content" ":80 {" "standalone node-apps.caddy adds HTTP->HTTPS redirect listener on port 80"
+assert_contains "$apps_caddy_content" "/posts/* /activities/*" "node-apps.caddy routes ActivityPub post and activity URLs to social_pds"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18410" "node-apps.caddy routes arblarg_node"
 assert_contains "$apps_caddy_content" "path /chat /chat/*" "node-apps.caddy routes /chat to arblarg_node"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18420" "node-apps.caddy routes social_pds"
@@ -1681,6 +1683,83 @@ else
 fi
 assert_contains "$(cat "$floor_status")" "node_apps_state=FLOOR_UNREACHABLE_REJECTED" \
   "enforce_node_apps_state_floor marks FLOOR_UNREACHABLE_REJECTED when offline"
+
+# Regression: mail_bridge enables node-apps sealing units, load_node_env accepts
+# EDGE_CADDY_CACHE_WRAP_KEY + NODE_APPS_STATE_WRAP_KEY + NODE_THEME_B64, and
+# restore_node_apps_state unseals deferred upgrade-wrap vaults using node.env.
+bridge_units="$(resolve_role_units "maid_exit,mail_bridge" "false")"
+assert_contains "$bridge_units" "elektrine-seal-node-apps-state.timer" "mail_bridge enables node-apps periodic sealer"
+assert_contains "$bridge_units" "elektrine-seal-node-apps-shutdown.service" "mail_bridge enables node-apps shutdown sealer"
+
+wrap_env_file="${TMP_ROOT}/wrap_node.env"
+wrap_digest="$(compute_role_mask_digest "arblarg_node,social_pds" "false")"
+cat > "$wrap_env_file" <<EOF
+NODE_PUBLIC_ID=nod_wrap123456
+NODE_HOSTNAME=wrap01.nodes.elektrine.net
+NODE_ROLES=arblarg_node,social_pds
+NODE_RSPAMD_ENABLED=false
+NODE_ROLE_MASK_DIGEST=${wrap_digest}
+NODE_API_KEY=dnk_wrap_secret_0123456789
+ELEKTRINE_API_BASE_URL=https://elektrine.com
+EDGE_CADDY_CACHE_WRAP_KEY=caddy_wrap_secret_0123456789abcdef
+NODE_APPS_STATE_WRAP_KEY=apps_wrap_secret_0123456789abcdef
+NODE_THEME_B64=eyJ0aXRsZSI6IlImRCJ9
+EOF
+chmod 0600 "$wrap_env_file"
+(
+  UKI_SEAL_BIN="/nonexistent"
+  load_node_env "$wrap_env_file"
+  [[ "$EDGE_CADDY_CACHE_WRAP_KEY" == "caddy_wrap_secret_0123456789abcdef" ]]
+  [[ "$NODE_APPS_STATE_WRAP_KEY" == "apps_wrap_secret_0123456789abcdef" ]]
+  [[ "$NODE_THEME_B64" == "eyJ0aXRsZSI6IlImRCJ9" ]]
+)
+assert_eq "$?" "0" "load_node_env accepts EDGE_CADDY_CACHE_WRAP_KEY, NODE_APPS_STATE_WRAP_KEY, and NODE_THEME_B64"
+
+apps_restore_root="${TMP_ROOT}/apps_restore_test"
+mkdir -p "${apps_restore_root}/run" "${apps_restore_root}/apps"
+apps_restore_vault="${apps_restore_root}/raw.img"
+printf 'ELKRAW01' > "$apps_restore_vault"
+apps_restore_status="${apps_restore_root}/mount.status"
+printf 'raw_vault_dev=%s\nnode_apps_state=deferred-awaiting-node-env\n' "$apps_restore_vault" > "$apps_restore_status"
+apps_restore_cmdline="${apps_restore_root}/cmdline"
+printf 'console=ttyS0 elektrine.node_apps_min_seq=7\n' > "$apps_restore_cmdline"
+apps_restore_log="${apps_restore_root}/seal.calls"
+mock_apps_seal="${apps_restore_root}/mock-uki-seal"
+cat > "$mock_apps_seal" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$MOCK_APPS_LOG"
+dst=""
+seqf=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dest-dir) dst="$2"; shift 2 ;;
+    --seq-file) seqf="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "${dst}/var/lib/elektrine-node-apps/social-pds"
+printf '{"restored":true}' > "${dst}/var/lib/elektrine-node-apps/social-pds/state.json"
+printf '7\n' > "$seqf"
+EOF
+chmod 0755 "$mock_apps_seal"
+(
+  NODE_RUN_DIR="${apps_restore_root}/run"
+  NODE_APPS_STATE_DIR="${apps_restore_root}/apps"
+  NODE_APPS_STATE_SEQ_FILE="${apps_restore_root}/run/node-apps-state.seq"
+  UKI_MOUNT_STATUS_FILE="$apps_restore_status"
+  UKI_CMDLINE_FILE="$apps_restore_cmdline"
+  NODE_APPS_RESTORE_ALLOW_FILE_VAULT=1
+  UKI_SEAL_BIN="$mock_apps_seal"
+  MOCK_APPS_LOG="$apps_restore_log"
+  export MOCK_APPS_LOG
+  restore_node_apps_state "$wrap_env_file" >/dev/null
+)
+assert_eq "$?" "0" "restore_node_apps_state unseals deferred upgrade-wrap node-apps-state"
+assert_contains "$(cat "$apps_restore_log")" "--domain node-apps-state" "restore_node_apps_state targets node-apps-state domain"
+assert_contains "$(cat "$apps_restore_log")" "--wrap-key-env ${wrap_env_file}" "restore_node_apps_state passes node.env as --wrap-key-env"
+assert_contains "$(cat "$apps_restore_log")" "--min-seq 7" "restore_node_apps_state enforces cmdline elektrine.node_apps_min_seq"
+assert_eq "$(cat "${apps_restore_root}/apps/social-pds/state.json")" '{"restored":true}' "restore_node_apps_state populates apps directory"
 
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then

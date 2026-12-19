@@ -568,7 +568,7 @@ resolve_role_units() {
     units+=(elektrine-social-pds.service)
   fi
 
-  if [[ "$has_arblarg" -eq 1 || "$has_social" -eq 1 ]]; then
+  if [[ "$has_arblarg" -eq 1 || "$has_social" -eq 1 || "$has_bridge" -eq 1 ]]; then
     units+=(elektrine-seal-node-apps-state.timer elektrine-seal-node-apps-shutdown.service)
   fi
 
@@ -1143,6 +1143,7 @@ load_node_env() {
   NODE_ONION_ADDRESS=""
   EDGE_SITE_TOKEN=""
   EDGE_SITE_HMAC_SECRET=""
+  EDGE_CADDY_CACHE_WRAP_KEY=""
   EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=""
   EDGE_OHTTP_GATEWAY_URL=""
   MAID_SERVER_ID=""
@@ -1156,7 +1157,9 @@ load_node_env() {
   KT_WITNESS_PEER_PUBKEYS=""
   KT_WITNESS_REQUIRE_PEER_FLOOR=""
   NODE_APP_RETENTION=""
+  NODE_APPS_STATE_WRAP_KEY=""
   NODE_THEME_JSON=""
+  NODE_THEME_B64=""
   ARBLARG_DOMAIN=""
   ARBLARG_RETENTION_HOURS=""
   ARBLARG_PERSISTENT_IDENTITY=""
@@ -1241,6 +1244,7 @@ load_node_env() {
       NODE_ONION_ADDRESS) NODE_ONION_ADDRESS="$val" ;;
       EDGE_SITE_TOKEN) EDGE_SITE_TOKEN="$val" ;;
       EDGE_SITE_HMAC_SECRET) EDGE_SITE_HMAC_SECRET="$val" ;;
+      EDGE_CADDY_CACHE_WRAP_KEY) EDGE_CADDY_CACHE_WRAP_KEY="$val" ;;
       # Accepted for backward compatibility with older bootstrap payloads,
       # but intentionally ignored: the origin Ed25519 pubkey is pinned
       # inside the measured systemd units and must never be overridden.
@@ -1254,7 +1258,9 @@ load_node_env() {
       KT_WITNESS_PEER_FLOOR_URLS) KT_WITNESS_PEER_FLOOR_URLS="$val" ;;
       KT_WITNESS_REQUIRE_PEER_FLOOR) KT_WITNESS_REQUIRE_PEER_FLOOR="$val" ;;
       NODE_APP_RETENTION) NODE_APP_RETENTION="$val" ;;
+      NODE_APPS_STATE_WRAP_KEY) NODE_APPS_STATE_WRAP_KEY="$val" ;;
       NODE_THEME_JSON) NODE_THEME_JSON="$val" ;;
+      NODE_THEME_B64) NODE_THEME_B64="$val" ;;
       ARBLARG_DOMAIN) ARBLARG_DOMAIN="$val" ;;
       ARBLARG_RETENTION_HOURS) ARBLARG_RETENTION_HOURS="$val" ;;
       ARBLARG_PERSISTENT_IDENTITY) ARBLARG_PERSISTENT_IDENTITY="$val" ;;
@@ -1682,7 +1688,8 @@ NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
 NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
 NODE_HOSTNAME=${NODE_HOSTNAME}
-NODE_THEME_JSON=${NODE_THEME_JSON:-}"
+NODE_THEME_JSON=${NODE_THEME_JSON:-}
+NODE_THEME_B64=${NODE_THEME_B64:-}"
     _write_atomic "$arblarg_env" 0600 "$arblarg_body"
     chown 0:0 "$arblarg_env" 2>/dev/null || true
   fi
@@ -1701,7 +1708,8 @@ NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
 NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
 NODE_HOSTNAME=${NODE_HOSTNAME}
-NODE_THEME_JSON=${NODE_THEME_JSON:-}"
+NODE_THEME_JSON=${NODE_THEME_JSON:-}
+NODE_THEME_B64=${NODE_THEME_B64:-}"
     _write_atomic "$social_env" 0600 "$social_body"
     chown 0:0 "$social_env" 2>/dev/null || true
   fi
@@ -2110,6 +2118,10 @@ ${dns_issuer_block}    issuer acme {
     }
   }"
     else
+      # Base /etc/caddy/Caddyfile sets global `https_port 18443` for edge_proxy L7 proxying.
+      # When running node apps standalone (without elektrine-edge on :443), explicitly bind :443
+      # and serve HTTP->HTTPS redirects on :80 so public traffic reaches the node.
+      listen_suffix=":443"
       tls_block="  tls {
 ${dns_issuer_block}    issuer acme
     issuer acme {
@@ -2162,7 +2174,7 @@ ${dns_issuer_block}    issuer acme
     fi
     if [[ "$has_social" -eq 1 ]]; then
       routes="${routes}
-  @social_paths path /timeline /timeline/* /.well-known/webfinger /.well-known/nodeinfo /.well-known/atproto-did /.well-known/did.json /nodeinfo/* /users/* /inbox /@* /xrpc/* /api/v1/* /feed.xml
+  @social_paths path /timeline /timeline/* /.well-known/webfinger /.well-known/nodeinfo /.well-known/atproto-did /.well-known/did.json /nodeinfo/* /users/* /posts/* /activities/* /inbox /@* /xrpc/* /api/v1/* /feed.xml
   handle @social_paths {
     reverse_proxy 127.0.0.1:18420
   }"
@@ -2182,7 +2194,25 @@ ${dns_issuer_block}    issuer acme
       default_upstream="127.0.0.1:18410"
     fi
 
-    local apps_caddy_snippet="${site_addrs} {
+    local standalone_http_block=""
+    if [[ "$has_edge" -eq 0 && "$has_ohttp" -eq 0 ]]; then
+      standalone_http_block=":80 {
+  log {
+    output discard
+  }
+  @valid_host header_regexp Host ^(?i)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::80)?\$
+  handle @valid_host {
+    redir https://{host}{uri} 308
+  }
+  handle {
+    respond 400
+  }
+}
+
+"
+    fi
+
+    local apps_caddy_snippet="${standalone_http_block}${site_addrs} {
 ${bind_line}
 ${tls_block}
   log {
@@ -2391,6 +2421,90 @@ restore_node_caddy_cache() {
   return 0
 }
 
+restore_node_apps_state() {
+  local env_file="$1"
+  local status_file="${UKI_MOUNT_STATUS_FILE:-/run/elektrine-uki-mount.status}"
+  local apps_dir="${NODE_APPS_STATE_DIR:-/var/lib/elektrine-node-apps}"
+  local seq_file="${NODE_APPS_STATE_SEQ_FILE:-${NODE_RUN_DIR}/node-apps-state.seq}"
+  local cmdline_file="${UKI_CMDLINE_FILE:-/proc/cmdline}"
+
+  [[ -f "$env_file" && ! -L "$env_file" ]] || return 0
+  if [[ -r "$seq_file" && ! -L "$seq_file" ]]; then
+    local existing_seq=""
+    existing_seq="$(tr -dc '0-9' < "$seq_file" 2>/dev/null || true)"
+    if [[ -n "$existing_seq" && "$existing_seq" -gt 0 ]]; then
+      return 0
+    fi
+  fi
+
+  local raw_vault_dev=""
+  if [[ -f "$status_file" ]]; then
+    raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
+  fi
+  if [[ -z "$raw_vault_dev" ]]; then
+    return 0
+  fi
+  if [[ ! -b "$raw_vault_dev" ]]; then
+    [[ "${NODE_APPS_RESTORE_ALLOW_FILE_VAULT:-0}" == "1" && -f "$raw_vault_dev" ]] || return 0
+  fi
+
+  local seal_bin=""
+  seal_bin="$(_uki_seal_bin 2>/dev/null || true)"
+  [[ -n "$seal_bin" && -x "$seal_bin" ]] || return 0
+
+  local cmdline_min_seq=""
+  if [[ -r "$cmdline_file" ]]; then
+    local tok=""
+    local -a cmd_tokens=()
+    IFS=' ' read -r -a cmd_tokens < "$cmdline_file" || true
+    for tok in "${cmd_tokens[@]}"; do
+      case "$tok" in
+        elektrine.node_apps_min_seq=*)
+          local v="${tok#elektrine.node_apps_min_seq=}"
+          if [[ "$v" =~ ^[0-9]+$ && "$v" -gt 0 ]]; then
+            cmdline_min_seq="$v"
+          fi
+          ;;
+      esac
+    done
+  fi
+
+  local deferred=0
+  if [[ -f "$status_file" ]] && grep -q '^node_apps_state=deferred-awaiting-node-env$' "$status_file" 2>/dev/null; then
+    deferred=1
+  fi
+
+  local apps_stage=""
+  apps_stage="$(mktemp -d "${TMPDIR:-/tmp}/elektrine-node-apps-unseal.XXXXXX")"
+  chmod 0700 "$apps_stage"
+  local -a unseal_args=(raw-unseal --device "$raw_vault_dev" --domain node-apps-state --dest-dir "$apps_stage" --seq-file "$seq_file" --wrap-key-env "$env_file")
+  if [[ -n "$cmdline_min_seq" ]]; then
+    unseal_args+=(--min-seq "$cmdline_min_seq")
+  fi
+
+  if "$seal_bin" "${unseal_args[@]}" >/dev/null 2>&1 \
+    && [[ -d "${apps_stage}/var/lib/elektrine-node-apps" ]]; then
+    install -d -m 0750 "$apps_dir"
+    cp -a "${apps_stage}/var/lib/elektrine-node-apps/." "${apps_dir}/"
+    if [[ "$apps_dir" == "/var/lib/elektrine-node-apps" ]]; then
+      chown -R 10001:10001 "$apps_dir" 2>/dev/null || true
+    fi
+    printf 'node_apps_state=unsealed-raw-wrap\n' >> "$status_file" 2>/dev/null || true
+    echo "elektrine-node-bootstrap: restored sealed node-apps-state into ${apps_dir}"
+    rm -rf "$apps_stage" || true
+    return 0
+  fi
+
+  rm -rf "$apps_stage" || true
+  if [[ -n "$cmdline_min_seq" || "$deferred" -eq 1 ]]; then
+    echo "elektrine-node-bootstrap: ERROR failed to unseal node-apps-state with wrap key (min_seq=${cmdline_min_seq:-none})" >&2
+    printf 'node_apps_state=ROLLBACK_REJECTED\n' >> "$status_file" 2>/dev/null || true
+    rm -rf "$apps_dir"/* 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+
 # Fail-closed boot-time anti-rollback floor enforcement for sealed_nvme node apps.
 # Runs after network is online and BEFORE arblarg/social-pds start so a host
 # replaying an older NVMe snapshot (or cutting network to hide the floor) can
@@ -2469,7 +2583,7 @@ enforce_node_apps_state_floor() {
       ${stage_uid_args[@]+"${stage_uid_args[@]}"} \
       --max-depth 4 \
       --max-file-bytes 4194304 \
-      --max-total-bytes 33554432 \
+      --max-total-bytes 11534336 \
       --max-files 512 2>/dev/null || true)"
     rm -rf "$verify_stage" || true
 
@@ -2512,6 +2626,7 @@ main() {
       fi
 
       load_node_env "$env_file"
+      restore_node_apps_state "$env_file"
       enforce_node_apps_state_floor
       restore_node_caddy_cache "$env_file"
 

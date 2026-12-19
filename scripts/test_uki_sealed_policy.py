@@ -1276,6 +1276,47 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             3,
             "caddy-cache, kt-witness-state, and node-apps-state sealers must all use uki-seal stage-tree",
         )
+        # Maid UKI profile must pre-enable IP forwarding and point CREDENTIALS_FILE at /etc/elektrine-maid-credentials.env.
+        self.assertIn('if [[ "$PROFILE" == "mx" || "$PROFILE" == "maid" || "$PROFILE" == "node" ]]; then', build_src)
+        self.assertNotIn("CREDENTIALS_FILE=/run/elektrine-maid/credentials.env", build_src)
+        # Node profile tmpfiles must create /run/elektrine/mta-state and shutdown sealer must wait for mail-bridge.
+        node_tmpfiles_idx = build_src.find("etc/tmpfiles.d/elektrine-node.conf")
+        self.assertNotEqual(node_tmpfiles_idx, -1)
+        self.assertIn("d /run/elektrine/mta-state 0750 10001 10001 -", build_src[node_tmpfiles_idx : node_tmpfiles_idx + 500])
+        self.assertIn("elektrine-mail-bridge.service", build_src[build_src.find("elektrine-seal-node-apps-shutdown.service") : build_src.find("elektrine-seal-node-apps-shutdown.service") + 400])
+
+        # Allowlist regression checks: MAID_NODE_MODE, blocked domains, NODE_THEME_B64, NODE_APPS_STATE_WRAP_KEY.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            maid_src = root / "maid.env"
+            maid_dst = root / "maid.out"
+            maid_src.write_text("MAID_NODE_MODE=entry\n", encoding="utf-8")
+            res_m = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'sanitize_env_file "{maid_src}" "{maid_dst}" 0600 "-" "$MAID_AGENT_ENV_ALLOW_RE"\n'
+            )
+            self.assertEqual(res_m.returncode, 0, msg=res_m.stderr)
+            self.assertEqual(maid_dst.read_text(encoding="utf-8"), "MAID_NODE_MODE=entry\n")
+
+            node_src = root / "node.env"
+            node_dst = root / "node.out"
+            node_src.write_text(
+                "NODE_APPS_STATE_WRAP_KEY=wrap_secret_0123456789abcdef\n"
+                "NODE_THEME_B64=eyJ0aXRsZSI6IlImRCJ9\n"
+                "ARBLARG_BLOCKED_DOMAINS=bad.example\n"
+                "SOCIAL_PDS_BLOCKED_DOMAINS=spam.example\n",
+                encoding="utf-8",
+            )
+            res_n = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'sanitize_env_file "{node_src}" "{node_dst}" 0600 "-" "$NODE_ENV_ALLOW_RE"\n'
+            )
+            self.assertEqual(res_n.returncode, 0, msg=res_n.stderr)
+            out_n = node_dst.read_text(encoding="utf-8")
+            self.assertIn("NODE_APPS_STATE_WRAP_KEY=wrap_secret_0123456789abcdef", out_n)
+            self.assertIn("NODE_THEME_B64=eyJ0aXRsZSI6IlImRCJ9", out_n)
+            self.assertIn("ARBLARG_BLOCKED_DOMAINS=bad.example", out_n)
+            self.assertIn("SOCIAL_PDS_BLOCKED_DOMAINS=spam.example", out_n)
 
 
 if __name__ == "__main__":
