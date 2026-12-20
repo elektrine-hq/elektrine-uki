@@ -2375,14 +2375,57 @@ configure_node_ipv6() {
 
   if ! ip -6 addr show dev "$iface" scope global 2>/dev/null | grep -qiF "$NODE_IPV6"; then
     echo "elektrine-node-bootstrap: configuring static IPv6 ${NODE_IPV6}/${prefix_len} on ${iface}"
-    ip -6 addr replace "${NODE_IPV6}/${prefix_len}" dev "$iface" 2>/dev/null || true
+    ip -6 addr replace "${NODE_IPV6}/${prefix_len}" dev "$iface" nodad 2>/dev/null \
+      || ip -6 addr replace "${NODE_IPV6}/${prefix_len}" dev "$iface" 2>/dev/null || true
   fi
 
   if ! ip -6 route show default dev "$iface" 2>/dev/null | grep -q '^default'; then
     local v6_gw=""
-    v6_gw="$(ip -6 neigh show dev "$iface" 2>/dev/null | awk '$0 ~ /router/ && $1 ~ /^fe80:/ {print $1; exit}' || true)"
+    local learned_gw=""
+    learned_gw="$(ip -6 neigh show dev "$iface" 2>/dev/null | awk '$0 ~ /router/ && $1 ~ /^fe80:/ {print $1; exit}' || true)"
+
+    # Derive the /48 ::1 gateway candidate (e.g. 2602:f41c:0:775::1 -> 2602:f41c:0::1,
+    # 2602:f41c:101:28::1 -> 2602:f41c:101::1) used by Servury KVM regions.
+    local slash48_gw=""
+    local g1="" g2="" g3="" _rest=""
+    IFS=':' read -r g1 g2 g3 _rest <<< "$NODE_IPV6"
+    if [[ -n "$g1" && -n "$g2" && -n "$g3" && "$g1" =~ ^[0-9a-f]{1,4}$ && "$g2" =~ ^[0-9a-f]{1,4}$ && "$g3" =~ ^[0-9a-f]{1,4}$ ]]; then
+      slash48_gw="${g1}:${g2}:${g3}::1"
+      if [[ "$slash48_gw" == "$NODE_IPV6" ]]; then
+        slash48_gw=""
+      fi
+    fi
+
+    local -a gw_candidates=()
+    [[ -n "$learned_gw" ]] && gw_candidates+=("$learned_gw")
+    [[ -n "$slash48_gw" ]] && gw_candidates+=("$slash48_gw")
+    gw_candidates+=("fe80::1")
+
+    local cand=""
+    if command -v ping >/dev/null 2>&1; then
+      for cand in "${gw_candidates[@]}"; do
+        if [[ "$cand" != fe80:* ]]; then
+          ip -6 route replace "${cand}/128" dev "$iface" 2>/dev/null || true
+        fi
+        if ping -6 -c 1 -W 1 -I "$iface" "$cand" >/dev/null 2>&1; then
+          v6_gw="$cand"
+          break
+        fi
+      done
+    fi
+
     if [[ -z "$v6_gw" ]]; then
-      v6_gw="fe80::1"
+      if [[ -n "$learned_gw" ]]; then
+        v6_gw="$learned_gw"
+      elif [[ -n "$slash48_gw" && "$NODE_IPV6" == 2602:f41c:* ]]; then
+        v6_gw="$slash48_gw"
+      else
+        v6_gw="fe80::1"
+      fi
+    fi
+
+    if [[ "$v6_gw" != fe80:* ]]; then
+      ip -6 route replace "${v6_gw}/128" dev "$iface" 2>/dev/null || true
     fi
     echo "elektrine-node-bootstrap: configuring fallback IPv6 default route via ${v6_gw} on ${iface}"
     ip -6 route replace default via "$v6_gw" dev "$iface" onlink 2>/dev/null || true
