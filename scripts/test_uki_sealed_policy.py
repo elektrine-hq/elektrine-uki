@@ -1306,6 +1306,8 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             4,
             "mx and node mta-inbound/mta-outbound units must all default ELEKTRINE_FILTER_MODE=builtin",
         )
+        self.assertIn("--wrap-key-env /opt/elektrine-mta/mta.env", build_src)
+        self.assertIn("--wrap-key-env /etc/elektrine-kt-witness.env", build_src)
         for unit_header in (
             "elektrine-mta-outbound.service",
             "elektrine-mta-inbound.service",

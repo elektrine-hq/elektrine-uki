@@ -2310,7 +2310,13 @@ if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
   exit 0
 fi
 
-/usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain kt-witness-state --src-dir "$stage_dir" --seq-file /run/elektrine/kt-witness-state.seq
+kt_seal_args=(raw-seal --device "$raw_vault_dev" --domain kt-witness-state --src-dir "$stage_dir" --seq-file /run/elektrine/kt-witness-state.seq)
+if [[ -f /etc/elektrine-kt-witness.env && ! -L /etc/elektrine-kt-witness.env ]]; then
+  kt_seal_args+=(--wrap-key-env /etc/elektrine-kt-witness.env)
+elif [[ -f /run/elektrine/role-env/kt-witness.env && ! -L /run/elektrine/role-env/kt-witness.env ]]; then
+  kt_seal_args+=(--wrap-key-env /run/elektrine/role-env/kt-witness.env)
+fi
+/usr/local/bin/uki-seal "${kt_seal_args[@]}"
 printf '%s\n' "$digest" > "$stamp"
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-seal-kt-witness-state"
@@ -2415,7 +2421,13 @@ if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$combined_digests
   exit 0
 fi
 
-/usr/local/bin/uki-seal raw-seal --device "$raw_vault_dev" --domain mta-state --src-dir "$stage_dir" --seq-file /run/elektrine/mta-state.seq
+mta_seal_args=(raw-seal --device "$raw_vault_dev" --domain mta-state --src-dir "$stage_dir" --seq-file /run/elektrine/mta-state.seq)
+if [[ -f /opt/elektrine-mta/mta.env && ! -L /opt/elektrine-mta/mta.env ]]; then
+  mta_seal_args+=(--wrap-key-env /opt/elektrine-mta/mta.env)
+elif [[ -f /run/elektrine/role-env/mta.env && ! -L /run/elektrine/role-env/mta.env ]]; then
+  mta_seal_args+=(--wrap-key-env /run/elektrine/role-env/mta.env)
+fi
+/usr/local/bin/uki-seal "${mta_seal_args[@]}"
 printf '%s\n' "$combined_digests" > "$stamp"
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-seal-mta-state"
