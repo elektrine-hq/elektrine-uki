@@ -438,14 +438,10 @@ EOF
     type filter hook forward priority 0; policy drop;
     ct state invalid counter drop
     ct state established,related accept
-EOF
-
-  if [[ "$has_mta" -eq 0 ]]; then
-    cat <<'EOF'
-    # Anti-spam hard firewall: block forwarded SMTP (TCP 25) when mta_relay is disabled.
+    # Anti-spam hard firewall: ALWAYS block forwarded SMTP (TCP 25) from VPN clients
+    # even when mta_relay is co-hosted (mta-outbound originates mail on output, never forward).
     tcp dport 25 counter drop
 EOF
-  fi
 
   if [[ "$has_maid" -eq 1 ]]; then
     printf '    iifname "wg*" oifname "%s" accept\n' "$iface"
@@ -466,6 +462,8 @@ EOF
     type filter hook output priority 0; policy accept;
     oifname "lo" accept
     ct state invalid counter drop
+    # Prevent CGNAT mesh traffic leakage onto public interfaces.
+    oifname != { "lo", "wg-mesh", "wg0" } ip daddr 100.64.0.0/10 counter drop
     # Allow encrypted DNS-over-TLS (TCP 853) for systemd-resolved.
     tcp dport 853 accept
 EOF

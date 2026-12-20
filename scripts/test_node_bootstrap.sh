@@ -212,13 +212,16 @@ assert_contains "$nft_combo" "elektrine-edge owns TCP 443 (SNI-muxes VLESS)" "ma
 assert_contains "$nft_combo" "tcp dport 25 counter drop" "maid_exit+edge_proxy blocks TCP 25"
 assert_contains "$nft_combo" "tcp dport 22 counter drop" "maid_exit+edge_proxy blocks TCP 22"
 
-# 3c. mta_relay ON: opens TCP 25, 8443 inbound & 25, 465, 587 outbound + loopback 127.0.0.1 admin socket; TCP 22 still closed
+# 3c. mta_relay ON: opens TCP 25, 8443 inbound & 25, 465, 587 outbound + loopback 127.0.0.1 admin socket; TCP 22 & forwarded TCP 25 still closed
 nft_mta="$(render_nftables_rules "mta_relay")"
 assert_contains "$nft_mta" "tcp dport 22 counter drop" "mta_relay still blocks TCP 22"
 assert_contains "$nft_mta" 'iifname "eth0" tcp dport { 25, 8443 } accept' "mta_relay opens inbound TCP 25, 8443"
 assert_contains "$nft_mta" "tcp dport { 25, 465, 587 } accept" "mta_relay allows outbound TCP 25, 465, 587"
 assert_contains "$nft_mta" 'iifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1' "mta_relay allows loopback 127.0.0.1 admin socket"
-assert_not_contains "$nft_mta" "tcp dport 25 counter drop" "mta_relay removes outbound/inbound port 25 block"
+assert_contains "$nft_mta" "tcp dport 25 counter drop" "mta_relay still blocks forwarded TCP 25 from VPN clients"
+assert_contains "$nft_mta" 'oifname != { "lo", "wg-mesh", "wg0" } ip daddr 100.64.0.0/10 counter drop' "mta_relay includes CGNAT leak guard"
+assert_not_contains "$nft_mta" "mta_relay disabled: inbound SMTP" "mta_relay does not block inbound TCP 25"
+assert_not_contains "$nft_mta" "block ALL outbound SMTP" "mta_relay does not block outbound TCP 25"
 assert_not_contains "$nft_mta" "udp dport" "mta_relay opens zero UDP ports"
 
 # 3d. ohttp_relay alone: TCP 80, 443 + UDP 443; TCP 25 closed

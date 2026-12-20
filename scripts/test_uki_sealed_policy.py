@@ -1285,6 +1285,50 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         self.assertIn("d /run/elektrine/mta-state 0750 10001 10001 -", build_src[node_tmpfiles_idx : node_tmpfiles_idx + 500])
         self.assertIn("elektrine-mail-bridge.service", build_src[build_src.find("elektrine-seal-node-apps-shutdown.service") : build_src.find("elektrine-seal-node-apps-shutdown.service") + 400])
 
+        # Cross-profile firewall & systemd hardening parity invariants:
+        # - MX forward_guard drops forwarded SMTP (TCP 25) from WireGuard VPN clients.
+        # - Edge, Maid, and Node all enforce forward policy drop and CGNAT 100.64.0.0/10 leak guard.
+        # - All long-running daemon units enforce both RestrictNamespaces=true and RestrictSUIDSGID=true.
+        self.assertIn('iifname "wg*" tcp dport 25 counter drop', build_src)
+        self.assertIn('iifname "wgt*" tcp dport 25 counter drop', build_src)
+        self.assertGreaterEqual(
+            build_src.count('oifname != { "lo", "wg-mesh", "wg0" } ip daddr 100.64.0.0/10 counter drop'),
+            4,
+            "mx, maid, edge, and node pre-bootstrap firewalls must all include CGNAT leak guard",
+        )
+        self.assertGreaterEqual(
+            build_src.count("type filter hook forward priority -10; policy drop;"),
+            2,
+            "maid and edge profiles must both enforce forward_guard policy drop",
+        )
+        self.assertGreaterEqual(
+            build_src.count("Environment=ELEKTRINE_FILTER_MODE=builtin"),
+            4,
+            "mx and node mta-inbound/mta-outbound units must all default ELEKTRINE_FILTER_MODE=builtin",
+        )
+        for unit_header in (
+            "elektrine-mta-outbound.service",
+            "elektrine-mta-inbound.service",
+            "elektrine-monarch.service",
+            "elektrine-kt-witness.service",
+            "elektrine-edge.service",
+            "caddy.service.d/10-elektrine-edge.conf",
+            "elektrine-node-control-tls.service",
+            "elektrine-dns-mirror.service",
+            "elektrine-arblarg-node.service",
+            "elektrine-social-pds.service",
+            "elektrine-ap-relay.service",
+            "elektrine-mail-bridge.service",
+        ):
+            for m in re.finditer(
+                r'cat > "\$\{ROOTFS\}/etc/systemd/system/' + re.escape(unit_header) + r"\" <<'EOF'\n(.*?)\nEOF",
+                build_src,
+                re.DOTALL,
+            ):
+                body = m.group(1)
+                self.assertIn("RestrictNamespaces=true", body, msg=f"{unit_header} missing RestrictNamespaces=true")
+                self.assertIn("RestrictSUIDSGID=true", body, msg=f"{unit_header} missing RestrictSUIDSGID=true")
+
         # Allowlist regression checks: MAID_NODE_MODE, blocked domains, NODE_THEME_B64, NODE_APPS_STATE_WRAP_KEY.
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

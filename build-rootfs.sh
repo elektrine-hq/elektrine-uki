@@ -292,6 +292,10 @@ table inet elektrine_guard {
 
   chain forward_guard {
     type filter hook forward priority -10; policy accept;
+    # Anti-spam hard firewall: never forward outbound SMTP (TCP 25) from VPN clients
+    # (mta-outbound originates mail on the host output hook, never via forward).
+    iifname "wg*" tcp dport 25 counter drop
+    iifname "wgt*" tcp dport 25 counter drop
     iifname "lo" return
     iifname "wg*" return
     iifname "wgt*" return
@@ -410,9 +414,19 @@ table inet elektrine_guard {
     counter drop
   }
 
+  chain cgnat_leak_guard {
+    type filter hook output priority -10; policy accept;
+    oifname != { "lo", "wg-mesh", "wg0" } ip daddr 100.64.0.0/10 counter drop
+  }
+
   chain forward_guard {
-    type filter hook forward priority -10; policy accept;
+    type filter hook forward priority -10; policy drop;
+    ct state invalid counter drop
+    ct state established,related accept
     tcp dport 25 counter drop
+    iifname "wg*" accept
+    iifname "wgt*" accept
+    counter drop
   }
 }
 EOF
@@ -651,7 +665,7 @@ After=elektrine-uki-mount-data.service
 ExecStartPost=/usr/local/sbin/elektrine-mx-firewall-sets
 ExecReload=/usr/local/sbin/elektrine-mx-firewall-sets
 EOF
-elif [[ "$PROFILE" == "edge" || "$PROFILE" == "node" ]]; then
+elif [[ "$PROFILE" == "edge" ]]; then
   cat > "${ROOTFS}/etc/systemd/system/elektrine-firewall.service.d/10-uki.conf" <<'EOF'
 [Unit]
 After=elektrine-uki-mount-data.service
@@ -766,6 +780,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
 DeviceAllow=/dev/null rw
@@ -821,6 +836,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
 DeviceAllow=/dev/null rw
@@ -870,6 +886,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 InaccessiblePaths=-/.uki -/opt/elektrine-mta -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/opt/elektrine/certs -/var/lib/elektrine-node-apps -/run/caddy -/run/caddy-control -/run/elektrine/tls -/run/elektrine/mx-tls -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/run/elektrine/caddy-acme.env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 
 [Install]
@@ -1018,6 +1035,11 @@ table inet elektrine_guard {
   chain cgnat_leak_guard {
     type filter hook output priority -10; policy accept;
     oifname != { "lo", "wg-mesh", "wg0" } ip daddr 100.64.0.0/10 counter drop
+  }
+
+  chain forward_guard {
+    type filter hook forward priority -10; policy drop;
+    counter drop
   }
 }
 EOF
@@ -1373,6 +1395,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 PrivateDevices=true
 DevicePolicy=closed
 InaccessiblePaths=-/.uki -/opt/elektrine-mta -/opt/elektrine-monarch -/opt/elektrine/certs -/etc/elektrine/legacy-dkim -/var/lib/elektrine/dkim -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-edge/env -/etc/elektrine-edge/ingress.env -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/run/caddy-control -/run/elektrine/tls -/run/elektrine/mx-tls -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
@@ -1590,6 +1613,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 InaccessiblePaths=-/.uki -/opt/elektrine-mta -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/opt/elektrine/certs -/var/lib/elektrine-node-apps -/run/caddy -/run/caddy-control -/run/elektrine/tls -/run/elektrine/mx-tls -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/run/elektrine/caddy-acme.env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 
 [Install]
@@ -1720,6 +1744,8 @@ table inet elektrine_guard {
     type filter hook output priority 0; policy accept;
     oifname "lo" accept
     ct state invalid counter drop
+    # Prevent CGNAT mesh traffic leakage onto public interfaces.
+    oifname != { "lo", "wg-mesh", "wg0" } ip daddr 100.64.0.0/10 counter drop
     # Allow encrypted DNS-over-TLS (TCP 853) for systemd-resolved.
     tcp dport 853 accept
     tcp dport 25 counter drop
@@ -1782,6 +1808,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 InaccessiblePaths=-/.uki -/opt/elektrine-mta -/opt/elektrine-monarch -/opt/elektrine/certs -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/run/caddy -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/run/elektrine/mx-tls -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/run/elektrine/caddy-acme.env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 MemoryMax=128M
 LimitCORE=0
@@ -1813,6 +1840,7 @@ Environment=ELEKTRINE_MX_ROLE=dedicated
 Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
 Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
 Environment=ELEKTRINE_DKIM_SELECTOR=default
+Environment=ELEKTRINE_FILTER_MODE=builtin
 EnvironmentFile=-/run/elektrine/role-env/mta.env
 EnvironmentFile=-/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
@@ -1836,6 +1864,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
 DeviceAllow=/dev/null rw
@@ -1863,6 +1892,7 @@ Environment=ELEKTRINE_MX_ROLE=dedicated
 Environment=ELEKTRINE_SMTP_LISTEN_V4=0.0.0.0:25
 Environment=ELEKTRINE_SMTP_LISTEN_V6=[::]:25
 Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
+Environment=ELEKTRINE_FILTER_MODE=builtin
 Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
 Environment=ELEKTRINE_KT_VERIFY_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
 Environment=ELEKTRINE_BAYES_STATE_PATH=/run/elektrine/mta-state/bayes.enc
@@ -1888,6 +1918,7 @@ ProtectKernelModules=true
 ProtectKernelTunables=true
 LockPersonality=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
 DeviceAllow=/dev/null rw
@@ -1985,6 +2016,7 @@ InaccessiblePaths=-/.uki -/opt/elektrine-mta -/opt/elektrine-monarch -/opt/elekt
 ProtectControlGroups=true
 RestrictNamespaces=true
 LockPersonality=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target
@@ -2028,6 +2060,7 @@ InaccessiblePaths=-/.uki -/opt/elektrine-mta -/opt/elektrine-monarch -/opt/elekt
 ProtectControlGroups=true
 RestrictNamespaces=true
 LockPersonality=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target
@@ -2068,6 +2101,7 @@ InaccessiblePaths=-/.uki -/opt/elektrine-mta -/opt/elektrine-monarch -/opt/elekt
 ProtectControlGroups=true
 RestrictNamespaces=true
 LockPersonality=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target
@@ -2107,6 +2141,7 @@ InaccessiblePaths=-/.uki -/opt/elektrine-mta -/opt/elektrine-monarch -/opt/elekt
 ProtectControlGroups=true
 RestrictNamespaces=true
 LockPersonality=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target
@@ -2148,6 +2183,7 @@ InaccessiblePaths=-/.uki -/opt/elektrine-mta -/opt/elektrine-monarch -/opt/elekt
 ProtectControlGroups=true
 RestrictNamespaces=true
 LockPersonality=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target
