@@ -445,9 +445,13 @@ EOF
 if [[ "$PROFILE" == "mx" || "$PROFILE" == "maid" || "$PROFILE" == "node" ]]; then
   # Pre-enable IP forwarding at boot so maid-node keeps ProtectKernelTunables=yes
   # with read-only /proc/sys; nftables forward chain drops all non-VPN traffic.
+  # Keep accept_ra=2 so DHCP/SLAAC-booted guests (especially dedicated node UKIs)
+  # still learn IPv6 Router Advertisements and default gateways when forwarding=1.
   cat >> "${ROOTFS}/etc/sysctl.d/92-elektrine-uki.conf" <<'EOF'
 net.ipv4.ip_forward = 1
 net.ipv6.conf.all.forwarding = 1
+net.ipv6.conf.all.accept_ra = 2
+net.ipv6.conf.default.accept_ra = 2
 EOF
 fi
 chmod 0644 "${ROOTFS}/etc/sysctl.d/92-elektrine-uki.conf"
@@ -1106,7 +1110,7 @@ https://:18443 {
     }
     issuer acme {
       dir https://acme.zerossl.com/v2/DV90
-      email acme@elektrine.com
+      email {$EDGE_ACME_EMAIL:acme@elektrine.com}
       dns elektrine
       propagation_delay 5s
       propagation_timeout 90s
@@ -1114,7 +1118,7 @@ https://:18443 {
     issuer acme
     issuer acme {
       dir https://acme.zerossl.com/v2/DV90
-      email acme@elektrine.com
+      email {$EDGE_ACME_EMAIL:acme@elektrine.com}
     }
   }
   log {
@@ -1172,12 +1176,50 @@ EOF
 
 import /run/elektrine/caddy/*.caddy
 EOF
+    # Dedicated node edge+ECH Caddyfile: immutable in measured rootfs and selected
+    # via NODE_CADDY_CONFIG=/etc/caddy/Caddyfile.edge in /run/elektrine/caddy-acme.env
+    # whenever edge_proxy + EDGE_SITE_TOKEN + NODE_HOSTNAME are active.
+    cat > "${ROOTFS}/etc/caddy/Caddyfile.edge" <<'EOF'
+{
+  admin off
+  email {$EDGE_ACME_EMAIL:acme@elektrine.com}
+  acme_dns elektrine
+  http_port 80
+  https_port 18443
+  storage file_system /run/caddy
+  ech {$EDGE_ECH_PUBLIC_NAME}
+  on_demand_tls {
+    ask http://127.0.0.1:18082/_edge/tls/allow
+  }
+  auto_https disable_redirects
+  servers {
+    protocols h1 h2 h3
+    max_header_size 256KiB
+    timeouts {
+      read_header 5s
+      read_body 2m
+      write 60s
+      idle 60s
+    }
+  }
+  log {
+    output discard
+  }
+}
+
+import /run/elektrine/caddy/*.caddy
+EOF
+    chmod 0644 "${ROOTFS}/etc/caddy/Caddyfile.edge"
   fi
   chmod 0644 "${ROOTFS}/etc/caddy/Caddyfile"
 
   # Validate Caddyfile against the installed Caddy binary at build time.
   mkdir -p "${ROOTFS}/run/elektrine-edge/certs" "${ROOTFS}/run/elektrine/caddy"
   chroot "$ROOTFS" /usr/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+  if [[ "$PROFILE" == "node" ]]; then
+    EDGE_ECH_PUBLIC_NAME=ech-validate.nodes.elektrine.net \
+      chroot "$ROOTFS" /usr/bin/caddy validate --config /etc/caddy/Caddyfile.edge --adapter caddyfile
+  fi
   rm -rf "${ROOTFS}/run/elektrine-edge" "${ROOTFS}/run/elektrine"
 
   cat > "${ROOTFS}/usr/local/sbin/elektrine-edge-acme-dns" <<'EOF'
@@ -1413,6 +1455,14 @@ EOF
 ExecStartPre=+/usr/local/bin/uki-seal sync-edge-platform-tls --cert-dir /run/elektrine-edge/certs --env-file /etc/elektrine-edge/env --out-dir /run/elektrine/caddy
 EOF
     chmod 0644 "${ROOTFS}/etc/systemd/system/caddy.service.d/20-edge-platform-tls.conf"
+  else
+    cat > "${ROOTFS}/etc/systemd/system/caddy.service.d/20-node-caddyfile.conf" <<'EOF'
+[Service]
+Environment=NODE_CADDY_CONFIG=/etc/caddy/Caddyfile
+ExecStart=
+ExecStart=/usr/bin/caddy run --environ --config ${NODE_CADDY_CONFIG} --adapter caddyfile
+EOF
+    chmod 0644 "${ROOTFS}/etc/systemd/system/caddy.service.d/20-node-caddyfile.conf"
   fi
 
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge-caddy-reload.path" <<'EOF'

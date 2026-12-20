@@ -1349,6 +1349,8 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             node_src.write_text(
                 "NODE_APPS_STATE_WRAP_KEY=wrap_secret_0123456789abcdef\n"
                 "NODE_THEME_B64=eyJ0aXRsZSI6IlImRCJ9\n"
+                "NODE_IPV6=2602:f41c:0:775::1\n"
+                "NODE_IPV6_PREFIX=2602:f41c:0:775::/64\n"
                 "ARBLARG_BLOCKED_DOMAINS=bad.example\n"
                 "SOCIAL_PDS_BLOCKED_DOMAINS=spam.example\n",
                 encoding="utf-8",
@@ -1361,8 +1363,16 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             out_n = node_dst.read_text(encoding="utf-8")
             self.assertIn("NODE_APPS_STATE_WRAP_KEY=wrap_secret_0123456789abcdef", out_n)
             self.assertIn("NODE_THEME_B64=eyJ0aXRsZSI6IlImRCJ9", out_n)
+            self.assertIn("NODE_IPV6=2602:f41c:0:775::1", out_n)
+            self.assertIn("NODE_IPV6_PREFIX=2602:f41c:0:775::/64", out_n)
             self.assertIn("ARBLARG_BLOCKED_DOMAINS=bad.example", out_n)
             self.assertIn("SOCIAL_PDS_BLOCKED_DOMAINS=spam.example", out_n)
+
+        # Dedicated node IPv6 RA + ECH Caddyfile.edge invariants.
+        self.assertIn("net.ipv6.conf.all.accept_ra = 2", build_src)
+        self.assertIn("net.ipv6.conf.default.accept_ra = 2", build_src)
+        self.assertIn("Caddyfile.edge", build_src)
+        self.assertIn("20-node-caddyfile.conf", build_src)
 
 
 if __name__ == "__main__":

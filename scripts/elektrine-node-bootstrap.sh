@@ -1132,6 +1132,8 @@ load_node_env() {
   NODE_CONTROL_PLANE_HOST=""
   NODE_ROLE_MASK_DIGEST=""
   NODE_CUSTOM_DOMAIN=""
+  NODE_IPV6=""
+  NODE_IPV6_PREFIX=""
   NODE_PUBLIC_IFACE=""
   NODE_TLS_CERT_SHA256=""
   NODE_HEARTBEAT_INTERVAL_SECS="60"
@@ -1234,6 +1236,8 @@ load_node_env() {
       NODE_CONTROL_PLANE_HOST) NODE_CONTROL_PLANE_HOST="$val" ;;
       NODE_ROLE_MASK_DIGEST) NODE_ROLE_MASK_DIGEST="$val" ;;
       NODE_CUSTOM_DOMAIN) NODE_CUSTOM_DOMAIN="$val" ;;
+      NODE_IPV6) NODE_IPV6="$val" ;;
+      NODE_IPV6_PREFIX) NODE_IPV6_PREFIX="$val" ;;
       NODE_PUBLIC_IFACE) NODE_PUBLIC_IFACE="$val" ;;
       NODE_HEARTBEAT_INTERVAL_SECS) NODE_HEARTBEAT_INTERVAL_SECS="$val" ;;
       NODE_KT_WITNESS_PUBLIC_KEY) NODE_KT_WITNESS_PUBLIC_KEY="$val" ;;
@@ -1305,6 +1309,27 @@ load_node_env() {
     NODE_CUSTOM_DOMAIN="$(_normalize_hostname "$NODE_CUSTOM_DOMAIN")"
     if [[ ! "$NODE_CUSTOM_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
       echo "elektrine-node-bootstrap: ERROR invalid NODE_CUSTOM_DOMAIN: ${NODE_CUSTOM_DOMAIN}" >&2
+      return 1
+    fi
+  fi
+
+  if [[ -n "$NODE_IPV6" ]]; then
+    NODE_IPV6="$(_trim_lower "$NODE_IPV6")"
+    if [[ ! "$NODE_IPV6" =~ ^[23][0-9a-f]{3}:[0-9a-f:]+$ || "$NODE_IPV6" == */* ]]; then
+      echo "elektrine-node-bootstrap: ERROR invalid NODE_IPV6: ${NODE_IPV6}" >&2
+      return 1
+    fi
+  fi
+
+  if [[ -n "$NODE_IPV6_PREFIX" ]]; then
+    NODE_IPV6_PREFIX="$(_trim_lower "$NODE_IPV6_PREFIX")"
+    if [[ ! "$NODE_IPV6_PREFIX" =~ ^[23][0-9a-f]{3}:[0-9a-f:]+/([4-9][0-9]|1[01][0-9]|12[0-8])$ ]]; then
+      echo "elektrine-node-bootstrap: ERROR invalid NODE_IPV6_PREFIX: ${NODE_IPV6_PREFIX}" >&2
+      return 1
+    fi
+    local v6_plen="${NODE_IPV6_PREFIX#*/}"
+    if (( v6_plen < 48 || v6_plen > 128 )); then
+      echo "elektrine-node-bootstrap: ERROR invalid NODE_IPV6_PREFIX length: ${NODE_IPV6_PREFIX}" >&2
       return 1
     fi
   fi
@@ -1583,16 +1608,36 @@ ELEKTRINE_TLS_KEY=${tls_key}"
     _write_atomic "$mta_env" 0600 "$mta_body"
   fi
 
+  local node_acme_email="acme@elektrine.com"
+  if [[ -n "${NODE_PUBLIC_ID:-}" && "${NODE_PUBLIC_ID}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    node_acme_email="acme+${NODE_PUBLIC_ID}@elektrine.com"
+  fi
+  local use_edge_ech_caddy=0
+  if [[ "$has_edge" -eq 1 && -n "${EDGE_SITE_TOKEN:-}" && -n "${NODE_HOSTNAME:-}" ]]; then
+    use_edge_ech_caddy=1
+  fi
+
   if role_enabled "$NODE_ROLES" "edge_proxy" || role_enabled "$NODE_ROLES" "ohttp_relay"; then
     local edge_env="${NODE_ROLE_ENV_DIR}/edge.env"
     local edge_ohttp_gw="${EDGE_OHTTP_GATEWAY_URL:-https://${NODE_CONTROL_PLANE_HOST:-elektrine.com}/api/ohttp}"
     local edge_token="${EDGE_SITE_TOKEN:-$NODE_API_KEY}"
+    local extra_tls_domains="" seen_extra_tls="," extra_host=""
+    for extra_host in "${NODE_HOSTNAME:-}" "${NODE_CUSTOM_DOMAIN:-}" "${ARBLARG_DOMAIN:-}" "${SOCIAL_PDS_DOMAIN:-}"; do
+      if [[ -n "$extra_host" && "$seen_extra_tls" != *",${extra_host},"* ]]; then
+        seen_extra_tls="${seen_extra_tls}${extra_host},"
+        if [[ -n "$extra_tls_domains" ]]; then
+          extra_tls_domains="${extra_tls_domains},${extra_host}"
+        else
+          extra_tls_domains="${extra_host}"
+        fi
+      fi
+    done
     local edge_body
     edge_body="EDGE_SITE_NAME=${NODE_HOSTNAME}
 EDGE_CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
 EDGE_SITE_TOKEN=${edge_token}
 EDGE_OHTTP_GATEWAY_URL=${edge_ohttp_gw}
-EDGE_EXTRA_TLS_DOMAINS=${NODE_HOSTNAME}
+EDGE_EXTRA_TLS_DOMAINS=${extra_tls_domains}
 EDGE_PRODUCTION=1"
     if [[ -n "${EDGE_SITE_HMAC_SECRET:-}" ]]; then
       edge_body="${edge_body}
@@ -1609,8 +1654,14 @@ EDGE_SITE_HMAC_SECRET=${EDGE_SITE_HMAC_SECRET}"
     local caddy_acme_env="${NODE_CADDY_ACME_ENV:-$(dirname "$NODE_ROLE_ENV_DIR")/caddy-acme.env}"
     local caddy_acme_body
     caddy_acme_body="EDGE_CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
-EDGE_SITE_TOKEN=${edge_token}"
-    if [[ -n "${EDGE_ECH_PUBLIC_NAME:-}" ]]; then
+EDGE_SITE_TOKEN=${edge_token}
+EDGE_ACME_EMAIL=${node_acme_email}"
+    if [[ "$use_edge_ech_caddy" -eq 1 ]]; then
+      local ech_public_name="${EDGE_ECH_PUBLIC_NAME:-${NODE_HOSTNAME}}"
+      caddy_acme_body="${caddy_acme_body}
+EDGE_ECH_PUBLIC_NAME=${ech_public_name}
+NODE_CADDY_CONFIG=/etc/caddy/Caddyfile.edge"
+    elif [[ -n "${EDGE_ECH_PUBLIC_NAME:-}" ]]; then
       caddy_acme_body="${caddy_acme_body}
 EDGE_ECH_PUBLIC_NAME=${EDGE_ECH_PUBLIC_NAME}"
     fi
@@ -1987,7 +2038,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
     }
     issuer acme {
       dir https://acme.zerossl.com/v2/DV90
-      email acme@elektrine.com
+      email ${node_acme_email}
       dns elektrine
       propagation_delay 5s
       propagation_timeout 90s
@@ -2004,22 +2055,46 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
     Alt-Svc `h3=":443"; ma=86400`
     defer
   }'
-    # When node apps (arblarg_node/social_pds/ap_relay) are also enabled, node-apps.caddy
-    # owns the NODE_HOSTNAME site block (and forwards /ohttp + /_edge/* to 127.0.0.1:18082)
-    # so Caddy never fails startup with a duplicate site address definition.
-    if [[ -n "${NODE_HOSTNAME:-}" && "$has_node_apps" -eq 0 ]]; then
-      node_host_block="https://${NODE_HOSTNAME}:18443 {
-  bind 127.0.0.1
-  tls {
+    local edge_node_tls_block=""
+    local edge_catchall_tls_block=""
+    if [[ "$use_edge_ech_caddy" -eq 1 ]]; then
+      # Caddyfile.edge configures global `acme_dns elektrine`, per-node `email`, and
+      # `ech {$EDGE_ECH_PUBLIC_NAME}`. Keep site blocks free of duplicate issuer lists
+      # so Caddy merges the ECH public_name policy cleanly with zero ambiguity.
+      edge_node_tls_block=""
+      edge_catchall_tls_block="  tls {
+    on_demand
+  }"
+    else
+      edge_node_tls_block="  tls {
 ${dns_issuer_block}    issuer acme {
       disable_tlsalpn_challenge
     }
     issuer acme {
       dir https://acme.zerossl.com/v2/DV90
-      email acme@elektrine.com
+      email ${node_acme_email}
       disable_tlsalpn_challenge
     }
-  }
+  }"
+      edge_catchall_tls_block="  tls {
+    on_demand
+${dns_issuer_block}    issuer acme {
+      disable_tlsalpn_challenge
+    }
+    issuer acme {
+      dir https://acme.zerossl.com/v2/DV90
+      email ${node_acme_email}
+      disable_tlsalpn_challenge
+    }
+  }"
+    fi
+    # When node apps (arblarg_node/social_pds/ap_relay) are also enabled, node-apps.caddy
+    # owns the NODE_HOSTNAME site block (and forwards /ohttp + /_edge/* to 127.0.0.1:18082)
+    # so Caddy never fails startup with a duplicate site address definition.
+    if [[ -n "${NODE_HOSTNAME:-}" && "$has_node_apps" -eq 0 ]]; then
+      node_host_block="https://${NODE_HOSTNAME}:18443 {
+  bind 127.0.0.1${edge_node_tls_block:+
+${edge_node_tls_block}}
   log {
     output discard
   }
@@ -2054,17 +2129,7 @@ ${alt_svc_block}
 
 ${node_host_block}https://:18443 {
   bind 127.0.0.1
-  tls {
-    on_demand
-${dns_issuer_block}    issuer acme {
-      disable_tlsalpn_challenge
-    }
-    issuer acme {
-      dir https://acme.zerossl.com/v2/DV90
-      email acme@elektrine.com
-      disable_tlsalpn_challenge
-    }
-  }
+${edge_catchall_tls_block}
   log {
     output discard
   }
@@ -2093,9 +2158,11 @@ ${alt_svc_block}
     chown 0:10001 "$edge_caddy_dir" 2>/dev/null || true
 
     local site_addrs=""
+    local extra_on_demand_addrs=""
     local listen_suffix=""
     local bind_line=""
     local tls_block=""
+    local extra_tls_block=""
     local apps_alt_svc_block=""
     if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
       listen_suffix=":18443"
@@ -2105,16 +2172,34 @@ ${alt_svc_block}
     Alt-Svc `h3=":443"; ma=86400`
     defer
   }'
-      tls_block="  tls {
+      if [[ "$use_edge_ech_caddy" -eq 1 ]]; then
+        tls_block=""
+        extra_tls_block="  tls {
+    on_demand
+  }"
+      else
+        tls_block="  tls {
 ${dns_issuer_block}    issuer acme {
       disable_tlsalpn_challenge
     }
     issuer acme {
       dir https://acme.zerossl.com/v2/DV90
-      email acme@elektrine.com
+      email ${node_acme_email}
       disable_tlsalpn_challenge
     }
   }"
+        extra_tls_block="  tls {
+    on_demand
+${dns_issuer_block}    issuer acme {
+      disable_tlsalpn_challenge
+    }
+    issuer acme {
+      dir https://acme.zerossl.com/v2/DV90
+      email ${node_acme_email}
+      disable_tlsalpn_challenge
+    }
+  }"
+      fi
     else
       # Base /etc/caddy/Caddyfile sets global `https_port 18443` for edge_proxy L7 proxying.
       # When running node apps standalone (without elektrine-edge on :443), explicitly bind :443
@@ -2124,22 +2209,42 @@ ${dns_issuer_block}    issuer acme {
 ${dns_issuer_block}    issuer acme
     issuer acme {
       dir https://acme.zerossl.com/v2/DV90
-      email acme@elektrine.com
+      email ${node_acme_email}
     }
   }"
     fi
     local app_site_host=""
     local seen_site_hosts=","
-    for app_site_host in "${NODE_HOSTNAME:-}" "${NODE_CUSTOM_DOMAIN:-}" "${ARBLARG_DOMAIN:-}" "${SOCIAL_PDS_DOMAIN:-}"; do
-      if [[ -n "$app_site_host" && "$seen_site_hosts" != *",${app_site_host},"* ]]; then
-        seen_site_hosts="${seen_site_hosts}${app_site_host},"
-        if [[ -n "$site_addrs" ]]; then
-          site_addrs="${site_addrs}, https://${app_site_host}${listen_suffix}"
-        else
-          site_addrs="https://${app_site_host}${listen_suffix}"
-        fi
+    if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
+      # Keep NODE_HOSTNAME eagerly managed (also serving as ECH public_name), while
+      # placing additional custom/app domains on an on_demand site block so MX-only
+      # NODE_CUSTOM_DOMAINs served by platform edge never eagerly burn ACME rate limits.
+      if [[ -n "${NODE_HOSTNAME:-}" ]]; then
+        seen_site_hosts="${seen_site_hosts}${NODE_HOSTNAME},"
+        site_addrs="https://${NODE_HOSTNAME}${listen_suffix}"
       fi
-    done
+      for app_site_host in "${NODE_CUSTOM_DOMAIN:-}" "${ARBLARG_DOMAIN:-}" "${SOCIAL_PDS_DOMAIN:-}"; do
+        if [[ -n "$app_site_host" && "$seen_site_hosts" != *",${app_site_host},"* ]]; then
+          seen_site_hosts="${seen_site_hosts}${app_site_host},"
+          if [[ -n "$extra_on_demand_addrs" ]]; then
+            extra_on_demand_addrs="${extra_on_demand_addrs}, https://${app_site_host}${listen_suffix}"
+          else
+            extra_on_demand_addrs="https://${app_site_host}${listen_suffix}"
+          fi
+        fi
+      done
+    else
+      for app_site_host in "${NODE_HOSTNAME:-}" "${NODE_CUSTOM_DOMAIN:-}" "${ARBLARG_DOMAIN:-}" "${SOCIAL_PDS_DOMAIN:-}"; do
+        if [[ -n "$app_site_host" && "$seen_site_hosts" != *",${app_site_host},"* ]]; then
+          seen_site_hosts="${seen_site_hosts}${app_site_host},"
+          if [[ -n "$site_addrs" ]]; then
+            site_addrs="${site_addrs}, https://${app_site_host}${listen_suffix}"
+          else
+            site_addrs="https://${app_site_host}${listen_suffix}"
+          fi
+        fi
+      done
+    fi
     if [[ -z "$site_addrs" ]]; then
       site_addrs="https://${listen_suffix}"
     fi
@@ -2210,9 +2315,13 @@ ${dns_issuer_block}    issuer acme
 "
     fi
 
-    local apps_caddy_snippet="${standalone_http_block}${site_addrs} {
-${bind_line}
-${tls_block}
+    local extra_apps_block=""
+    if [[ -n "$extra_on_demand_addrs" ]]; then
+      extra_apps_block="
+
+${extra_on_demand_addrs} {${bind_line:+
+${bind_line}}${extra_tls_block:+
+${extra_tls_block}}
   log {
     output discard
   }${apps_alt_svc_block}${routes}
@@ -2220,10 +2329,53 @@ ${tls_block}
     reverse_proxy ${default_upstream}
   }
 }"
+    fi
+
+    local apps_caddy_snippet="${standalone_http_block}${site_addrs} {${bind_line:+
+${bind_line}}${tls_block:+
+${tls_block}}
+  log {
+    output discard
+  }${apps_alt_svc_block}${routes}
+  handle {
+    reverse_proxy ${default_upstream}
+  }
+}${extra_apps_block}"
     _write_atomic "${edge_caddy_dir}/node-apps.caddy" 0640 "$apps_caddy_snippet"
     chown 0:10001 "${edge_caddy_dir}/node-apps.caddy" 2>/dev/null || true
   else
     rm -f "${edge_caddy_dir}/node-apps.caddy"
+  fi
+}
+
+configure_node_ipv6() {
+  local iface="${NODE_PUBLIC_IFACE:-}"
+  if [[ -z "$iface" ]]; then
+    iface="$(detect_public_iface)"
+  fi
+  NODE_PUBLIC_IFACE="$iface"
+  [[ -n "$iface" && "$iface" =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || return 0
+
+  # Ensure Router Advertisements stay accepted on the public interface even when
+  # net.ipv6.conf.all.forwarding=1 is active for Maid WireGuard exit forwarding.
+  if [[ -w "/proc/sys/net/ipv6/conf/${iface}/accept_ra" ]]; then
+    printf '2\n' > "/proc/sys/net/ipv6/conf/${iface}/accept_ra" 2>/dev/null || true
+  fi
+
+  [[ -n "${NODE_IPV6:-}" ]] || return 0
+  command -v ip >/dev/null 2>&1 || return 0
+
+  local prefix_len="64"
+  if [[ -n "${NODE_IPV6_PREFIX:-}" && "${NODE_IPV6_PREFIX}" == */* ]]; then
+    local parsed_plen="${NODE_IPV6_PREFIX#*/}"
+    if [[ "$parsed_plen" =~ ^[0-9]+$ ]] && (( parsed_plen >= 48 && parsed_plen <= 128 )); then
+      prefix_len="$parsed_plen"
+    fi
+  fi
+
+  if ! ip -6 addr show dev "$iface" scope global 2>/dev/null | grep -qiF "$NODE_IPV6"; then
+    echo "elektrine-node-bootstrap: configuring static IPv6 ${NODE_IPV6}/${prefix_len} on ${iface}"
+    ip -6 addr replace "${NODE_IPV6}/${prefix_len}" dev "$iface" 2>/dev/null || true
   fi
 }
 
@@ -2410,6 +2562,8 @@ restore_node_caddy_cache() {
     && [[ -d "${caddy_stage}/run/caddy" ]]; then
     install -d -m 0700 "$caddy_dir"
     cp -a "${caddy_stage}/run/caddy/." "${caddy_dir}/"
+    # Never carry pre-reboot CertMagic issuance locks across boots.
+    rm -rf "${caddy_dir}/locks" 2>/dev/null || true
     if [[ "$caddy_dir" == "/run/caddy" ]]; then
       chown -R caddy:caddy /run/caddy 2>/dev/null || true
     fi
@@ -2631,6 +2785,7 @@ main() {
       _write_atomic "$NODE_ROLE_MASK_FILE" 0644 "$NODE_COMPUTED_ROLE_MASK_DIGEST"
       echo "elektrine-node-bootstrap: verified roles=${NODE_ROLES} rspamd=${NODE_RSPAMD_ENABLED} role_mask_digest=${NODE_COMPUTED_ROLE_MASK_DIGEST}"
 
+      configure_node_ipv6
       apply_node_firewall
       configure_role_runtime_env
       # Pre-generate the node attestation Ed25519 key BEFORE starting any role

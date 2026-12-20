@@ -352,11 +352,13 @@ assert_contains "$apps_caddy_content" "path /chat /chat/*" "node-apps.caddy rout
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18420" "node-apps.caddy routes social_pds"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18430" "node-apps.caddy routes ap_relay"
 assert_contains "$apps_caddy_content" "dir https://acme.zerossl.com/v2/DV90" "standalone node-apps.caddy configures ZeroSSL ACME fallback"
-assert_contains "$apps_caddy_content" "email acme@elektrine.com" "standalone node-apps.caddy sets ACME email for ZeroSSL fallback"
+assert_contains "$apps_caddy_content" "email acme+nod_apps01@elektrine.com" "standalone node-apps.caddy sets per-node ACME email for ZeroSSL fallback"
 
-# Regression: combining edge_proxy + node apps must NOT duplicate https://${NODE_HOSTNAME}:18443 across caddy snippets.
+# Regression: combining edge_proxy + node apps uses Caddyfile.edge (ECH + global acme_dns),
+# omits duplicate NODE_HOSTNAME across snippets, and puts extra custom domains on on_demand.
 combo_caddy_dir="${TMP_ROOT}/combo_caddy"
 combo_env_dir="${TMP_ROOT}/combo_role_env"
+combo_acme_env="${TMP_ROOT}/combo_caddy_acme.env"
 mkdir -p "$combo_caddy_dir" "$combo_env_dir"
 (
   NODE_ROLES="edge_proxy,ohttp_relay,arblarg_node,social_pds,ap_relay"
@@ -368,25 +370,32 @@ mkdir -p "$combo_caddy_dir" "$combo_env_dir"
   ELEKTRINE_API_BASE_URL="https://elektrine.com"
   NODE_ROLE_ENV_DIR="$combo_env_dir"
   NODE_CADDY_SNIPPET_DIR="$combo_caddy_dir"
+  NODE_CADDY_ACME_ENV="$combo_acme_env"
   NODE_RUN_DIR="${TMP_ROOT}/combo_run"
   mkdir -p "$NODE_RUN_DIR"
   configure_role_runtime_env
 )
 combo_edge_caddy="$(cat "${combo_caddy_dir}/node-edge.caddy")"
 combo_apps_caddy="$(cat "${combo_caddy_dir}/node-apps.caddy")"
+combo_acme_content="$(cat "$combo_acme_env")"
+combo_edge_env_content="$(cat "${combo_env_dir}/edge.env")"
 assert_not_contains "$combo_edge_caddy" "https://combo01.nodes.elektrine.com:18443" "node-edge.caddy omits duplicate NODE_HOSTNAME site block when node apps are enabled"
-assert_contains "$combo_edge_caddy" "dir https://acme.zerossl.com/v2/DV90" "node-edge.caddy configures ZeroSSL ACME fallback"
-assert_contains "$combo_edge_caddy" "email acme@elektrine.com" "node-edge.caddy sets ACME email for ZeroSSL fallback"
-assert_contains "$combo_apps_caddy" "https://combo01.nodes.elektrine.com:18443, https://social.combo.example:18443" "node-apps.caddy owns NODE_HOSTNAME:18443 and custom domain when edge_proxy is also enabled"
-assert_contains "$combo_apps_caddy" "disable_tlsalpn_challenge" "node-apps.caddy configures ACME TLS for :18443 behind sni_router"
-assert_contains "$combo_apps_caddy" "dir https://acme.zerossl.com/v2/DV90" "node-apps.caddy behind sni_router configures ZeroSSL ACME fallback"
-assert_contains "$combo_apps_caddy" "email acme@elektrine.com" "node-apps.caddy behind sni_router sets ACME email for ZeroSSL fallback"
+assert_contains "$combo_edge_caddy" "on_demand" "node-edge.caddy enables on_demand TLS on catch-all :18443"
+assert_contains "$combo_acme_content" "NODE_CADDY_CONFIG=/etc/caddy/Caddyfile.edge" "edge_proxy selects Caddyfile.edge with ECH and global acme_dns"
+assert_contains "$combo_acme_content" "EDGE_ECH_PUBLIC_NAME=combo01.nodes.elektrine.com" "edge_proxy exports NODE_HOSTNAME as ECH public_name"
+assert_contains "$combo_acme_content" "EDGE_ACME_EMAIL=acme+nod_combo01@elektrine.com" "edge_proxy sets unique per-node ACME email"
+assert_contains "$combo_edge_env_content" "EDGE_EXTRA_TLS_DOMAINS=combo01.nodes.elektrine.com,social.combo.example" "edge.env permits custom domain for on_demand TLS"
+assert_contains "$combo_apps_caddy" "https://combo01.nodes.elektrine.com:18443 {" "node-apps.caddy owns primary NODE_HOSTNAME:18443 block"
+assert_contains "$combo_apps_caddy" "https://social.combo.example:18443 {" "node-apps.caddy isolates extra custom domain into separate on_demand block"
+assert_contains "$combo_apps_caddy" "on_demand" "node-apps.caddy uses on_demand for extra custom domains so MX domains do not burn ACME rate limits"
 assert_contains "$combo_apps_caddy" "path /ohttp /ohttp/* /_edge/*" "node-apps.caddy forwards OHTTP and edge control paths to 127.0.0.1:18082"
 assert_contains "$combo_apps_caddy" "path /chat /chat/*" "node-apps.caddy exposes Arblarg UI at /chat alongside social_pds"
 
-# Regression: edge-only node-edge.caddy configures ZeroSSL fallback on both NODE_HOSTNAME and on-demand blocks.
+# Regression: edge-only node-edge.caddy uses Caddyfile.edge (ECH + global acme_dns) while
+# ohttp_relay-only (no edge_proxy) keeps explicit DNS-01 + ZeroSSL fallback blocks.
 edge_only_caddy_dir="${TMP_ROOT}/edge_only_caddy"
 edge_only_env_dir="${TMP_ROOT}/edge_only_role_env"
+edge_only_acme_env="${TMP_ROOT}/edge_only_acme.env"
 mkdir -p "$edge_only_caddy_dir" "$edge_only_env_dir"
 (
   NODE_ROLES="edge_proxy,ohttp_relay"
@@ -397,14 +406,34 @@ mkdir -p "$edge_only_caddy_dir" "$edge_only_env_dir"
   ELEKTRINE_API_BASE_URL="https://elektrine.com"
   NODE_ROLE_ENV_DIR="$edge_only_env_dir"
   NODE_CADDY_SNIPPET_DIR="$edge_only_caddy_dir"
+  NODE_CADDY_ACME_ENV="$edge_only_acme_env"
   NODE_RUN_DIR="${TMP_ROOT}/edge_only_run"
   mkdir -p "$NODE_RUN_DIR"
   configure_role_runtime_env
 )
 edge_only_caddy="$(cat "${edge_only_caddy_dir}/node-edge.caddy")"
 assert_contains "$edge_only_caddy" "https://edge01.nodes.elektrine.com:18443" "edge-only node-edge.caddy defines NODE_HOSTNAME site block"
-assert_contains "$edge_only_caddy" "dir https://acme.zerossl.com/v2/DV90" "edge-only node-edge.caddy configures ZeroSSL ACME fallback"
-assert_eq "4" "$(grep -c 'dir https://acme.zerossl.com/v2/DV90' "${edge_only_caddy_dir}/node-edge.caddy")" "edge-only node-edge.caddy has ZeroSSL fallback for DNS-01 and HTTP-01 on both blocks"
+assert_contains "$(cat "$edge_only_acme_env")" "NODE_CADDY_CONFIG=/etc/caddy/Caddyfile.edge" "edge-only selects Caddyfile.edge for ECH + global acme_dns"
+
+ohttp_only_caddy_dir="${TMP_ROOT}/ohttp_only_caddy"
+ohttp_only_env_dir="${TMP_ROOT}/ohttp_only_role_env"
+mkdir -p "$ohttp_only_caddy_dir" "$ohttp_only_env_dir"
+(
+  NODE_ROLES="ohttp_relay"
+  NODE_PUBLIC_ID="nod_ohttp01"
+  NODE_HOSTNAME="ohttp01.nodes.elektrine.com"
+  NODE_API_KEY="node-secret-ohttp"
+  EDGE_SITE_TOKEN="ess_ohttp_token"
+  ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_ROLE_ENV_DIR="$ohttp_only_env_dir"
+  NODE_CADDY_SNIPPET_DIR="$ohttp_only_caddy_dir"
+  NODE_RUN_DIR="${TMP_ROOT}/ohttp_only_run"
+  mkdir -p "$NODE_RUN_DIR"
+  configure_role_runtime_env
+)
+ohttp_only_caddy="$(cat "${ohttp_only_caddy_dir}/node-edge.caddy")"
+assert_contains "$ohttp_only_caddy" "email acme+nod_ohttp01@elektrine.com" "ohttp-only node-edge.caddy uses per-node ACME email"
+assert_eq "4" "$(grep -c 'dir https://acme.zerossl.com/v2/DV90' "${ohttp_only_caddy_dir}/node-edge.caddy")" "ohttp-only node-edge.caddy has ZeroSSL fallback for DNS-01 and HTTP-01 on both blocks"
 
 # -- 5. Signed Attestation Metadata & SEV-SNP REPORT_DATA Binding ------------
 
@@ -1763,6 +1792,34 @@ assert_contains "$(cat "$apps_restore_log")" "--domain node-apps-state" "restore
 assert_contains "$(cat "$apps_restore_log")" "--wrap-key-env ${wrap_env_file}" "restore_node_apps_state passes node.env as --wrap-key-env"
 assert_contains "$(cat "$apps_restore_log")" "--min-seq 7" "restore_node_apps_state enforces cmdline elektrine.node_apps_min_seq"
 assert_eq "$(cat "${apps_restore_root}/apps/social-pds/state.json")" '{"restored":true}' "restore_node_apps_state populates apps directory"
+
+# -- NODE_IPV6 & NODE_IPV6_PREFIX validation ----------------------------------
+v6_env_file="${TMP_ROOT}/v6_node.env"
+v6_digest="$(compute_role_mask_digest "edge_proxy" "false")"
+cat > "$v6_env_file" <<EOF
+NODE_PUBLIC_ID=nod_ipv601
+NODE_HOSTNAME=ipv601.nodes.elektrine.net
+NODE_ROLES=edge_proxy
+NODE_ROLE_MASK_DIGEST=${v6_digest}
+NODE_API_KEY=key_v6
+NODE_IPV6=2602:F41C:0:775::1
+NODE_IPV6_PREFIX=2602:F41C:0:775::/64
+EOF
+( load_node_env "$v6_env_file" && [[ "$NODE_IPV6" == "2602:f41c:0:775::1" && "$NODE_IPV6_PREFIX" == "2602:f41c:0:775::/64" ]] )
+assert_eq "$?" "0" "load_node_env accepts and normalizes public NODE_IPV6 and NODE_IPV6_PREFIX"
+
+bad_v6_env="${TMP_ROOT}/bad_v6_node.env"
+cat > "$bad_v6_env" <<EOF
+NODE_PUBLIC_ID=nod_ipv602
+NODE_HOSTNAME=ipv602.nodes.elektrine.net
+NODE_ROLES=edge_proxy
+NODE_ROLE_MASK_DIGEST=${v6_digest}
+NODE_API_KEY=key_v6
+NODE_IPV6=fe80::1
+EOF
+bad_v6_rc=0
+( load_node_env "$bad_v6_env" >/dev/null 2>&1 ) || bad_v6_rc=$?
+assert_eq "$([[ "$bad_v6_rc" -ne 0 ]] && echo rejected || echo accepted)" "rejected" "load_node_env rejects link-local NODE_IPV6"
 
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
