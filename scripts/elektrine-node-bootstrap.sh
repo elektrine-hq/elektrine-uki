@@ -2377,6 +2377,16 @@ configure_node_ipv6() {
     echo "elektrine-node-bootstrap: configuring static IPv6 ${NODE_IPV6}/${prefix_len} on ${iface}"
     ip -6 addr replace "${NODE_IPV6}/${prefix_len}" dev "$iface" 2>/dev/null || true
   fi
+
+  if ! ip -6 route show default dev "$iface" 2>/dev/null | grep -q '^default'; then
+    local v6_gw=""
+    v6_gw="$(ip -6 neigh show dev "$iface" 2>/dev/null | awk '$0 ~ /router/ && $1 ~ /^fe80:/ {print $1; exit}' || true)"
+    if [[ -z "$v6_gw" ]]; then
+      v6_gw="fe80::1"
+    fi
+    echo "elektrine-node-bootstrap: configuring fallback IPv6 default route via ${v6_gw} on ${iface}"
+    ip -6 route replace default via "$v6_gw" dev "$iface" onlink 2>/dev/null || true
+  fi
 }
 
 apply_node_firewall() {

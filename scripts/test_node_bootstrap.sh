@@ -1821,6 +1821,35 @@ bad_v6_rc=0
 ( load_node_env "$bad_v6_env" >/dev/null 2>&1 ) || bad_v6_rc=$?
 assert_eq "$([[ "$bad_v6_rc" -ne 0 ]] && echo rejected || echo accepted)" "rejected" "load_node_env rejects link-local NODE_IPV6"
 
+# Verify configure_node_ipv6 assigns static IPv6 + fallback fe80::1 default route when RA route is absent.
+v6_mock_bin="${TMP_ROOT}/v6_mock_bin"
+v6_ip_log="${TMP_ROOT}/v6_ip.log"
+mkdir -p "$v6_mock_bin"
+cat > "${v6_mock_bin}/ip" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${v6_ip_log}"
+if [[ "\$1 \$2 \$3" == "-6 addr show" ]]; then
+  exit 0
+fi
+if [[ "\$1 \$2 \$3" == "-6 route show" ]]; then
+  exit 0
+fi
+if [[ "\$1 \$2 \$3" == "-6 neigh show" ]]; then
+  exit 0
+fi
+exit 0
+EOF
+chmod 0755 "${v6_mock_bin}/ip"
+(
+  PATH="${v6_mock_bin}:${PATH}"
+  NODE_PUBLIC_IFACE="eth0"
+  NODE_IPV6="2602:f41c:0:775::1"
+  NODE_IPV6_PREFIX="2602:f41c:0:775::/64"
+  configure_node_ipv6 >/dev/null
+)
+assert_contains "$(cat "$v6_ip_log")" "-6 addr replace 2602:f41c:0:775::1/64 dev eth0" "configure_node_ipv6 adds static IPv6 address"
+assert_contains "$(cat "$v6_ip_log")" "-6 route replace default via fe80::1 dev eth0 onlink" "configure_node_ipv6 adds fallback fe80::1 default route when RA absent"
+
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
   exit 1
