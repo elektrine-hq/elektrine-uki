@@ -108,21 +108,28 @@ PACKAGES=(
   iproute2
   iputils-ping
   ca-certificates
-  systemd-resolved
   nftables
-  iptables
   wireguard-tools
   procps
   util-linux
   openssl
   kmod
   chrony
+  unbound
+  dns-root-data
 )
 
+# Local validating Unbound runs on every UKI profile (mx, node, edge, maid),
+# avoiding third-party DNS resolvers, metadata leakage, and stub-resolver
+# UDP truncation bugs. Pure-Rust builtin mta-filter runs in-process.
 if [[ "$PROFILE" == "mx" ]]; then
-  : # Pure-Rust builtin mta-filter runs in-process inside mta-inbound/mta-outbound (no Rspamd)
-elif [[ "$PROFILE" == "edge" || "$PROFILE" == "node" ]]; then
+  PACKAGES+=(iptables)
+elif [[ "$PROFILE" == "node" ]]; then
+  PACKAGES+=(iptables caddy)
+elif [[ "$PROFILE" == "edge" ]]; then
   PACKAGES+=(caddy)
+elif [[ "$PROFILE" == "maid" ]]; then
+  PACKAGES+=(iptables)
 fi
 
 PKG_CSV="$(IFS=,; echo "${PACKAGES[*]}")"
@@ -181,7 +188,6 @@ install -d -m 0755 \
   "${ROOTFS}/etc/systemd/coredump.conf.d" \
   "${ROOTFS}/etc/security/limits.d" \
   "${ROOTFS}/etc/systemd/journald.conf.d" \
-  "${ROOTFS}/etc/systemd/resolved.conf.d" \
   "${ROOTFS}/etc/tmpfiles.d" \
   "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d" \
   "${ROOTFS}/etc/systemd/system/sysinit.target.wants" \
@@ -469,18 +475,117 @@ chmod 0644 "${ROOTFS}/etc/modules-load.d/elektrine-vpn.conf"
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/no-coredump-systemd.conf" "${ROOTFS}/etc/systemd/coredump.conf.d/90-elektrine-no-coredump.conf"
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/no-coredump-limits.conf" "${ROOTFS}/etc/security/limits.d/90-elektrine-no-coredump.conf"
 printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=32M\n' > "${ROOTFS}/etc/systemd/journald.conf.d/elektrine-maid-ram-only.conf"
-cat > "${ROOTFS}/etc/systemd/resolved.conf.d/elektrine-dot.conf" <<'EOF'
-[Resolve]
-DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net
-FallbackDNS=2620:fe::fe#dns.quad9.net 194.242.2.2#dns.mullvad.net
-Domains=~.
-DNSOverTLS=yes
-DNSSEC=yes
-LLMNR=no
-MulticastDNS=no
+# Local validating RAM-only Unbound resolver on 127.0.0.1:53 across all UKI profiles.
+# Resolves directly from root hints with QNAME minimization and DNSSEC validation
+# (RFC 5011 root trust-anchor tracking in RAM), with zero external public DNS resolvers.
+if [[ ! -f "${ROOTFS}/usr/share/dns/root.hints" || ! -f "${ROOTFS}/usr/share/dns/root.key" ]]; then
+  echo "ERROR: dns-root-data missing /usr/share/dns/root.{hints,key}" >&2
+  exit 1
+fi
+if ! grep -q "38696" "${ROOTFS}/usr/share/dns/root.key"; then
+  echo "ERROR: /usr/share/dns/root.key does not include ICANN KSK-2024 (38696)" >&2
+  exit 1
+fi
+install -d -m 0755 "${ROOTFS}/etc/unbound/unbound.conf.d"
+rm -f "${ROOTFS}/etc/unbound/unbound.conf.d/root-auto-trust-anchor-file.conf"
+cat > "${ROOTFS}/etc/unbound/unbound.conf" <<'EOF'
+include-toplevel: "/etc/unbound/unbound.conf.d/*.conf"
 EOF
-chmod 0644 "${ROOTFS}/etc/systemd/resolved.conf.d/elektrine-dot.conf"
-ln -sf /run/systemd/resolve/stub-resolv.conf "${ROOTFS}/etc/resolv.conf"
+cat > "${ROOTFS}/etc/unbound/unbound.conf.d/elektrine-local.conf" <<'EOF'
+server:
+    interface: 127.0.0.1
+    port: 53
+    do-ip4: yes
+    do-ip6: yes
+    do-udp: yes
+    do-tcp: yes
+    access-control: 127.0.0.0/8 allow
+    access-control: ::1/128 allow
+    root-hints: "/usr/share/dns/root.hints"
+    auto-trust-anchor-file: "/run/unbound/root.key"
+    qname-minimisation: yes
+    harden-glue: yes
+    harden-dnssec-stripped: yes
+    harden-below-nxdomain: yes
+    harden-referral-path: no
+    use-caps-for-id: no
+    edns-buffer-size: 1232
+    prefetch: yes
+    prefetch-key: yes
+    serve-expired: no
+    hide-identity: yes
+    hide-version: yes
+    verbosity: 0
+    log-queries: no
+    use-syslog: no
+    pidfile: ""
+    chroot: ""
+    username: "unbound"
+    num-threads: 1
+    msg-cache-size: 16m
+    rrset-cache-size: 32m
+EOF
+chmod 0644 "${ROOTFS}/etc/unbound/unbound.conf" "${ROOTFS}/etc/unbound/unbound.conf.d/elektrine-local.conf"
+cat > "${ROOTFS}/etc/systemd/system/unbound.service" <<'EOF'
+[Unit]
+Description=Elektrine Local Validating Unbound DNS Resolver (RAM-only)
+After=network-online.target elektrine-nts-sync.service
+Wants=network-online.target
+Requires=elektrine-nts-sync.service
+Before=nss-lookup.target
+Wants=nss-lookup.target
+
+[Service]
+Type=simple
+RuntimeDirectory=unbound
+RuntimeDirectoryMode=0750
+ExecStartPre=+/usr/bin/install -d -m 0750 -o unbound -g unbound /run/unbound
+ExecStartPre=+/usr/bin/install -m 0644 -o unbound -g unbound /usr/share/dns/root.key /run/unbound/root.key
+ExecStart=/usr/sbin/unbound -d -p
+Restart=always
+RestartSec=2
+LimitCORE=0
+MemoryMax=128M
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/run/unbound
+PrivateTmp=true
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+PrivateDevices=true
+DevicePolicy=closed
+InaccessiblePaths=-/.uki -/opt/elektrine-monarch -/opt/elektrine-mta -/opt/elektrine/certs -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/var/lib/kt-witness -/etc/elektrine-kt-witness.env -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/run/elektrine -/run/caddy -/run/caddy-control -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 0644 "${ROOTFS}/etc/systemd/system/unbound.service"
+rm -f "${ROOTFS}/etc/resolv.conf"
+cat > "${ROOTFS}/etc/resolv.conf" <<'EOF'
+nameserver 127.0.0.1
+options edns0 trust-ad
+EOF
+chmod 0644 "${ROOTFS}/etc/resolv.conf"
+
+# Pin NTS server IPs in /etc/hosts so chrony can bootstrap NTS time sync even
+# before DNSSEC/DoT is available or when a hypervisor boots with a skewed RTC.
+cat >> "${ROOTFS}/etc/hosts" <<'EOF'
+
+# Elektrine UKI NTS time-sync bootstrap peers (avoids DNSSEC/DoT clock deadlock at boot)
+192.36.133.197 nts.netnod.se
+2a01:3f7:2:60::9 nts.netnod.se
+192.53.103.108 ptbtime1.ptb.de
+2001:638:610:be01::108 ptbtime1.ptb.de
+192.53.103.104 ptbtime2.ptb.de
+2001:638:610:be01::104 ptbtime2.ptb.de
+94.198.159.15 ntppool1.time.nl
+2a00:d78:0:712:94:198:159:15 ntppool1.time.nl
+EOF
 
 # Authenticated Network Time Security (NTS) only; prevents a hostile hypervisor
 # from skewing guest wall-clock time via KVM clock/RTC to bypass TLS expiry or
@@ -504,8 +609,8 @@ EOF
 chmod 0644 "${ROOTFS}/etc/chrony/chrony.conf"
 cat > "${ROOTFS}/etc/systemd/system/chrony.service.d/10-elektrine-ram.conf" <<'EOF'
 [Unit]
-After=network-online.target systemd-resolved.service
-Wants=network-online.target systemd-resolved.service
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 RuntimeDirectory=chrony
@@ -697,7 +802,8 @@ install -m 0644 "${REPO_SRC}/scripts/maid/elektrine-maid-agent.service" "${ROOTF
 cat > "${ROOTFS}/etc/systemd/system/elektrine-maid-agent.service.d/10-condition.conf" <<'EOF'
 [Unit]
 ConditionPathExists=/etc/elektrine-maid-agent.env
-After=elektrine-uki-mount-data.service elektrine-nts-sync.service
+After=elektrine-uki-mount-data.service elektrine-nts-sync.service unbound.service
+Wants=unbound.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 
@@ -714,8 +820,8 @@ fi
 chroot "$ROOTFS" systemctl enable \
   systemd-networkd.service \
   systemd-networkd-wait-online.service \
-  systemd-resolved.service \
-  chrony.service
+  chrony.service \
+  unbound.service
 
 if [[ "$PROFILE" == "mx" ]]; then
   # Match UID/GID 10001 used by mta-inbound, mta-outbound, and kt-witness.
@@ -750,8 +856,8 @@ EOF
 [Unit]
 Description=Elektrine MTA Outbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
-After=network-online.target systemd-resolved.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
-Wants=network-online.target systemd-resolved.service systemd-sysctl.service
+After=network-online.target unbound.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
+Wants=network-online.target unbound.service systemd-sysctl.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 StartLimitIntervalSec=0
@@ -763,7 +869,7 @@ Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
 Environment=ELEKTRINE_DKIM_SELECTOR=default
 Environment=ELEKTRINE_FILTER_MODE=builtin
 EnvironmentFile=/opt/elektrine-mta/mta.env
-Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
+Environment=ELEKTRINE_DNS_SERVERS=127.0.0.1:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 ExecStart=/usr/local/bin/mta-outbound
@@ -801,8 +907,8 @@ EOF
 Description=Elektrine MTA Inbound Daemon
 ConditionPathExists=/opt/elektrine-mta/mta.env
 ConditionPathExists=/run/elektrine/mx-tls/fullchain.pem
-After=network-online.target systemd-resolved.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-mta-outbound.service elektrine-nts-sync.service
-Wants=network-online.target systemd-resolved.service elektrine-mta-outbound.service
+After=network-online.target unbound.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-mta-outbound.service elektrine-nts-sync.service
+Wants=network-online.target unbound.service elektrine-mta-outbound.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 StartLimitIntervalSec=0
@@ -815,7 +921,7 @@ Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
 Environment=ELEKTRINE_TLS_CERT=/run/elektrine/mx-tls/fullchain.pem
 Environment=ELEKTRINE_TLS_KEY=/run/elektrine/mx-tls/privkey.pem
 Environment=ELEKTRINE_FILTER_MODE=builtin
-Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
+Environment=ELEKTRINE_DNS_SERVERS=127.0.0.1:53
 Environment=ELEKTRINE_KT_VERIFY_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
 Environment=ELEKTRINE_INBOUND_CONTROL_LISTEN=0.0.0.0:18085
 Environment=ELEKTRINE_BAYES_STATE_PATH=/run/elektrine/mta-state/bayes.enc
@@ -1358,8 +1464,8 @@ EOF
   cat > "${ROOTFS}/etc/systemd/system/elektrine-edge.service" <<'EOF'
 [Unit]
 Description=Elektrine Confidential SEV-SNP Edge Daemon
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
-Wants=network-online.target caddy.service
+After=network-online.target unbound.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
+Wants=network-online.target unbound.service caddy.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 StartLimitIntervalSec=0
@@ -1417,7 +1523,8 @@ EOF
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/caddy.service.d"
   cat > "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf" <<'EOF'
 [Unit]
-After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service elektrine-nts-sync.service elektrine-edge.service
+After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service elektrine-nts-sync.service unbound.service elektrine-edge.service
+Wants=unbound.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 
@@ -1796,7 +1903,9 @@ table inet elektrine_guard {
     ct state invalid counter drop
     # Prevent CGNAT mesh traffic leakage onto public interfaces.
     oifname != { "lo", "wg-mesh", "wg0" } ip daddr 100.64.0.0/10 counter drop
-    # Allow encrypted DNS-over-TLS (TCP 853) for systemd-resolved.
+    # Allow local Unbound recursive DNS (UDP/TCP 53) and DNS-over-TLS (TCP 853).
+    udp dport 53 accept
+    tcp dport 53 accept
     tcp dport 853 accept
     tcp dport 25 counter drop
   }
@@ -1878,8 +1987,8 @@ EOF
 [Unit]
 Description=Elektrine MTA Outbound Daemon (Dedicated Node mta_relay role)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target systemd-resolved.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
-Wants=network-online.target systemd-resolved.service systemd-sysctl.service
+After=network-online.target unbound.service systemd-sysctl.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-nts-sync.service
+Wants=network-online.target unbound.service systemd-sysctl.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 StartLimitIntervalSec=0
@@ -1893,7 +2002,7 @@ Environment=ELEKTRINE_DKIM_SELECTOR=default
 Environment=ELEKTRINE_FILTER_MODE=builtin
 EnvironmentFile=-/run/elektrine/role-env/mta.env
 EnvironmentFile=-/opt/elektrine-mta/mta.env
-Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
+Environment=ELEKTRINE_DNS_SERVERS=127.0.0.1:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 ExecStart=/usr/local/bin/mta-outbound
@@ -1930,8 +2039,8 @@ EOF
 [Unit]
 Description=Elektrine MTA Inbound Daemon (Dedicated Node mta_relay role)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target systemd-resolved.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-mta-outbound.service elektrine-nts-sync.service
-Wants=network-online.target systemd-resolved.service elektrine-mta-outbound.service
+After=network-online.target unbound.service systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-mta-outbound.service elektrine-nts-sync.service
+Wants=network-online.target unbound.service elektrine-mta-outbound.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 StartLimitIntervalSec=0
@@ -1943,7 +2052,7 @@ Environment=ELEKTRINE_SMTP_LISTEN_V4=0.0.0.0:25
 Environment=ELEKTRINE_SMTP_LISTEN_V6=[::]:25
 Environment=ELEKTRINE_OUTBOUND_HTTP_URL=http://127.0.0.1:18080
 Environment=ELEKTRINE_FILTER_MODE=builtin
-Environment=ELEKTRINE_DNS_SERVERS=127.0.0.53:53
+Environment=ELEKTRINE_DNS_SERVERS=127.0.0.1:53
 Environment=ELEKTRINE_KT_VERIFY_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe
 Environment=ELEKTRINE_BAYES_STATE_PATH=/run/elektrine/mta-state/bayes.enc
 Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/run/elektrine/mta-state/mx-tls.enc
@@ -2242,8 +2351,8 @@ EOF
     cat > "${ROOTFS}/etc/systemd/system/elektrine-node-bootstrap.service" <<'EOF'
 [Unit]
 Description=Elektrine Dedicated Node Role-Mask Verifier, Firewall, and SEV-SNP Attestor
-After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-firewall.service elektrine-nts-sync.service
-Wants=network-online.target
+After=network-online.target systemd-tmpfiles-setup.service elektrine-uki-mount-data.service elektrine-firewall.service elektrine-nts-sync.service unbound.service
+Wants=network-online.target unbound.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 Before=elektrine-uki-boot-status.service

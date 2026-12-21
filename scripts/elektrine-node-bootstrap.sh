@@ -464,7 +464,8 @@ EOF
     ct state invalid counter drop
     # Prevent CGNAT mesh traffic leakage onto public interfaces.
     oifname != { "lo", "wg-mesh", "wg0" } ip daddr 100.64.0.0/10 counter drop
-    # Allow encrypted DNS-over-TLS (TCP 853) for systemd-resolved.
+    # Output policy is accept (permits local Unbound recursive DNS on UDP/TCP 53).
+    # Explicitly accept DoT TCP 853 as well.
     tcp dport 853 accept
 EOF
 
