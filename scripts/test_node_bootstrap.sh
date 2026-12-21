@@ -752,6 +752,10 @@ assert_contains "$kt_generated" "KT_WITNESS_LOG_PUBKEY=dGVzdHB1YmtleQ==" \
   "configure_role_runtime_env forwards KT_WITNESS_LOG_PUBKEY"
 assert_contains "$kt_generated" "KT_WITNESS_LOGS=elektrine.com/kt/v1|dGVzdHB1YmtleQ==" \
   "configure_role_runtime_env forwards KT_WITNESS_LOGS"
+assert_contains "$mta_generated" "PHOENIX_BASE_URL=https://origin.elektrine.com" \
+  "configure_role_runtime_env routes default production mta_relay PHOENIX_BASE_URL directly to origin"
+assert_contains "$mta_generated" "MTA_WEBHOOK_URL=https://origin.elektrine.com/api/mta/inbound" \
+  "configure_role_runtime_env routes default production mta_relay MTA_WEBHOOK_URL directly to origin"
 assert_contains "$mta_generated" "ELEKTRINE_PRIMARY_DOMAIN=full.nodes.elektrine.com" \
   "configure_role_runtime_env writes ELEKTRINE_PRIMARY_DOMAIN for mta-outbound"
 assert_contains "$mta_generated" "ELEKTRINE_PRIMARY_DOMAINS=full.nodes.elektrine.com" \

@@ -1592,9 +1592,16 @@ configure_role_runtime_env() {
 
   if [[ "$has_mta" -eq 1 ]]; then
     local mta_env="${NODE_ROLE_ENV_DIR}/mta.env"
+    # Route dedicated mta_relay webhooks directly to the origin host when using
+    # the default production control plane URL so large sealed inbound payloads
+    # do not traverse an extra edge proxy hop.
+    local mta_api_base="${ELEKTRINE_API_BASE_URL%/}"
+    if [[ "$mta_api_base" == "https://elektrine.com" ]]; then
+      mta_api_base="https://origin.elektrine.com"
+    fi
     local mta_body
-    mta_body="PHOENIX_BASE_URL=${ELEKTRINE_API_BASE_URL%/}
-MTA_WEBHOOK_URL=${ELEKTRINE_API_BASE_URL%/}/api/mta/inbound
+    mta_body="PHOENIX_BASE_URL=${mta_api_base}
+MTA_WEBHOOK_URL=${mta_api_base}/api/mta/inbound
 PHOENIX_API_KEY=${NODE_WEBHOOK_SECRET:-$NODE_API_KEY}
 MTA_INBOUND_API_KEY=${NODE_API_KEY}
 MTA_OUTBOUND_API_KEY=${NODE_API_KEY}
