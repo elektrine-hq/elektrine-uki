@@ -520,7 +520,7 @@ server:
     use-syslog: no
     pidfile: ""
     chroot: ""
-    username: "unbound"
+    username: ""
     num-threads: 1
     msg-cache-size: 16m
     rrset-cache-size: 32m
@@ -537,9 +537,12 @@ Wants=nss-lookup.target
 
 [Service]
 Type=simple
+User=unbound
+Group=unbound
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 RuntimeDirectory=unbound
 RuntimeDirectoryMode=0750
-ExecStartPre=+/usr/bin/install -d -m 0750 -o unbound -g unbound /run/unbound
 ExecStartPre=+/usr/bin/install -m 0644 -o unbound -g unbound /usr/share/dns/root.key /run/unbound/root.key
 ExecStart=/usr/sbin/unbound -d -p
 Restart=always
@@ -599,6 +602,7 @@ server ptbtime2.ptb.de iburst nts
 server ntppool1.time.nl iburst nts
 minsources 2
 makestep 1.0 -1
+rtcsync
 driftfile /run/chrony/chrony.drift
 ntsdumpdir /run/chrony
 nocerttimecheck 1
