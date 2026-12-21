@@ -52,14 +52,31 @@ UKI_SUITE_TREE_SHA="${UKI_SUITE_TREE_SHA:-$(git -C "$REPO_ROOT" rev-parse --shor
 UKI_DIR_TREE_SHA="${UKI_DIR_TREE_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD:deploy/uki 2>/dev/null || echo baked)}"
 # Never default public repo commits to the private monorepo HEAD (those SHAs do
 # not exist in the public GitHub mirrors and break third-party ./reproduce.sh).
-if [[ -z "${UKI_MTA_COMMIT:-}" && -e "${REPO_ROOT}/elektrine-mta/.git" ]]; then
-  UKI_MTA_COMMIT="$(git -C "${REPO_ROOT}/elektrine-mta" rev-parse HEAD 2>/dev/null || true)"
+# When building from the monorepo without subrepo .git directories, resolve the
+# matching public mirror HEAD via git ls-remote when reachable.
+UKI_GITHUB_ORG="${UKI_GITHUB_ORG:-elektrine-hq}"
+_resolve_public_mirror_commit() {
+  local subdir="$1"
+  local repo_name="$2"
+  local resolved=""
+  if [[ -e "${REPO_ROOT}/${subdir}/.git" ]]; then
+    resolved="$(git -C "${REPO_ROOT}/${subdir}" rev-parse HEAD 2>/dev/null || true)"
+  elif [[ "${UKI_RESOLVE_MIRROR_COMMITS:-1}" == "1" ]] && command -v git >/dev/null 2>&1; then
+    resolved="$(GIT_TERMINAL_PROMPT=0 git ls-remote "https://github.com/${UKI_GITHUB_ORG}/${repo_name}.git" refs/heads/main 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
+  fi
+  if [[ "$resolved" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    printf '%s' "${resolved,,}"
+  fi
+}
+
+if [[ -z "${UKI_MTA_COMMIT:-}" ]]; then
+  UKI_MTA_COMMIT="$(_resolve_public_mirror_commit "elektrine-mta" "elektrine-mta")"
 fi
-if [[ -z "${UKI_MAID_COMMIT:-}" && -e "${REPO_ROOT}/maid-node/.git" ]]; then
-  UKI_MAID_COMMIT="$(git -C "${REPO_ROOT}/maid-node" rev-parse HEAD 2>/dev/null || true)"
+if [[ -z "${UKI_MAID_COMMIT:-}" ]]; then
+  UKI_MAID_COMMIT="$(_resolve_public_mirror_commit "maid-node" "maid-node")"
 fi
-if [[ -z "${UKI_SUITE_COMMIT:-}" && -e "${REPO_ROOT}/elektrine-suite/.git" ]]; then
-  UKI_SUITE_COMMIT="$(git -C "${REPO_ROOT}/elektrine-suite" rev-parse HEAD 2>/dev/null || true)"
+if [[ -z "${UKI_SUITE_COMMIT:-}" ]]; then
+  UKI_SUITE_COMMIT="$(_resolve_public_mirror_commit "elektrine-suite" "elektrine-suite")"
 fi
 UKI_MTA_COMMIT="${UKI_MTA_COMMIT:-}"
 UKI_MAID_COMMIT="${UKI_MAID_COMMIT:-}"

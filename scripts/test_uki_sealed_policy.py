@@ -1394,6 +1394,26 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         self.assertIn("Caddyfile.edge", build_src)
         self.assertIn("20-node-caddyfile.conf", build_src)
 
+        # Node profile edge drop-in must strip CAP_BPF and CAP_NET_ADMIN where XDP is unused.
+        node_edge_match = re.search(
+            r'elektrine-edge\.service\.d/20-node\.conf" <<\'EOF\'\n(.*?)\nEOF',
+            build_src,
+            re.S,
+        )
+        self.assertIsNotNone(node_edge_match, msg="missing elektrine-edge.service.d/20-node.conf")
+        node_edge_directives = "\n".join(
+            line for line in node_edge_match.group(1).splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertIn("CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE", node_edge_directives)
+        self.assertIn("AmbientCapabilities=CAP_IPC_LOCK CAP_NET_BIND_SERVICE", node_edge_directives)
+        self.assertNotIn("CAP_BPF", node_edge_directives)
+        self.assertNotIn("CAP_NET_ADMIN", node_edge_directives)
+
+        # verify_uki_manifest.py must enforce hardened kernel cmdline flags.
+        verify_src = (SCRIPTS_DIR / "verify_uki_manifest.py").read_text(encoding="utf-8")
+        for flag in ("rdinit=/init", "init_on_alloc=1", "slab_nomerge", "oops=panic"):
+            self.assertIn(f'"{flag}"', verify_src, msg=f"verify_uki_manifest.py missing required flag {flag!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

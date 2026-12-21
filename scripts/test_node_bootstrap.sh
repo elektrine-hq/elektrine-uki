@@ -736,8 +736,22 @@ assert_contains "$edge_generated" "EDGE_SITE_HMAC_SECRET=edge_hmac_secret_val" \
   "configure_role_runtime_env forwards EDGE_SITE_HMAC_SECRET"
 assert_not_contains "$edge_generated" "EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=" \
   "configure_role_runtime_env does NOT override unit-pinned EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX"
-assert_contains "$maid_generated" "API_KEY=secret_node_api_key" \
-  "configure_role_runtime_env writes API_KEY for maid_exit"
+expected_maid_token="$(_derive_role_token "secret_node_api_key" "maid")"
+expected_mta_token="$(_derive_role_token "secret_node_api_key" "mta_relay")"
+assert_contains "$maid_generated" "API_KEY=${expected_maid_token}" \
+  "configure_role_runtime_env writes domain-separated maid subkey as API_KEY"
+assert_not_contains "$maid_generated" "API_KEY=secret_node_api_key" \
+  "configure_role_runtime_env never writes raw NODE_API_KEY into maid.env"
+assert_contains "$mta_generated" "MTA_INBOUND_API_KEY=${expected_mta_token}" \
+  "configure_role_runtime_env writes domain-separated mta_relay subkey into mta.env (inbound)"
+assert_contains "$mta_generated" "MTA_OUTBOUND_API_KEY=${expected_mta_token}" \
+  "configure_role_runtime_env writes domain-separated mta_relay subkey into mta.env (outbound)"
+assert_not_contains "$mta_generated" "secret_node_api_key" \
+  "configure_role_runtime_env never writes raw NODE_API_KEY into mta.env"
+assert_not_contains "$edge_generated" "secret_node_api_key" \
+  "configure_role_runtime_env never writes raw NODE_API_KEY into edge.env"
+assert_not_contains "$kt_generated" "secret_node_api_key" \
+  "configure_role_runtime_env never writes raw NODE_API_KEY into kt-witness.env"
 assert_contains "$maid_generated" "DNS_FILTERING_RELAY=1" \
   "configure_role_runtime_env enables DNS_FILTERING_RELAY for maid_exit"
 assert_contains "$maid_generated" "SERVER_ID=77" \
@@ -752,10 +766,10 @@ assert_contains "$kt_generated" "KT_WITNESS_LOG_PUBKEY=dGVzdHB1YmtleQ==" \
   "configure_role_runtime_env forwards KT_WITNESS_LOG_PUBKEY"
 assert_contains "$kt_generated" "KT_WITNESS_LOGS=elektrine.com/kt/v1|dGVzdHB1YmtleQ==" \
   "configure_role_runtime_env forwards KT_WITNESS_LOGS"
-assert_contains "$mta_generated" "PHOENIX_BASE_URL=https://origin.elektrine.com" \
-  "configure_role_runtime_env routes default production mta_relay PHOENIX_BASE_URL directly to origin"
-assert_contains "$mta_generated" "MTA_WEBHOOK_URL=https://origin.elektrine.com/api/mta/inbound" \
-  "configure_role_runtime_env routes default production mta_relay MTA_WEBHOOK_URL directly to origin"
+assert_contains "$mta_generated" "PHOENIX_BASE_URL=https://elektrine.com" \
+  "configure_role_runtime_env keeps mta_relay PHOENIX_BASE_URL on control plane edge URL"
+assert_contains "$mta_generated" "MTA_WEBHOOK_URL=https://elektrine.com/api/mta/inbound" \
+  "configure_role_runtime_env keeps mta_relay MTA_WEBHOOK_URL on control plane edge URL"
 assert_contains "$mta_generated" "ELEKTRINE_PRIMARY_DOMAIN=full.nodes.elektrine.com" \
   "configure_role_runtime_env writes ELEKTRINE_PRIMARY_DOMAIN for mta-outbound"
 assert_contains "$mta_generated" "ELEKTRINE_PRIMARY_DOMAINS=full.nodes.elektrine.com" \
@@ -1719,6 +1733,100 @@ else
 fi
 assert_contains "$(cat "$floor_status")" "node_apps_state=FLOOR_UNREACHABLE_REJECTED" \
   "enforce_node_apps_state_floor marks FLOOR_UNREACHABLE_REJECTED when offline"
+
+# 5. mail_bridge-only node enforces state floor even without arblarg_node/social_pds
+#    and authenticates with the derived state_floor subkey (never master NODE_API_KEY).
+printf 'LIVE-STATE' > "${floor_root}/apps/state.json"
+: > "$floor_status"
+floor_arg_log="${floor_root}/floor.args"
+: > "$floor_arg_log"
+mock_floor_seal_audit="${floor_root}/mock-uki-seal-audit"
+cat > "$mock_floor_seal_audit" <<EOF
+#!/usr/bin/env bash
+printf 'token=%s args=%s\n' "\${NODE_HTTP_BEARER_TOKEN:-}" "\$*" >> "${floor_arg_log}"
+case "\${1:-}" in
+  node-fetch-state-floor)
+    printf 'min_seq=%s state_sha256=%s\n' "\${MOCK_FLOOR_SEQ:-5}" "\${MOCK_FLOOR_SHA:-}"
+    ;;
+  stage-tree)
+    printf 'file_count=1 total_bytes=10 sha256=%s\n' "\${MOCK_STAGE_SHA:-}"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$mock_floor_seal_audit"
+
+if (
+  NODE_APP_RETENTION=""
+  NODE_ROLES="mail_bridge"
+  ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_PUBLIC_ID="nod_bridgefloor1"
+  NODE_API_KEY="dnk_floor_secret_0123456789"
+  UKI_MOUNT_STATUS_FILE="$floor_status"
+  NODE_APPS_STATE_SEQ_FILE="${floor_root}/run/node-apps-state.seq"
+  NODE_APPS_STATE_DIR="${floor_root}/apps"
+  UKI_SEAL_BIN="$mock_floor_seal_audit"
+  MOCK_FLOOR_SEQ="9"
+  MOCK_FLOOR_SHA="$good_sha"
+  MOCK_STAGE_SHA="$good_sha"
+  export MOCK_FLOOR_SEQ MOCK_FLOOR_SHA MOCK_STAGE_SHA
+  enforce_node_apps_state_floor >/dev/null 2>&1
+); then
+  FAIL_COUNT=$(( FAIL_COUNT + 1 ))
+  printf 'FAIL: %s\n' "enforce_node_apps_state_floor skipped mail_bridge-only node" >&2
+else
+  PASS_COUNT=$(( PASS_COUNT + 1 ))
+  printf 'PASS: %s\n' "enforce_node_apps_state_floor enforces rollback protection for mail_bridge-only nodes"
+fi
+assert_contains "$(cat "$floor_status")" "node_apps_state=ROLLBACK_REJECTED" \
+  "enforce_node_apps_state_floor marks ROLLBACK_REJECTED for mail_bridge-only node"
+expected_floor_subkey="$(_derive_role_token "dnk_floor_secret_0123456789" "state_floor")"
+assert_contains "$(cat "$floor_arg_log")" "token=${expected_floor_subkey}" \
+  "enforce_node_apps_state_floor authenticates with derived state_floor subkey"
+assert_not_contains "$(cat "$floor_arg_log")" "dnk_floor_secret_0123456789" \
+  "enforce_node_apps_state_floor never passes raw master NODE_API_KEY"
+
+# 6. Role-scoped subkey isolation across co-hosted app daemons
+isolated_master="master_isolation_key_9876543210"
+iso_roles="mta_relay,maid_exit,arblarg_node,social_pds,ap_relay,dns_secondary,edge_proxy,monarch_oracle,mail_bridge"
+iso_digest="$(compute_role_mask_digest "$iso_roles" "false")"
+iso_env="${TMP_ROOT}/iso-roles.env"
+cat > "$iso_env" <<EOF
+NODE_PUBLIC_ID=nod_iso999999
+NODE_HOSTNAME=iso.nodes.elektrine.com
+NODE_ROLES=${iso_roles}
+NODE_RSPAMD_ENABLED=false
+NODE_ROLE_MASK_DIGEST=${iso_digest}
+NODE_API_KEY=${isolated_master}
+ELEKTRINE_API_BASE_URL=https://elektrine.com
+EOF
+load_node_env "$iso_env"
+NODE_ROLE_ENV_DIR="${TMP_ROOT}/iso-role-env" \
+NODE_TLS_DIR="${TMP_ROOT}/iso-tls" \
+NODE_CADDY_SNIPPET_DIR="${TMP_ROOT}/iso-caddy" \
+NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+  configure_role_runtime_env
+for envf in "${TMP_ROOT}/iso-role-env"/*.env; do
+  assert_not_contains "$(cat "$envf")" "$isolated_master" \
+    "role env $(basename "$envf") must never contain raw master NODE_API_KEY"
+done
+assert_contains "$(cat "${TMP_ROOT}/iso-role-env/arblarg.env")" "ARBLARG_ADMIN_TOKEN=$(_derive_role_token "$isolated_master" "arblarg_node")" \
+  "arblarg.env uses arblarg_node derived subkey"
+assert_contains "$(cat "${TMP_ROOT}/iso-role-env/social-pds.env")" "SOCIAL_PDS_ADMIN_TOKEN=$(_derive_role_token "$isolated_master" "social_pds")" \
+  "social-pds.env uses social_pds derived subkey"
+assert_contains "$(cat "${TMP_ROOT}/iso-role-env/ap-relay.env")" "AP_RELAY_TOKEN=$(_derive_role_token "$isolated_master" "ap_relay")" \
+  "ap-relay.env uses ap_relay derived subkey"
+assert_contains "$(cat "${TMP_ROOT}/iso-role-env/dns-mirror.env")" "DNS_MIRROR_API_KEY=$(_derive_role_token "$isolated_master" "dns_secondary")" \
+  "dns-mirror.env uses dns_secondary derived subkey"
+assert_contains "$(cat "${TMP_ROOT}/iso-role-env/edge.env")" "EDGE_SITE_TOKEN=$(_derive_role_token "$isolated_master" "edge_proxy")" \
+  "edge.env fallback uses edge_proxy derived subkey"
+assert_contains "$(cat "${TMP_ROOT}/iso-role-env/monarch.env")" "MONARCH_ORACLE_API_KEY=$(_derive_role_token "$isolated_master" "monarch_oracle")" \
+  "monarch.env uses monarch_oracle derived subkey"
+assert_contains "$(cat "${TMP_ROOT}/iso-role-env/mail-bridge.env")" "NODE_API_KEY=$(_derive_role_token "$isolated_master" "mail_bridge")" \
+  "mail-bridge.env uses mail_bridge derived subkey"
 
 # Regression: mail_bridge enables node-apps sealing units, load_node_env accepts
 # EDGE_CADDY_CACHE_WRAP_KEY + NODE_APPS_STATE_WRAP_KEY + NODE_THEME_B64, and

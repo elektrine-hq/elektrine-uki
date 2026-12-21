@@ -63,6 +63,22 @@ _sha256_hex_stdin() {
   fi
 }
 
+# Derives a deterministic, domain-separated 256-bit role-scoped subkey from the
+# node's master NODE_API_KEY so co-hosted daemons never hold the master token.
+# Matches Elektrine.Compute.Bootstrap.derive_role_token/2 byte-for-byte.
+_derive_role_token() {
+  local master_key="$1"
+  local role="$2"
+  [[ -n "$master_key" && -n "$role" ]] || return 1
+  if ! command -v openssl >/dev/null 2>&1; then
+    echo "elektrine-node-bootstrap: ERROR openssl required for role token derivation" >&2
+    return 1
+  fi
+  printf '%s' "elektrine-node-role-key-v1:${role}" \
+    | openssl dgst -sha256 -hmac "$master_key" \
+    | awk '{print tolower($NF)}'
+}
+
 _cert_sha256_hex() {
   local cert_path="$1"
   [[ -s "$cert_path" ]] || return 1
@@ -1593,19 +1609,19 @@ configure_role_runtime_env() {
 
   if [[ "$has_mta" -eq 1 ]]; then
     local mta_env="${NODE_ROLE_ENV_DIR}/mta.env"
-    # Route dedicated mta_relay webhooks directly to the origin host when using
-    # the default production control plane URL so large sealed inbound payloads
-    # do not traverse an extra edge proxy hop.
+    local mta_role_key mta_webhook_key
+    mta_role_key="$(_derive_role_token "$NODE_API_KEY" "mta_relay")"
+    mta_webhook_key="${NODE_WEBHOOK_SECRET:-$(_derive_role_token "$NODE_API_KEY" "mta_webhook")}"
+    # Keep dedicated mta_relay webhooks on ELEKTRINE_API_BASE_URL (https://elektrine.com)
+    # because origin.elektrine.com drops direct port 443 from non-edge IPs under
+    # EDGE_ORIGIN_LOCKDOWN=true, whereas the edge POPs proxy /api/mta/* with HMAC auth.
     local mta_api_base="${ELEKTRINE_API_BASE_URL%/}"
-    if [[ "$mta_api_base" == "https://elektrine.com" ]]; then
-      mta_api_base="https://origin.elektrine.com"
-    fi
     local mta_body
     mta_body="PHOENIX_BASE_URL=${mta_api_base}
 MTA_WEBHOOK_URL=${mta_api_base}/api/mta/inbound
-PHOENIX_API_KEY=${NODE_WEBHOOK_SECRET:-$NODE_API_KEY}
-MTA_INBOUND_API_KEY=${NODE_API_KEY}
-MTA_OUTBOUND_API_KEY=${NODE_API_KEY}
+PHOENIX_API_KEY=${mta_webhook_key}
+MTA_INBOUND_API_KEY=${mta_role_key}
+MTA_OUTBOUND_API_KEY=${mta_role_key}
 ELEKTRINE_MX_HOSTNAME=${NODE_HOSTNAME}
 ELEKTRINE_MX_ROLE=dedicated
 ELEKTRINE_PRIMARY_DOMAIN=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}
@@ -1628,7 +1644,7 @@ ELEKTRINE_TLS_KEY=${tls_key}"
   if role_enabled "$NODE_ROLES" "edge_proxy" || role_enabled "$NODE_ROLES" "ohttp_relay"; then
     local edge_env="${NODE_ROLE_ENV_DIR}/edge.env"
     local edge_ohttp_gw="${EDGE_OHTTP_GATEWAY_URL:-https://${NODE_CONTROL_PLANE_HOST:-elektrine.com}/api/ohttp}"
-    local edge_token="${EDGE_SITE_TOKEN:-$NODE_API_KEY}"
+    local edge_token="${EDGE_SITE_TOKEN:-$(_derive_role_token "$NODE_API_KEY" "edge_proxy")}"
     local extra_tls_domains="" seen_extra_tls="," extra_host=""
     for extra_host in "${NODE_HOSTNAME:-}" "${NODE_CUSTOM_DOMAIN:-}" "${ARBLARG_DOMAIN:-}" "${SOCIAL_PDS_DOMAIN:-}"; do
       if [[ -n "$extra_host" && "$seen_extra_tls" != *",${extra_host},"* ]]; then
@@ -1696,6 +1712,8 @@ EDGE_ECH_PUBLIC_NAME=${EDGE_ECH_PUBLIC_NAME}"
     if role_enabled "$NODE_ROLES" "maid_entry" && ! role_enabled "$NODE_ROLES" "maid_exit"; then
       maid_mode="entry"
     fi
+    local maid_role_key
+    maid_role_key="$(_derive_role_token "$NODE_API_KEY" "maid")"
     local maid_body
     maid_body="CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
 NODE_NAME=${NODE_HOSTNAME}
@@ -1703,7 +1721,7 @@ ENDPOINT_HOST=${NODE_HOSTNAME}
 LISTEN_PORT=51820
 MAID_NODE_MODE=${maid_mode}
 DNS_FILTERING_RELAY=1
-API_KEY=${NODE_API_KEY}"
+API_KEY=${maid_role_key}"
     if [[ -n "${MAID_SERVER_ID:-}" ]]; then
       maid_body="${maid_body}
 SERVER_ID=${MAID_SERVER_ID}"
@@ -1734,9 +1752,11 @@ MAID_WG_ALLOW_TCP_PORTS=1025,1143,8080,8081"
 
   if role_enabled "$NODE_ROLES" "arblarg_node"; then
     local arblarg_env="${NODE_ROLE_ENV_DIR}/arblarg.env"
+    local arblarg_role_key
+    arblarg_role_key="$(_derive_role_token "$NODE_API_KEY" "arblarg_node")"
     local arblarg_body
     arblarg_body="ARBLARG_DOMAIN=${ARBLARG_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
-ARBLARG_ADMIN_TOKEN=${NODE_API_KEY}
+ARBLARG_ADMIN_TOKEN=${arblarg_role_key}
 ARBLARG_RETENTION_HOURS=${ARBLARG_RETENTION_HOURS:-24}
 ARBLARG_PERSISTENT_IDENTITY=${ARBLARG_PERSISTENT_IDENTITY:-true}
 ARBLARG_VOICE_RELAY=${ARBLARG_VOICE_RELAY:-false}
@@ -1753,6 +1773,8 @@ NODE_THEME_B64=${NODE_THEME_B64:-}"
 
   if role_enabled "$NODE_ROLES" "social_pds"; then
     local social_env="${NODE_ROLE_ENV_DIR}/social-pds.env"
+    local social_role_key
+    social_role_key="$(_derive_role_token "$NODE_API_KEY" "social_pds")"
     local social_body
     social_body="SOCIAL_PDS_DOMAIN=${SOCIAL_PDS_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
 SOCIAL_PDS_HANDLE=${SOCIAL_PDS_HANDLE:-me}
@@ -1760,7 +1782,7 @@ SOCIAL_PDS_HANDLE_DOMAIN=${SOCIAL_PDS_HANDLE_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NOD
 SOCIAL_PDS_PROFILE_URL=${SOCIAL_PDS_PROFILE_URL:-}
 SOCIAL_PDS_CHAR_LIMIT=${SOCIAL_PDS_CHAR_LIMIT:-5000}
 SOCIAL_PDS_BLOCKED_DOMAINS=${SOCIAL_PDS_BLOCKED_DOMAINS:-}
-SOCIAL_PDS_ADMIN_TOKEN=${NODE_API_KEY}
+SOCIAL_PDS_ADMIN_TOKEN=${social_role_key}
 NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
 NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
@@ -1773,8 +1795,9 @@ NODE_THEME_B64=${NODE_THEME_B64:-}"
 
   if role_enabled "$NODE_ROLES" "ap_relay"; then
     local ap_env="${NODE_ROLE_ENV_DIR}/ap-relay.env"
+    local ap_role_key="${AP_RELAY_TOKEN:-$(_derive_role_token "$NODE_API_KEY" "ap_relay")}"
     local ap_body
-    ap_body="AP_RELAY_TOKEN=${AP_RELAY_TOKEN:-${NODE_API_KEY}}
+    ap_body="AP_RELAY_TOKEN=${ap_role_key}
 NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
 NODE_HOSTNAME=${NODE_HOSTNAME}"
     _write_atomic "$ap_env" 0600 "$ap_body"
@@ -1783,6 +1806,8 @@ NODE_HOSTNAME=${NODE_HOSTNAME}"
 
   if role_enabled "$NODE_ROLES" "mail_bridge"; then
     local bridge_env="${NODE_ROLE_ENV_DIR}/mail-bridge.env"
+    local bridge_role_key
+    bridge_role_key="$(_derive_role_token "$NODE_API_KEY" "mail_bridge")"
     local wg_iface="${MAIL_BRIDGE_WG_IFACE:-wg0}"
     local wg_ip=""
     if command -v ip >/dev/null 2>&1; then
@@ -1807,7 +1832,7 @@ ELEKTRINE_WEBDAV_BIND=${wg_ip}:8081
 MAIL_BRIDGE_BIND_MODE=${MAIL_BRIDGE_BIND_MODE:-wireguard_only}
 MAIL_BRIDGE_LEASE_URL=${MAIL_BRIDGE_LEASE_URL:-}
 NODE_PUBLIC_ID=${NODE_PUBLIC_ID}
-NODE_API_KEY=${NODE_API_KEY}
+NODE_API_KEY=${bridge_role_key}
 NODE_HOSTNAME=${NODE_HOSTNAME}"
     _write_atomic "$bridge_env" 0600 "$bridge_body"
     chown 0:0 "$bridge_env" 2>/dev/null || true
@@ -1815,6 +1840,8 @@ NODE_HOSTNAME=${NODE_HOSTNAME}"
 
   if role_enabled "$NODE_ROLES" "dns_secondary"; then
     local dns_env="${NODE_ROLE_ENV_DIR}/dns-mirror.env"
+    local dns_role_key
+    dns_role_key="$(_derive_role_token "$NODE_API_KEY" "dns_secondary")"
     local pub_iface="${NODE_PUBLIC_IFACE:-$(detect_public_iface)}"
     local pub_v4="" pub_v6=""
     if command -v ip >/dev/null 2>&1; then
@@ -1824,7 +1851,7 @@ NODE_HOSTNAME=${NODE_HOSTNAME}"
     local dns_body
     dns_body="DNS_MIRROR_CONTROL_PLANE_URL=${ELEKTRINE_API_BASE_URL%/}
 DNS_MIRROR_NODE_PUBLIC_ID=${NODE_PUBLIC_ID}
-DNS_MIRROR_API_KEY=${NODE_API_KEY}
+DNS_MIRROR_API_KEY=${dns_role_key}
 DNS_MIRROR_PRODUCTION=1
 DNS_MIRROR_POLL_INTERVAL_SECS=30"
     # DNS_MIRROR_ED25519_PUBKEY_HEX is pinned inside elektrine-dns-mirror.service
@@ -1887,12 +1914,15 @@ KT_WITNESS_REQUIRE_PEER_FLOOR=${KT_WITNESS_REQUIRE_PEER_FLOOR}"
 
   if [[ "$has_monarch" -eq 1 ]]; then
     local monarch_env="${NODE_ROLE_ENV_DIR}/monarch.env"
+    local monarch_oracle_key monarch_admin_key
+    monarch_oracle_key="$(_derive_role_token "$NODE_API_KEY" "monarch_oracle")"
+    monarch_admin_key="${NODE_WEBHOOK_SECRET:-$(_derive_role_token "$NODE_API_KEY" "monarch_admin")}"
     local monarch_body
     monarch_body="ELEKTRINE_ORACLE_ONLY=1
 ELEKTRINE_MONARCH_EPHEMERAL_R255=1
 MONARCH_LISTEN=127.0.0.1:18081
-MONARCH_ORACLE_API_KEY=${NODE_API_KEY}
-MONARCH_ADMIN_API_KEY=${NODE_WEBHOOK_SECRET:-$NODE_API_KEY}
+MONARCH_ORACLE_API_KEY=${monarch_oracle_key}
+MONARCH_ADMIN_API_KEY=${monarch_admin_key}
 ELEKTRINE_HTTP_REQUIRE_HMAC=1"
     _write_atomic "$monarch_env" 0600 "$monarch_body"
   fi
@@ -2540,11 +2570,13 @@ collect_live_role_keys() {
 
   if role_enabled "$NODE_ROLES" "monarch_oracle" && [[ -z "${NODE_MONARCH_R255_PUBKEY_HEX:-}" ]]; then
     local monarch_url="${NODE_MONARCH_LOCAL_STATUS_URL:-http://127.0.0.1:18081/status}"
+    local monarch_oracle_key=""
+    monarch_oracle_key="$(_derive_role_token "${NODE_API_KEY:-}" "monarch_oracle" 2>/dev/null || true)"
     elapsed=0
     while true; do
       local parsed_monarch="" seal_bin=""
       if seal_bin="$(_uki_seal_bin 2>/dev/null)"; then
-        parsed_monarch="$(NODE_HTTP_BEARER_TOKEN="${NODE_API_KEY:-}" "$seal_bin" node-fetch-monarch-pubkey "$monarch_url" 2>/dev/null || true)"
+        parsed_monarch="$(NODE_HTTP_BEARER_TOKEN="${monarch_oracle_key}" "$seal_bin" node-fetch-monarch-pubkey "$monarch_url" 2>/dev/null || true)"
       fi
       if [[ -n "$parsed_monarch" ]]; then
         NODE_MONARCH_R255_PUBKEY_HEX="$parsed_monarch"
@@ -2718,16 +2750,21 @@ restore_node_apps_state() {
   return 0
 }
 
-# Fail-closed boot-time anti-rollback floor enforcement for sealed_nvme node apps.
-# Runs after network is online and BEFORE arblarg/social-pds start so a host
-# replaying an older NVMe snapshot (or cutting network to hide the floor) can
-# never boot rolled-back chat or timeline state.
+# Fail-closed boot-time anti-rollback floor enforcement for sealed_nvme node apps
+# and mail_bridge sealed vault state. Runs after network is online and BEFORE
+# arblarg, social-pds, or mail-bridge start so a host replaying an older NVMe
+# snapshot (or cutting network to hide the floor) can never boot rolled-back state.
 enforce_node_apps_state_floor() {
   local retention="${NODE_APP_RETENTION:-ram}"
-  if [[ "$retention" != "sealed_nvme" ]]; then
-    return 0
+  local has_mail_bridge=0
+  local has_sealed_node_app=0
+  if role_enabled "${NODE_ROLES:-}" "mail_bridge"; then
+    has_mail_bridge=1
   fi
-  if ! role_enabled "${NODE_ROLES:-}" "arblarg_node" && ! role_enabled "${NODE_ROLES:-}" "social_pds"; then
+  if [[ "$retention" == "sealed_nvme" ]] && { role_enabled "${NODE_ROLES:-}" "arblarg_node" || role_enabled "${NODE_ROLES:-}" "social_pds"; }; then
+    has_sealed_node_app=1
+  fi
+  if [[ "$has_mail_bridge" -eq 0 && "$has_sealed_node_app" -eq 0 ]]; then
     return 0
   fi
 
@@ -2743,12 +2780,15 @@ enforce_node_apps_state_floor() {
     return 1
   fi
 
+  local floor_token=""
+  floor_token="$(_derive_role_token "$api_key" "state_floor")" || return 1
+
   local seal_bin=""
   seal_bin="$(_uki_seal_bin)" || return 1
 
   local floor_url="${api_base}/api/compute/${public_id}/state-floor"
   local floor_out=""
-  if ! floor_out="$(NODE_HTTP_BEARER_TOKEN="$api_key" "$seal_bin" node-fetch-state-floor "$floor_url" 15)"; then
+  if ! floor_out="$(NODE_HTTP_BEARER_TOKEN="$floor_token" "$seal_bin" node-fetch-state-floor "$floor_url" 15)"; then
     echo "elektrine-node-bootstrap: ERROR failed fetching anti-rollback state floor from ${floor_url} (fail-closed)" >&2
     printf 'node_apps_state=FLOOR_UNREACHABLE_REJECTED\n' >> "$status_file" 2>/dev/null || true
     rm -rf "$apps_dir"/* 2>/dev/null || true

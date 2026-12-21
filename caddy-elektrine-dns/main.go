@@ -31,6 +31,7 @@ func init() {
 type ElektrineDNSProvider struct {
 	ControlPlaneURL string `json:"control_plane_url,omitempty"`
 	SiteToken       string `json:"site_token,omitempty"`
+	PinnedMeshIP    string `json:"pinned_mesh_ip,omitempty"`
 	client          *http.Client
 }
 
@@ -47,6 +48,9 @@ func (p *ElektrineDNSProvider) Provision(_ caddy.Context) error {
 	}
 	if p.SiteToken == "" {
 		p.SiteToken = strings.TrimSpace(os.Getenv("EDGE_SITE_TOKEN"))
+	}
+	if p.PinnedMeshIP == "" {
+		p.PinnedMeshIP = strings.TrimSpace(os.Getenv("EDGE_CONTROL_PLANE_MESH_IP"))
 	}
 	p.client = &http.Client{
 		Timeout: 15 * time.Second,
@@ -74,6 +78,11 @@ func (p *ElektrineDNSProvider) UnmarshalCaddyfile(d *caddyfile.Dispenser) error 
 					return d.ArgErr()
 				}
 				p.SiteToken = d.Val()
+			case "pinned_mesh_ip":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				p.PinnedMeshIP = d.Val()
 			default:
 				return d.Errf("unrecognized subdirective %q", d.Val())
 			}
@@ -108,7 +117,15 @@ func (p *ElektrineDNSProvider) DeleteRecords(ctx context.Context, zone string, r
 	return deleted, nil
 }
 
-func validateControlPlaneURL(raw string) error {
+func isCGNATIPv4(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+}
+
+func validateControlPlaneURL(raw string, pinnedMeshIP string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("invalid control_plane_url: %w", err)
@@ -125,13 +142,20 @@ func validateControlPlaneURL(raw string) error {
 		case "elektrine.com", "api.elektrine.com", "origin.elektrine.com":
 			return nil
 		}
+		if isCGNATIPv4(net.ParseIP(host)) {
+			return nil
+		}
 	}
-	if u.Scheme == "http" || u.Scheme == "https" {
-		if ip := net.ParseIP(host); ip != nil {
-			if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+	if u.Scheme == "http" {
+		pin := strings.TrimSpace(pinnedMeshIP)
+		if pin != "" {
+			hostIP := net.ParseIP(host)
+			pinIP := net.ParseIP(pin)
+			if isCGNATIPv4(hostIP) && isCGNATIPv4(pinIP) && hostIP.Equal(pinIP) {
 				return nil
 			}
 		}
+		return fmt.Errorf("plaintext http control_plane_url requires an explicitly pinned CGNAT mesh IP")
 	}
 	return fmt.Errorf("disallowed control_plane_url scheme/host: %s://%s", u.Scheme, host)
 }
@@ -141,7 +165,7 @@ func (p *ElektrineDNSProvider) callACME(ctx context.Context, method, fqdn, value
 	if base == "" || p.SiteToken == "" {
 		return fmt.Errorf("elektrine dns provider missing EDGE_CONTROL_PLANE_URL or EDGE_SITE_TOKEN")
 	}
-	if err := validateControlPlaneURL(base); err != nil {
+	if err := validateControlPlaneURL(base, p.PinnedMeshIP); err != nil {
 		return err
 	}
 	body, err := json.Marshal(map[string]string{

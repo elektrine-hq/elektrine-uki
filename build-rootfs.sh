@@ -1494,6 +1494,9 @@ Environment=EDGE_REQUIRE_SIGNED_CONFIG=true
 ExecStart=/usr/local/bin/elektrine-edge
 Restart=always
 RestartSec=3
+# CAP_BPF and CAP_NET_ADMIN are granted only for optional startup XDP attach
+# when EDGE_XDP_ENABLED=true; elektrine-edge drops both capabilities right
+# after initialization before accepting public network traffic.
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN
 AmbientCapabilities=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_BPF CAP_NET_ADMIN
 LimitMEMLOCK=infinity
@@ -2138,8 +2141,13 @@ EOF
     mkdir -p "${ROOTFS}/etc/systemd/system/elektrine-edge.service.d"
     cat > "${ROOTFS}/etc/systemd/system/elektrine-edge.service.d/20-node.conf" <<'EOF'
 [Service]
-# Dedicated/co-op node UKIs must never pull Elektrine's platform wildcard TLS key.
+# Dedicated/co-op node UKIs must never pull Elektrine's platform wildcard TLS key
+# and do not attach XDP eBPF programs, so strip CAP_BPF and CAP_NET_ADMIN.
 UnsetEnvironment=EDGE_PLATFORM_CERT_DIR
+CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE
+AmbientCapabilities=
+AmbientCapabilities=CAP_IPC_LOCK CAP_NET_BIND_SERVICE
 EOF
 
     cat > "${ROOTFS}/etc/systemd/system/elektrine-dns-mirror.service" <<'EOF'
@@ -2702,9 +2710,10 @@ if [[ -r /run/elektrine/node-apps-state.seq && -r /run/elektrine/node.env && ! -
     api_base="https://elektrine.com"
   fi
   if [[ -n "$new_seq" && -n "$node_pub_id" && -n "$node_api_key" ]]; then
+    state_floor_token="$(printf '%s' "elektrine-node-role-key-v1:state_floor" | openssl dgst -sha256 -hmac "$node_api_key" | awk '{print tolower($NF)}')"
     for attempt in 1 2 3; do
       if printf '{"seq":%s,"state_sha256":"%s"}' "$new_seq" "$digest" \
-        | NODE_HTTP_BEARER_TOKEN="$node_api_key" /usr/local/bin/uki-seal node-http-post "${api_base%/}/api/compute/${node_pub_id}/state-floor" 10 >/dev/null 2>&1; then
+        | NODE_HTTP_BEARER_TOKEN="$state_floor_token" /usr/local/bin/uki-seal node-http-post "${api_base%/}/api/compute/${node_pub_id}/state-floor" 10 >/dev/null 2>&1; then
         floor_committed=1
         break
       fi

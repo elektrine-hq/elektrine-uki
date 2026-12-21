@@ -22,12 +22,16 @@ FORBIDDEN_PACKAGES = (
 )
 
 REQUIRED_CMDLINE_FLAGS = (
+    "rdinit=/init",
     "lockdown=confidentiality",
     "module.sig_enforce=1",
     "systemd.debug_shell=0",
     "systemd.import_credentials=no",
     "systemd.gpt_auto=0",
     "efi=noruntime",
+    "init_on_alloc=1",
+    "slab_nomerge",
+    "oops=panic",
     "random.trust_bootloader=off",
     "random.trust_cpu=on",
 )
