@@ -586,6 +586,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "User=unbound",
             "Group=unbound",
             "AmbientCapabilities=CAP_NET_BIND_SERVICE",
+            "control-enable: no",
             "rtcsync",
             "nameserver 127.0.0.1",
             "options edns0 trust-ad",

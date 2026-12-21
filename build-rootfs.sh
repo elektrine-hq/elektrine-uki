@@ -486,12 +486,9 @@ if ! grep -q "38696" "${ROOTFS}/usr/share/dns/root.key"; then
   echo "ERROR: /usr/share/dns/root.key does not include ICANN KSK-2024 (38696)" >&2
   exit 1
 fi
-install -d -m 0755 "${ROOTFS}/etc/unbound/unbound.conf.d"
-rm -f "${ROOTFS}/etc/unbound/unbound.conf.d/root-auto-trust-anchor-file.conf"
+rm -rf "${ROOTFS}/etc/unbound/unbound.conf.d"
+install -d -m 0755 "${ROOTFS}/etc/unbound"
 cat > "${ROOTFS}/etc/unbound/unbound.conf" <<'EOF'
-include-toplevel: "/etc/unbound/unbound.conf.d/*.conf"
-EOF
-cat > "${ROOTFS}/etc/unbound/unbound.conf.d/elektrine-local.conf" <<'EOF'
 server:
     interface: 127.0.0.1
     port: 53
@@ -524,8 +521,10 @@ server:
     num-threads: 1
     msg-cache-size: 16m
     rrset-cache-size: 32m
+remote-control:
+    control-enable: no
 EOF
-chmod 0644 "${ROOTFS}/etc/unbound/unbound.conf" "${ROOTFS}/etc/unbound/unbound.conf.d/elektrine-local.conf"
+chmod 0644 "${ROOTFS}/etc/unbound/unbound.conf"
 cat > "${ROOTFS}/etc/systemd/system/unbound.service" <<'EOF'
 [Unit]
 Description=Elektrine Local Validating Unbound DNS Resolver (RAM-only)
