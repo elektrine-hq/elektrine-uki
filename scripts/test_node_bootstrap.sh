@@ -774,12 +774,12 @@ assert_contains "$mta_generated" "ELEKTRINE_PRIMARY_DOMAIN=full.nodes.elektrine.
   "configure_role_runtime_env writes ELEKTRINE_PRIMARY_DOMAIN for mta-outbound"
 assert_contains "$mta_generated" "ELEKTRINE_PRIMARY_DOMAINS=full.nodes.elektrine.com" \
   "configure_role_runtime_env writes ELEKTRINE_PRIMARY_DOMAINS for mta-inbound"
-assert_contains "$mta_generated" "ELEKTRINE_TLS_CERT=${TMP_ROOT}/tls/fullchain.pem" \
-  "configure_role_runtime_env provisions ephemeral TLS cert for mta_relay"
-assert_contains "$mta_generated" "ELEKTRINE_TLS_KEY=${TMP_ROOT}/tls/privkey.pem" \
-  "configure_role_runtime_env provisions ephemeral TLS key for mta_relay"
-assert_eq "yes" "$( [[ -s "${TMP_ROOT}/tls/fullchain.pem" && -s "${TMP_ROOT}/tls/privkey.pem" ]] && echo yes || echo no )" \
-  "ephemeral self-signed TLS cert & key exist and are non-empty"
+assert_contains "$mta_generated" "ELEKTRINE_TLS_CERT=${TMP_ROOT}/mx-tls/fullchain.pem" \
+  "configure_role_runtime_env points mta_relay at dedicated mx-tls cert path"
+assert_contains "$mta_generated" "ELEKTRINE_TLS_KEY=${TMP_ROOT}/mx-tls/privkey.pem" \
+  "configure_role_runtime_env points mta_relay at dedicated mx-tls key path"
+assert_eq "yes" "$( [[ -s "${TMP_ROOT}/tls/fullchain.pem" && -s "${TMP_ROOT}/tls/privkey.pem" && -s "${TMP_ROOT}/mx-tls/fullchain.pem" && -s "${TMP_ROOT}/mx-tls/privkey.pem" ]] && echo yes || echo no )" \
+  "control TLS and initial mx-tls cert & key exist and are non-empty"
 assert_contains "$caddy_generated" "https://:8443" \
   "configure_role_runtime_env writes Caddy :8443 TLS listener for mta_relay/kt_witness"
 assert_contains "$caddy_generated" "reverse_proxy 127.0.0.1:18080" \

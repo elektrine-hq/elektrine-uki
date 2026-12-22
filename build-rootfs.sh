@@ -1694,6 +1694,32 @@ if [[ -n "$acme_leaf_src" && -f "$acme_leaf_src" && ! -L "$acme_leaf_src" ]]; th
   /usr/local/bin/uki-seal export-acme-leaf --src "$acme_leaf_src" --out-dir /run/elektrine/edge-acme
 fi
 
+# On multi-role nodes running both Caddy (ACME) and mta_relay, promote Caddy's
+# publicly trusted ACME certificate for ELEKTRINE_MX_HOSTNAME into
+# /run/elektrine/mx-tls/ so SMTP STARTTLS on port 25 serves a real CA-signed
+# cert instead of the ephemeral self-signed boot cert.
+if [[ -f /run/elektrine/role-env/mta.env && ! -L /run/elektrine/role-env/mta.env ]]; then
+  mx_host="$(awk -F= '$1=="ELEKTRINE_MX_HOSTNAME"{print $2; exit}' /run/elektrine/role-env/mta.env 2>/dev/null | tr -d "\"'[:space:]" || true)"
+  if [[ -n "$mx_host" && "$mx_host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]; then
+    mx_crt_src="$(find "${stage_dir}/run/caddy/certificates" -type f -name "${mx_host}.crt" -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk 'NR==1{print $2}' || true)"
+    mx_key_src="${mx_crt_src%.crt}.key"
+    if [[ -n "$mx_crt_src" && -f "$mx_crt_src" && ! -L "$mx_crt_src" && -f "$mx_key_src" && ! -L "$mx_key_src" ]]; then
+      new_mx_sha="$(sha256sum "$mx_crt_src" 2>/dev/null | awk '{print $1}' || true)"
+      cur_mx_sha="$(sha256sum /run/elektrine/mx-tls/fullchain.pem 2>/dev/null | awk '{print $1}' || true)"
+      if [[ -n "$new_mx_sha" && "$new_mx_sha" != "$cur_mx_sha" ]]; then
+        install -d -m 0750 -o 0 -g 10001 /run/elektrine/mx-tls
+        tmp_crt="$(mktemp /run/elektrine/mx-tls/.fullchain.tmp.XXXXXX)"
+        tmp_key="$(mktemp /run/elektrine/mx-tls/.privkey.tmp.XXXXXX)"
+        install -m 0640 -o 0 -g 10001 "$mx_crt_src" "$tmp_crt"
+        install -m 0640 -o 0 -g 10001 "$mx_key_src" "$tmp_key"
+        mv -f "$tmp_key" /run/elektrine/mx-tls/privkey.pem
+        mv -f "$tmp_crt" /run/elektrine/mx-tls/fullchain.pem
+        systemctl restart --no-block elektrine-mta-inbound.service 2>/dev/null || true
+      fi
+    fi
+  fi
+fi
+
 stamp="/run/elektrine/edge-caddy-cache.sha256"
 if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
   exit 0

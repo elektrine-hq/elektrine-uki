@@ -1568,6 +1568,28 @@ rotate_ephemeral_node_tls_cert_if_needed() {
   NODE_TLS_CERT_SHA256="$(_cert_sha256_hex "$cert_path" || true)"
   NODE_TLS_SPKI_SHA256="$(_cert_spki_sha256_hex "$cert_path" || true)"
 
+  if [[ "$has_mta" -eq 1 ]]; then
+    local mx_tls_dir="${NODE_MX_TLS_DIR:-$(dirname "${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}")/mx-tls}"
+    local mx_cert="${mx_tls_dir}/fullchain.pem"
+    local mx_key="${mx_tls_dir}/privkey.pem"
+    local mx_is_acme=0
+    if [[ -s "$mx_cert" ]] && command -v openssl >/dev/null 2>&1; then
+      local mx_sub mx_iss
+      mx_sub="$(openssl x509 -noout -subject -in "$mx_cert" 2>/dev/null | sed 's/^subject=//')"
+      mx_iss="$(openssl x509 -noout -issuer -in "$mx_cert" 2>/dev/null | sed 's/^issuer=//')"
+      if [[ -n "$mx_sub" && -n "$mx_iss" && "$mx_sub" != "$mx_iss" ]]; then
+        mx_is_acme=1
+      fi
+    fi
+    if [[ "$mx_is_acme" -eq 0 ]]; then
+      mkdir -p "$mx_tls_dir"
+      chmod 0750 "$mx_tls_dir"
+      chown 0:10001 "$mx_tls_dir" 2>/dev/null || true
+      install -m 0640 -o 0 -g 10001 "$cert_path" "$mx_cert" 2>/dev/null || cp -f "$cert_path" "$mx_cert"
+      install -m 0640 -o 0 -g 10001 "$key_path" "$mx_key" 2>/dev/null || cp -f "$key_path" "$mx_key"
+    fi
+  fi
+
   if command -v systemctl >/dev/null 2>&1; then
     systemctl restart --no-block elektrine-node-control-tls.service 2>/dev/null || true
     if [[ "$has_mta" -eq 1 ]]; then
@@ -1608,6 +1630,16 @@ configure_role_runtime_env() {
   fi
 
   if [[ "$has_mta" -eq 1 ]]; then
+    local mx_tls_dir="${NODE_MX_TLS_DIR:-$(dirname "${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}")/mx-tls}"
+    local mx_tls_cert="${mx_tls_dir}/fullchain.pem"
+    local mx_tls_key="${mx_tls_dir}/privkey.pem"
+    mkdir -p "$mx_tls_dir"
+    chmod 0750 "$mx_tls_dir"
+    chown 0:10001 "$mx_tls_dir" 2>/dev/null || true
+    if [[ ! -s "$mx_tls_cert" || ! -s "$mx_tls_key" ]]; then
+      install -m 0640 -o 0 -g 10001 "$tls_cert" "$mx_tls_cert" 2>/dev/null || cp -f "$tls_cert" "$mx_tls_cert"
+      install -m 0640 -o 0 -g 10001 "$tls_key" "$mx_tls_key" 2>/dev/null || cp -f "$tls_key" "$mx_tls_key"
+    fi
     local mta_env="${NODE_ROLE_ENV_DIR}/mta.env"
     local mta_role_key mta_webhook_key
     mta_role_key="$(_derive_role_token "$NODE_API_KEY" "mta_relay")"
@@ -1627,8 +1659,8 @@ ELEKTRINE_MX_ROLE=dedicated
 ELEKTRINE_PRIMARY_DOMAIN=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}
 ELEKTRINE_PRIMARY_DOMAINS=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}
 ELEKTRINE_FILTER_MODE=builtin
-ELEKTRINE_TLS_CERT=${tls_cert}
-ELEKTRINE_TLS_KEY=${tls_key}"
+ELEKTRINE_TLS_CERT=${mx_tls_cert}
+ELEKTRINE_TLS_KEY=${mx_tls_key}"
     _write_atomic "$mta_env" 0600 "$mta_body"
   fi
 
