@@ -1348,12 +1348,13 @@ INGRESS_LOCAL_PUBLIC_IP=""
 INGRESS_REMOTE_PUBLIC_IP=""
 INGRESS_GRE_MTU=""
 INGRESS_TUNNEL_CIDR=""
+INGRESS_ROUTED_CIDR=""
 INGRESS_PEER_TUNNEL_IP=""
 INGRESS_LOCAL_TUNNEL_IP=""
 while IFS= read -r line || [[ -n "$line" ]]; do
   line="${line%$'\r'}"
   case "$line" in
-    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_TUNNEL_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*)
+    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_TUNNEL_CIDR=*|INGRESS_ROUTED_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*)
       key="${line%%=*}"
       val="${line#*=}"
       val="${val#\"}" ; val="${val%\"}"
@@ -1364,6 +1365,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         INGRESS_REMOTE_PUBLIC_IP) INGRESS_REMOTE_PUBLIC_IP="$val" ;;
         INGRESS_GRE_MTU) INGRESS_GRE_MTU="$val" ;;
         INGRESS_TUNNEL_CIDR) INGRESS_TUNNEL_CIDR="$val" ;;
+        INGRESS_ROUTED_CIDR) INGRESS_ROUTED_CIDR="$val" ;;
         INGRESS_PEER_TUNNEL_IP) INGRESS_PEER_TUNNEL_IP="$val" ;;
         INGRESS_LOCAL_TUNNEL_IP) INGRESS_LOCAL_TUNNEL_IP="$val" ;;
       esac
@@ -1393,6 +1395,11 @@ if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]
     [[ "$INGRESS_TUNNEL_CIDR" =~ $cidr_re ]] || { echo "invalid INGRESS_TUNNEL_CIDR" >&2; exit 1; }
     ip addr add "$INGRESS_TUNNEL_CIDR" dev "$TUN_NAME"
   fi
+  # Optional routed protected public IP/prefix delivered over a private /30 GRE link.
+  if [[ -n "${INGRESS_ROUTED_CIDR:-}" ]]; then
+    [[ "$INGRESS_ROUTED_CIDR" =~ $cidr_re ]] || { echo "invalid INGRESS_ROUTED_CIDR" >&2; exit 1; }
+    ip addr replace "$INGRESS_ROUTED_CIDR" dev "$TUN_NAME"
+  fi
   if [[ -n "${INGRESS_PEER_TUNNEL_IP:-}" ]]; then
     [[ "$INGRESS_PEER_TUNNEL_IP" =~ $ip_re ]] || { echo "invalid INGRESS_PEER_TUNNEL_IP" >&2; exit 1; }
     ip route replace default via "$INGRESS_PEER_TUNNEL_IP" dev "$TUN_NAME" table 200
@@ -1400,6 +1407,16 @@ if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]
       [[ "$INGRESS_LOCAL_TUNNEL_IP" =~ $ip_re ]] || { echo "invalid INGRESS_LOCAL_TUNNEL_IP" >&2; exit 1; }
       ip rule add from "$INGRESS_LOCAL_TUNNEL_IP" table 200 priority 100 2>/dev/null || true
     fi
+    if [[ -n "${INGRESS_ROUTED_CIDR:-}" ]]; then
+      ip rule add from "$INGRESS_ROUTED_CIDR" table 200 priority 101 2>/dev/null || true
+    fi
+  fi
+  # Clamp TCP MSS on GRE egress so large PQ TLS handshakes avoid PMTUD blackholes on MTU 1476.
+  MSS=$(( MTU - 40 ))
+  if (( MSS >= 536 && MSS <= 8960 )); then
+    nft add chain inet elektrine_guard gre_mss_clamp '{ type filter hook output priority mangle; policy accept; }' 2>/dev/null || true
+    nft flush chain inet elektrine_guard gre_mss_clamp 2>/dev/null || true
+    nft add rule inet elektrine_guard gre_mss_clamp oifname "$TUN_NAME" tcp flags syn tcp option maxseg size set "$MSS" 2>/dev/null || true
   fi
 fi
 EOF
