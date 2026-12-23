@@ -100,7 +100,7 @@ mkdir -p "$ROOTFS" "$STAGE1" "$OUT_DIR"
 #   importers, ECH export, ACME DNS-01, attested RAM bootstrap, and dedicated-node
 #   attestation/bootstrap helpers are compiled into `/usr/local/bin/uki-seal`.
 PACKAGES=(
-  linux-image-amd64
+  linux-image-cloud-amd64
   systemd
   systemd-sysv
   udev
@@ -973,6 +973,8 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+User=elektrine
+Group=elektrine
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
 Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
@@ -983,7 +985,8 @@ Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 ExecStart=/usr/local/bin/monarch daemon
 Restart=always
 RestartSec=3
-CapabilityBoundingSet=CAP_IPC_LOCK CAP_SETUID CAP_SETGID
+CapabilityBoundingSet=CAP_IPC_LOCK
+AmbientCapabilities=CAP_IPC_LOCK
 LimitMEMLOCK=infinity
 LimitNOFILE=65536
 LimitCORE=0
@@ -992,8 +995,10 @@ NoNewPrivileges=true
 ProtectSystem=strict
 PrivateTmp=true
 ProtectHome=true
-PrivateDevices=true
 DevicePolicy=closed
+DeviceAllow=/dev/sev-guest rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/urandom r
 ProtectControlGroups=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
@@ -1793,6 +1798,8 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+User=elektrine
+Group=elektrine
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
 Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
@@ -1803,7 +1810,8 @@ Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 ExecStart=/usr/local/bin/monarch daemon
 Restart=always
 RestartSec=3
-CapabilityBoundingSet=CAP_IPC_LOCK CAP_SETUID CAP_SETGID
+CapabilityBoundingSet=CAP_IPC_LOCK
+AmbientCapabilities=CAP_IPC_LOCK
 LimitMEMLOCK=infinity
 LimitNOFILE=65536
 LimitCORE=0
@@ -1812,8 +1820,10 @@ NoNewPrivileges=true
 ProtectSystem=strict
 PrivateTmp=true
 ProtectHome=true
-PrivateDevices=true
 DevicePolicy=closed
+DeviceAllow=/dev/sev-guest rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/urandom r
 ProtectControlGroups=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
@@ -3222,6 +3232,7 @@ python3 - <<'PY' \
   "$UKI_OVMF_SHA256" \
   "${REPO_SRC}/apps/elektrine/priv/security/servury_measured_releases.json" \
   "${REPO_SRC}/apps/elektrine/priv/security/vpsbg_measured_releases.json" \
+  "${REPO_SRC}/apps/elektrine/priv/security/onidel_measured_releases.json" \
   "$UKI_MTA_TREE_SHA" \
   "$UKI_MAID_TREE_SHA" \
   "$UKI_SUITE_TREE_SHA" \
@@ -3247,12 +3258,13 @@ import hashlib, json, os, struct, sys
     ovmf_sha256,
     servury_releases_path,
     vpsbg_releases_path,
+    onidel_releases_path,
     mta_tree_sha,
     maid_tree_sha,
     suite_tree_sha,
     uki_tree_sha,
     require_smt_disabled,
-) = sys.argv[1:23]
+) = sys.argv[1:24]
 
 def load_provider_releases(releases_path: str) -> dict:
     if not os.path.isfile(releases_path):
@@ -3340,6 +3352,13 @@ vpsbg_ovmf_sha256 = (
     if vpsbg_default_rel
     else ""
 )
+onidel_cfg = load_provider_releases(onidel_releases_path)
+onidel_default_rel = onidel_cfg.get("default_release") or ""
+onidel_ovmf_sha256 = (
+    (onidel_cfg.get("releases") or {}).get(onidel_default_rel, {}).get("ovmf_sha256", "")
+    if onidel_default_rel
+    else ""
+)
 if not ovmf_sha256:
     if profile == "mx" and vpsbg_ovmf_sha256:
         ovmf_sha256 = vpsbg_ovmf_sha256
@@ -3422,6 +3441,13 @@ if vpsbg_ovmf_sha256:
 vpsbg_expected = compute_provider_measurements(digest, vpsbg_cfg)
 if vpsbg_expected:
     manifest["vpsbg_expected_measurements"] = vpsbg_expected
+if onidel_default_rel:
+    manifest["onidel_default_release"] = onidel_default_rel
+if onidel_ovmf_sha256:
+    manifest["onidel_ovmf_sha256"] = onidel_ovmf_sha256
+onidel_expected = compute_provider_measurements(digest, onidel_cfg)
+if onidel_expected:
+    manifest["onidel_expected_measurements"] = onidel_expected
 
 with open(manifest_path, "w", encoding="utf-8") as fh:
     json.dump(manifest, fh, indent=2, sort_keys=True)

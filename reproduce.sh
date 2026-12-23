@@ -217,7 +217,8 @@ elif [[ -d "${SCRIPT_DIR}/../../deploy/infra/templates" ]]; then
     scripts/deploy/sync_mx_cert.sh \
     scripts/maid/elektrine-maid-agent.service \
     apps/elektrine/priv/security/servury_measured_releases.json \
-    apps/elektrine/priv/security/vpsbg_measured_releases.json; do
+    apps/elektrine/priv/security/vpsbg_measured_releases.json \
+    apps/elektrine/priv/security/onidel_measured_releases.json; do
     mkdir -p "${WORK_CTX}/$(dirname "$rel")"
     cp -a "${MONO_ROOT}/${rel}" "${WORK_CTX}/${rel}"
   done

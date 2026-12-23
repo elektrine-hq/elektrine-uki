@@ -783,7 +783,6 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             "10-elektrine-edge.conf",
             "elektrine-node-control-tls.service",
             "elektrine-dns-mirror.service",
-            "elektrine-monarch.service",
             "10-elektrine-ram.conf",
             "elektrine-nts-sync.service",
             "unbound.service",
@@ -793,6 +792,15 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             window = src[idx : idx + 1400]
             self.assertIn("PrivateDevices=true", window, msg=f"{unit_marker} missing PrivateDevices=true")
             self.assertIn("DevicePolicy=closed", window, msg=f"{unit_marker} missing DevicePolicy=closed")
+
+        # Monarch directly attests its Ristretto255 pubkey via /dev/sev-guest (with SNP_GET_DERIVED_KEY
+        # blocked in seccomp), so its unit must isolate devices to /dev/sev-guest, /dev/null, /dev/urandom.
+        monarch_idx = src.find("elektrine-monarch.service")
+        self.assertNotEqual(monarch_idx, -1, msg="missing elektrine-monarch.service")
+        monarch_window = src[monarch_idx : monarch_idx + 1400]
+        self.assertIn("User=elektrine", monarch_window)
+        self.assertIn("DevicePolicy=closed", monarch_window)
+        self.assertIn("DeviceAllow=/dev/sev-guest rw", monarch_window)
 
         # Fail-closed NTS sync must run before and be required by critical daemons.
         self.assertIn("bindcmdaddress /run/chrony/chronyd.sock", src)
@@ -846,6 +854,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         self.assertIn('"${MOD_ROOT}/fs/ext4"', src)
         self.assertIn('"${MOD_ROOT}/fs/isofs"', src)
         self.assertIn("vpsbg_measured_releases.json", src)
+        self.assertIn("onidel_measured_releases.json", src)
 
     def test_cmdline_smt_policy_and_kt_min_tree_size(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -178,6 +178,7 @@ COPY --from=uki-seal-builder /build/target/release/uki-seal /usr/local/bin/uki-s
 COPY deploy/ /src/deploy/
 COPY apps/elektrine/priv/security/servury_measured_releases.json /src/apps/elektrine/priv/security/servury_measured_releases.json
 COPY apps/elektrine/priv/security/vpsbg_measured_releases.json /src/apps/elektrine/priv/security/vpsbg_measured_releases.json
+COPY apps/elektrine/priv/security/onidel_measured_releases.json /src/apps/elektrine/priv/security/onidel_measured_releases.json
 COPY scripts/ /src/scripts/
 
 RUN mkdir -p /out

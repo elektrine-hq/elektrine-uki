@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "default_release": "2026.12.1",
+  "notes": "Precomputed OVMF.amdsev.fd SNP_LAUNCH_UPDATE base digest and QEMU VMSA page SHA-384 digests for Onidel Cloud Measured Direct Boot (https://onsecure.s3.ap-southeast-1.onidel.cloud/OVMF.amdsev.fd, extracted from Debian ovmf-amdsev). Enables deterministic offline AMD SEV-SNP launch measurement verification for Onidel hosts without TOFU.",
+  "releases": {
+    "2026.12.1": {
+      "ovmf_sha256": "ae562fa08aa0ae9419518b02a893c0be01ec39915da71d1ed4faa4ac8638988e",
+      "cpu_generation": "Milan",
+      "vcpu_type": "EPYC-Milan",
+      "guest_features": 1,
+      "policy": 196608,
+      "hashes_page_gpa": 8454144,
+      "hashes_page_offset": 3072,
+      "pre_hashes_ld": "1a64d0ea345d49af1429bda56c780764f6e2daf7f8affe76856504e2c1573f776de9b964c5b9f06ceef926da5d9ef705",
+      "bsp_vmsa_sha384": "728af287318db5f3fc4d2357a969483c4225956dc555b514a78d64ee372112d13b3dca8afd02cdbd1c55697d8ce087f5",
+      "ap_vmsa_sha384": "24d6d6fe1cc2fd76d9504a2e411e2a1e229a6723c94521c373c21dd97514c44895fc07fea07e04b4186d90160c8dad0b"
+    }
+  }
+}
