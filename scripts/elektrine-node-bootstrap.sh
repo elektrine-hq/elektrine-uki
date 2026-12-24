@@ -2165,6 +2165,7 @@ ${alt_svc_block}
     header_up Host {host}
     header_up X-Forwarded-Proto https
     header_up X-Elektrine-Edge-Local-Port {remote_port}
+    header_up X-Elektrine-Edge-Local-Proto {http.request.proto}
     header_up -X-Elektrine-Edge-Proxy
     header_up -X-Elektrine-Edge-Source
     header_up -X-Elektrine-Edge-Source-Auth
@@ -2200,6 +2201,7 @@ ${alt_svc_block}
     header_up Host {host}
     header_up X-Forwarded-Proto https
     header_up X-Elektrine-Edge-Local-Port {remote_port}
+    header_up X-Elektrine-Edge-Local-Proto {http.request.proto}
     header_up -X-Elektrine-Edge-Proxy
     header_up -X-Elektrine-Edge-Source
     header_up -X-Elektrine-Edge-Source-Auth
@@ -2314,6 +2316,7 @@ ${dns_issuer_block}    issuer acme {
       header_up Host {host}
       header_up X-Forwarded-Proto https
       header_up X-Elektrine-Edge-Local-Port {remote_port}
+    header_up X-Elektrine-Edge-Local-Proto {http.request.proto}
       header_up -X-Elektrine-Edge-Proxy
       header_up -X-Elektrine-Edge-Source
       header_up -X-Elektrine-Edge-Source-Auth

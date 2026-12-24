@@ -679,6 +679,40 @@ WantedBy=timers.target
 EOF
 chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-nts-watchdog.service" "${ROOTFS}/etc/systemd/system/elektrine-nts-watchdog.timer"
 ln -sf /etc/systemd/system/elektrine-nts-watchdog.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-nts-watchdog.timer"
+
+cat > "${ROOTFS}/etc/systemd/system/elektrine-boot-gate-heartbeat.service" <<'EOF'
+[Unit]
+Description=Monarch Boot-Gate Ephemeral Key Liveness Heartbeat
+After=network-online.target systemd-networkd.service
+ConditionPathExists=/run/elektrine/boot-gate-key.bin
+ConditionPathExists=/run/elektrine/boot-gate-heartbeat.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=/run/elektrine/boot-gate-heartbeat.env
+ExecStart=/usr/local/bin/uki-seal boot-gate-heartbeat --node-id ${MONARCH_BOOT_GATE_NODE_ID} --monarch-urls ${MONARCH_BOOT_GATE_URLS} --api-key ${MONARCH_BOOT_GATE_API_KEY} --boot-key-file /run/elektrine/boot-gate-key.bin
+LimitCORE=0
+PrivateTmp=true
+ProtectHome=true
+PrivateDevices=true
+DevicePolicy=closed
+NoNewPrivileges=true
+EOF
+cat > "${ROOTFS}/etc/systemd/system/elektrine-boot-gate-heartbeat.timer" <<'EOF'
+[Unit]
+Description=Send Monarch Boot-Gate signed liveness heartbeat every 30 seconds
+ConditionPathExists=/run/elektrine/boot-gate-key.bin
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target
+EOF
+chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-boot-gate-heartbeat.service" "${ROOTFS}/etc/systemd/system/elektrine-boot-gate-heartbeat.timer"
+ln -sf /etc/systemd/system/elektrine-boot-gate-heartbeat.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-boot-gate-heartbeat.timer"
 cat > "${ROOTFS}/etc/systemd/network/99-elektrine-dhcp.network" <<'EOF'
 [Match]
 Name=eth* en*
@@ -1246,6 +1280,7 @@ https://:18443 {
     header_up Host {host}
     header_up X-Forwarded-Proto https
     header_up X-Elektrine-Edge-Local-Port {remote_port}
+    header_up X-Elektrine-Edge-Local-Proto {http.request.proto}
     header_up -X-Elektrine-Edge-Proxy
     header_up -X-Elektrine-Edge-Source
     header_up -X-Elektrine-Edge-Source-Auth
