@@ -1179,6 +1179,18 @@ EOF
 {
   admin off
   email {$EDGE_ACME_EMAIL:acme@elektrine.com}
+  cert_issuer acme {
+    dir https://acme.zerossl.com/v2/DV90
+    email {$EDGE_ACME_EMAIL:acme@elektrine.com}
+    dns elektrine
+    propagation_delay 5s
+    propagation_timeout 90s
+  }
+  cert_issuer acme {
+    dir https://acme.zerossl.com/v2/DV90
+    email {$EDGE_ACME_EMAIL:acme@elektrine.com}
+    disable_tlsalpn_challenge
+  }
   http_port 80
   https_port 18443
   storage file_system /run/caddy
@@ -1219,17 +1231,6 @@ https://:18443 {
   bind 127.0.0.1
   tls {
     on_demand
-    issuer acme {
-      dir https://acme.zerossl.com/v2/DV90
-      email {$EDGE_ACME_EMAIL:acme@elektrine.com}
-      dns elektrine
-      propagation_delay 5s
-      propagation_timeout 90s
-    }
-    issuer acme {
-      dir https://acme.zerossl.com/v2/DV90
-      email {$EDGE_ACME_EMAIL:acme@elektrine.com}
-    }
   }
   log {
     output discard
@@ -1349,6 +1350,7 @@ INGRESS_GRE_IFACE=""
 INGRESS_LOCAL_PUBLIC_IP=""
 INGRESS_REMOTE_PUBLIC_IP=""
 INGRESS_GRE_MTU=""
+INGRESS_FOU_PORT=""
 INGRESS_TUNNEL_CIDR=""
 INGRESS_ROUTED_CIDR=""
 INGRESS_PEER_TUNNEL_IP=""
@@ -1360,7 +1362,7 @@ INGRESS_ORIGIN_WG_IP=""
 while IFS= read -r line || [[ -n "$line" ]]; do
   line="${line%$'\r'}"
   case "$line" in
-    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_TUNNEL_CIDR=*|INGRESS_ROUTED_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*|INGRESS_TUNNEL_CIDR6=*|INGRESS_PEER_TUNNEL_IP6=*|INGRESS_LOCAL_TUNNEL_IP6=*|INGRESS_ORIGIN_WG_IP=*)
+    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_FOU_PORT=*|INGRESS_TUNNEL_CIDR=*|INGRESS_ROUTED_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*|INGRESS_TUNNEL_CIDR6=*|INGRESS_PEER_TUNNEL_IP6=*|INGRESS_LOCAL_TUNNEL_IP6=*|INGRESS_ORIGIN_WG_IP=*)
       key="${line%%=*}"
       val="${line#*=}"
       val="${val#\"}" ; val="${val%\"}"
@@ -1370,6 +1372,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         INGRESS_LOCAL_PUBLIC_IP) INGRESS_LOCAL_PUBLIC_IP="$val" ;;
         INGRESS_REMOTE_PUBLIC_IP) INGRESS_REMOTE_PUBLIC_IP="$val" ;;
         INGRESS_GRE_MTU) INGRESS_GRE_MTU="$val" ;;
+        INGRESS_FOU_PORT) INGRESS_FOU_PORT="$val" ;;
         INGRESS_TUNNEL_CIDR) INGRESS_TUNNEL_CIDR="$val" ;;
         INGRESS_ROUTED_CIDR) INGRESS_ROUTED_CIDR="$val" ;;
         INGRESS_PEER_TUNNEL_IP) INGRESS_PEER_TUNNEL_IP="$val" ;;
@@ -1385,7 +1388,13 @@ done < "$CONF"
 
 TUN_NAME="${INGRESS_GRE_IFACE:-gre-edge0}"
 [[ "$TUN_NAME" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || { echo "invalid INGRESS_GRE_IFACE" >&2; exit 1; }
-MTU="${INGRESS_GRE_MTU:-1476}"
+if [[ -n "${INGRESS_FOU_PORT:-}" ]]; then
+  [[ "$INGRESS_FOU_PORT" =~ ^[0-9]{4,5}$ ]] && (( INGRESS_FOU_PORT >= 1024 && INGRESS_FOU_PORT <= 65535 )) || { echo "invalid INGRESS_FOU_PORT" >&2; exit 1; }
+  DEFAULT_MTU="1468"
+else
+  DEFAULT_MTU="1476"
+fi
+MTU="${INGRESS_GRE_MTU:-$DEFAULT_MTU}"
 [[ "$MTU" =~ ^[0-9]{3,4}$ ]] && (( MTU >= 576 && MTU <= 9000 )) || { echo "invalid INGRESS_GRE_MTU" >&2; exit 1; }
 ip_re='^([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)$'
 cidr_re='^([0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}|[0-9a-fA-F:]+/[0-9]{1,3})$'
@@ -1393,17 +1402,30 @@ cidr_re='^([0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}|[0-9a-fA-F:]+/[0-9]{1,3})$'
 if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]; then
   [[ "$INGRESS_LOCAL_PUBLIC_IP" =~ $ip_re ]] || { echo "invalid INGRESS_LOCAL_PUBLIC_IP" >&2; exit 1; }
   [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ $ip_re ]] || { echo "invalid INGRESS_REMOTE_PUBLIC_IP" >&2; exit 1; }
-  if [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
-    if ! nft list chain inet elektrine_guard public_input 2>/dev/null | grep -Fq "ip saddr ${INGRESS_REMOTE_PUBLIC_IP} ip protocol gre accept"; then
-      nft insert rule inet elektrine_guard public_input ip saddr "$INGRESS_REMOTE_PUBLIC_IP" ip protocol gre accept 2>/dev/null || true
+  if [[ -n "${INGRESS_FOU_PORT:-}" ]]; then
+    [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "INGRESS_FOU_PORT requires IPv4 INGRESS_REMOTE_PUBLIC_IP" >&2; exit 1; }
+    if ! nft list chain inet elektrine_guard public_input 2>/dev/null | grep -Fq "ip saddr ${INGRESS_REMOTE_PUBLIC_IP} udp sport ${INGRESS_FOU_PORT} udp dport ${INGRESS_FOU_PORT} accept"; then
+      nft insert rule inet elektrine_guard public_input ip saddr "$INGRESS_REMOTE_PUBLIC_IP" udp sport "$INGRESS_FOU_PORT" udp dport "$INGRESS_FOU_PORT" accept 2>/dev/null || true
     fi
-  elif [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9a-fA-F:]+$ ]]; then
-    if ! nft list chain inet elektrine_guard public_input 2>/dev/null | grep -Fq "ip6 saddr ${INGRESS_REMOTE_PUBLIC_IP} ip6 nexthdr gre accept"; then
-      nft insert rule inet elektrine_guard public_input ip6 saddr "$INGRESS_REMOTE_PUBLIC_IP" ip6 nexthdr gre accept 2>/dev/null || true
+    modprobe fou 2>/dev/null || true
+    modprobe ip_gre 2>/dev/null || true
+    ip link del "$TUN_NAME" 2>/dev/null || true
+    ip fou del port "$INGRESS_FOU_PORT" 2>/dev/null || true
+    ip fou add port "$INGRESS_FOU_PORT" ipproto 47
+    ip link add name "$TUN_NAME" type gre local "$INGRESS_LOCAL_PUBLIC_IP" remote "$INGRESS_REMOTE_PUBLIC_IP" ttl 255 encap fou encap-sport "$INGRESS_FOU_PORT" encap-dport "$INGRESS_FOU_PORT" encap-csum
+  else
+    if [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+      if ! nft list chain inet elektrine_guard public_input 2>/dev/null | grep -Fq "ip saddr ${INGRESS_REMOTE_PUBLIC_IP} ip protocol gre accept"; then
+        nft insert rule inet elektrine_guard public_input ip saddr "$INGRESS_REMOTE_PUBLIC_IP" ip protocol gre accept 2>/dev/null || true
+      fi
+    elif [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9a-fA-F:]+$ ]]; then
+      if ! nft list chain inet elektrine_guard public_input 2>/dev/null | grep -Fq "ip6 saddr ${INGRESS_REMOTE_PUBLIC_IP} ip6 nexthdr gre accept"; then
+        nft insert rule inet elektrine_guard public_input ip6 saddr "$INGRESS_REMOTE_PUBLIC_IP" ip6 nexthdr gre accept 2>/dev/null || true
+      fi
     fi
+    ip link del "$TUN_NAME" 2>/dev/null || true
+    ip tunnel add "$TUN_NAME" mode gre local "$INGRESS_LOCAL_PUBLIC_IP" remote "$INGRESS_REMOTE_PUBLIC_IP" ttl 255
   fi
-  ip tunnel del "$TUN_NAME" 2>/dev/null || true
-  ip tunnel add "$TUN_NAME" mode gre local "$INGRESS_LOCAL_PUBLIC_IP" remote "$INGRESS_REMOTE_PUBLIC_IP" ttl 255
   ip link set "$TUN_NAME" mtu "$MTU" up
   if [[ -n "${INGRESS_TUNNEL_CIDR:-}" ]]; then
     [[ "$INGRESS_TUNNEL_CIDR" =~ $cidr_re ]] || { echo "invalid INGRESS_TUNNEL_CIDR" >&2; exit 1; }
@@ -1590,7 +1612,7 @@ EOF
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/caddy.service.d"
   cat > "${ROOTFS}/etc/systemd/system/caddy.service.d/10-elektrine-edge.conf" <<'EOF'
 [Unit]
-After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service elektrine-nts-sync.service unbound.service elektrine-edge.service
+After=elektrine-uki-mount-data.service systemd-tmpfiles-setup.service elektrine-nts-sync.service unbound.service elektrine-firewall.service elektrine-edge-ingress.service elektrine-edge.service
 Wants=unbound.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
@@ -1626,6 +1648,7 @@ EOF
   if [[ "$PROFILE" == "edge" ]]; then
     cat > "${ROOTFS}/etc/systemd/system/caddy.service.d/20-edge-platform-tls.conf" <<'EOF'
 [Service]
+ExecStartPre=+/usr/bin/rm -rf /run/caddy/locks
 ExecStartPre=+/usr/local/bin/uki-seal sync-edge-platform-tls --cert-dir /run/elektrine-edge/certs --env-file /etc/elektrine-edge/env --out-dir /run/elektrine/caddy
 EOF
     chmod 0644 "${ROOTFS}/etc/systemd/system/caddy.service.d/20-edge-platform-tls.conf"
