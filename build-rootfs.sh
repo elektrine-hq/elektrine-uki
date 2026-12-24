@@ -1176,7 +1176,6 @@ EOF
     cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
 {
   admin off
-  acme_ca https://acme.zerossl.com/v2/DV90
   email {$EDGE_ACME_EMAIL:acme@elektrine.com}
   http_port 80
   https_port 18443
@@ -1260,7 +1259,6 @@ EOF
     cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
 {
   admin off
-  acme_ca https://acme.zerossl.com/v2/DV90
   email {$EDGE_ACME_EMAIL:acme@elektrine.com}
   http_port 80
   https_port 18443
