@@ -352,7 +352,7 @@ assert_contains "$apps_caddy_content" "path /chat /chat/*" "node-apps.caddy rout
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18420" "node-apps.caddy routes social_pds"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18430" "node-apps.caddy routes ap_relay"
 assert_contains "$apps_caddy_content" "dir https://acme.zerossl.com/v2/DV90" "standalone node-apps.caddy configures ZeroSSL ACME fallback"
-assert_contains "$apps_caddy_content" "email acme+nod_apps01@elektrine.com" "standalone node-apps.caddy sets per-node ACME email for ZeroSSL fallback"
+assert_contains "$apps_caddy_content" "email acme-nod_apps01@elektrine.com" "standalone node-apps.caddy sets per-node ACME email for ZeroSSL fallback"
 
 # Regression: combining edge_proxy + node apps uses Caddyfile.edge (ECH + global acme_dns),
 # omits duplicate NODE_HOSTNAME across snippets, and puts extra custom domains on on_demand.
@@ -383,7 +383,7 @@ assert_not_contains "$combo_edge_caddy" "https://combo01.nodes.elektrine.com:184
 assert_contains "$combo_edge_caddy" "on_demand" "node-edge.caddy enables on_demand TLS on catch-all :18443"
 assert_contains "$combo_acme_content" "NODE_CADDY_CONFIG=/etc/caddy/Caddyfile.edge" "edge_proxy selects Caddyfile.edge with ECH and global acme_dns"
 assert_contains "$combo_acme_content" "EDGE_ECH_PUBLIC_NAME=combo01.nodes.elektrine.com" "edge_proxy exports NODE_HOSTNAME as ECH public_name"
-assert_contains "$combo_acme_content" "EDGE_ACME_EMAIL=acme+nod_combo01@elektrine.com" "edge_proxy sets unique per-node ACME email"
+assert_contains "$combo_acme_content" "EDGE_ACME_EMAIL=acme-nod_combo01@elektrine.com" "edge_proxy sets unique per-node ACME email"
 assert_contains "$combo_edge_env_content" "EDGE_EXTRA_TLS_DOMAINS=combo01.nodes.elektrine.com,social.combo.example" "edge.env permits custom domain for on_demand TLS"
 assert_contains "$combo_apps_caddy" "https://combo01.nodes.elektrine.com:18443 {" "node-apps.caddy owns primary NODE_HOSTNAME:18443 block"
 assert_contains "$combo_apps_caddy" "https://social.combo.example:18443 {" "node-apps.caddy isolates extra custom domain into separate on_demand block"
@@ -432,7 +432,7 @@ mkdir -p "$ohttp_only_caddy_dir" "$ohttp_only_env_dir"
   configure_role_runtime_env
 )
 ohttp_only_caddy="$(cat "${ohttp_only_caddy_dir}/node-edge.caddy")"
-assert_contains "$ohttp_only_caddy" "email acme+nod_ohttp01@elektrine.com" "ohttp-only node-edge.caddy uses per-node ACME email"
+assert_contains "$ohttp_only_caddy" "email acme-nod_ohttp01@elektrine.com" "ohttp-only node-edge.caddy uses per-node ACME email"
 assert_eq "4" "$(grep -c 'dir https://acme.zerossl.com/v2/DV90' "${ohttp_only_caddy_dir}/node-edge.caddy")" "ohttp-only node-edge.caddy has ZeroSSL fallback for DNS-01 and HTTP-01 on both blocks"
 
 # -- 5. Signed Attestation Metadata & SEV-SNP REPORT_DATA Binding ------------

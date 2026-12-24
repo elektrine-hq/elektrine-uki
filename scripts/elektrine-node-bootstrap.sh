@@ -1666,7 +1666,7 @@ ELEKTRINE_TLS_KEY=${mx_tls_key}"
 
   local node_acme_email="acme@elektrine.com"
   if [[ -n "${NODE_PUBLIC_ID:-}" && "${NODE_PUBLIC_ID}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    node_acme_email="acme+${NODE_PUBLIC_ID}@elektrine.com"
+    node_acme_email="acme-${NODE_PUBLIC_ID}@elektrine.com"
   fi
   local use_edge_ech_caddy=0
   if [[ "$has_edge" -eq 1 && -n "${EDGE_SITE_TOKEN:-}" && -n "${NODE_HOSTNAME:-}" ]]; then

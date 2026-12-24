@@ -411,7 +411,7 @@ install_secrets_from_root() {
       edge_site_name="${edge_site_name%\'}" ; edge_site_name="${edge_site_name#\'}"
     fi
     if [[ -n "$edge_site_name" && "$edge_site_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
-      printf 'EDGE_ACME_EMAIL=acme+%s@elektrine.com\n' "$edge_site_name" >> "${ram_root}/run/elektrine/caddy-acme.env"
+      printf 'EDGE_ACME_EMAIL=acme-%s@elektrine.com\n' "$edge_site_name" >> "${ram_root}/run/elektrine/caddy-acme.env"
     fi
   fi
 
