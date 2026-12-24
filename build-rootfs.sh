@@ -1351,6 +1351,10 @@ INGRESS_LOCAL_PUBLIC_IP=""
 INGRESS_REMOTE_PUBLIC_IP=""
 INGRESS_GRE_MTU=""
 INGRESS_FOU_PORT=""
+INGRESS_WG_PORT=""
+INGRESS_WG_PRIVATE_KEY=""
+INGRESS_WG_PEER_PUBLIC_KEY=""
+INGRESS_WG_PRESHARED_KEY=""
 INGRESS_TUNNEL_CIDR=""
 INGRESS_ROUTED_CIDR=""
 INGRESS_PEER_TUNNEL_IP=""
@@ -1362,7 +1366,7 @@ INGRESS_ORIGIN_WG_IP=""
 while IFS= read -r line || [[ -n "$line" ]]; do
   line="${line%$'\r'}"
   case "$line" in
-    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_FOU_PORT=*|INGRESS_TUNNEL_CIDR=*|INGRESS_ROUTED_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*|INGRESS_TUNNEL_CIDR6=*|INGRESS_PEER_TUNNEL_IP6=*|INGRESS_LOCAL_TUNNEL_IP6=*|INGRESS_ORIGIN_WG_IP=*)
+    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_FOU_PORT=*|INGRESS_WG_PORT=*|INGRESS_WG_PRIVATE_KEY=*|INGRESS_WG_PEER_PUBLIC_KEY=*|INGRESS_WG_PRESHARED_KEY=*|INGRESS_TUNNEL_CIDR=*|INGRESS_ROUTED_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*|INGRESS_TUNNEL_CIDR6=*|INGRESS_PEER_TUNNEL_IP6=*|INGRESS_LOCAL_TUNNEL_IP6=*|INGRESS_ORIGIN_WG_IP=*)
       key="${line%%=*}"
       val="${line#*=}"
       val="${val#\"}" ; val="${val%\"}"
@@ -1373,6 +1377,10 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         INGRESS_REMOTE_PUBLIC_IP) INGRESS_REMOTE_PUBLIC_IP="$val" ;;
         INGRESS_GRE_MTU) INGRESS_GRE_MTU="$val" ;;
         INGRESS_FOU_PORT) INGRESS_FOU_PORT="$val" ;;
+        INGRESS_WG_PORT) INGRESS_WG_PORT="$val" ;;
+        INGRESS_WG_PRIVATE_KEY) INGRESS_WG_PRIVATE_KEY="$val" ;;
+        INGRESS_WG_PEER_PUBLIC_KEY) INGRESS_WG_PEER_PUBLIC_KEY="$val" ;;
+        INGRESS_WG_PRESHARED_KEY) INGRESS_WG_PRESHARED_KEY="$val" ;;
         INGRESS_TUNNEL_CIDR) INGRESS_TUNNEL_CIDR="$val" ;;
         INGRESS_ROUTED_CIDR) INGRESS_ROUTED_CIDR="$val" ;;
         INGRESS_PEER_TUNNEL_IP) INGRESS_PEER_TUNNEL_IP="$val" ;;
@@ -1388,7 +1396,19 @@ done < "$CONF"
 
 TUN_NAME="${INGRESS_GRE_IFACE:-gre-edge0}"
 [[ "$TUN_NAME" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || { echo "invalid INGRESS_GRE_IFACE" >&2; exit 1; }
-if [[ -n "${INGRESS_FOU_PORT:-}" ]]; then
+USE_WG_TUNNEL=0
+if [[ -n "${INGRESS_WG_PRIVATE_KEY:-}" ]]; then
+  USE_WG_TUNNEL=1
+  [[ "$TUN_NAME" != wg* && "$TUN_NAME" != wgt* ]] || { echo "ingress WireGuard interface must not match wg*/wgt*" >&2; exit 1; }
+  [[ "${INGRESS_WG_PORT:-}" =~ ^[0-9]{4,5}$ ]] && (( INGRESS_WG_PORT >= 1024 && INGRESS_WG_PORT <= 65535 )) || { echo "invalid INGRESS_WG_PORT" >&2; exit 1; }
+  wg_key_re='^[A-Za-z0-9+/]{43}=$'
+  [[ "$INGRESS_WG_PRIVATE_KEY" =~ $wg_key_re ]] || { echo "invalid INGRESS_WG_PRIVATE_KEY" >&2; exit 1; }
+  [[ "${INGRESS_WG_PEER_PUBLIC_KEY:-}" =~ $wg_key_re ]] || { echo "invalid INGRESS_WG_PEER_PUBLIC_KEY" >&2; exit 1; }
+  if [[ -n "${INGRESS_WG_PRESHARED_KEY:-}" ]]; then
+    [[ "$INGRESS_WG_PRESHARED_KEY" =~ $wg_key_re ]] || { echo "invalid INGRESS_WG_PRESHARED_KEY" >&2; exit 1; }
+  fi
+  DEFAULT_MTU="1420"
+elif [[ -n "${INGRESS_FOU_PORT:-}" ]]; then
   [[ "$INGRESS_FOU_PORT" =~ ^[0-9]{4,5}$ ]] && (( INGRESS_FOU_PORT >= 1024 && INGRESS_FOU_PORT <= 65535 )) || { echo "invalid INGRESS_FOU_PORT" >&2; exit 1; }
   DEFAULT_MTU="1468"
 else
@@ -1402,7 +1422,36 @@ cidr_re='^([0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}|[0-9a-fA-F:]+/[0-9]{1,3})$'
 if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]; then
   [[ "$INGRESS_LOCAL_PUBLIC_IP" =~ $ip_re ]] || { echo "invalid INGRESS_LOCAL_PUBLIC_IP" >&2; exit 1; }
   [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ $ip_re ]] || { echo "invalid INGRESS_REMOTE_PUBLIC_IP" >&2; exit 1; }
-  if [[ -n "${INGRESS_FOU_PORT:-}" ]]; then
+  if [[ "$USE_WG_TUNNEL" -eq 1 ]]; then
+    if [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+      if ! nft list chain inet elektrine_guard public_input 2>/dev/null | grep -Fq "ip saddr ${INGRESS_REMOTE_PUBLIC_IP} udp dport ${INGRESS_WG_PORT} accept"; then
+        nft insert rule inet elektrine_guard public_input ip saddr "$INGRESS_REMOTE_PUBLIC_IP" udp dport "$INGRESS_WG_PORT" accept 2>/dev/null || true
+      fi
+      WG_ENDPOINT="${INGRESS_REMOTE_PUBLIC_IP}:${INGRESS_WG_PORT}"
+    else
+      if ! nft list chain inet elektrine_guard public_input 2>/dev/null | grep -Fq "ip6 saddr ${INGRESS_REMOTE_PUBLIC_IP} udp dport ${INGRESS_WG_PORT} accept"; then
+        nft insert rule inet elektrine_guard public_input ip6 saddr "$INGRESS_REMOTE_PUBLIC_IP" udp dport "$INGRESS_WG_PORT" accept 2>/dev/null || true
+      fi
+      WG_ENDPOINT="[${INGRESS_REMOTE_PUBLIC_IP}]:${INGRESS_WG_PORT}"
+    fi
+    modprobe wireguard 2>/dev/null || true
+    ip link del "$TUN_NAME" 2>/dev/null || true
+    ip link add dev "$TUN_NAME" type wireguard
+    wg_key_file="$(mktemp /run/elektrine-ig-key.XXXXXX)"
+    wg_psk_file=""
+    trap 'rm -f "${wg_key_file:-}" "${wg_psk_file:-}"' EXIT
+    chmod 0600 "$wg_key_file"
+    printf '%s\n' "$INGRESS_WG_PRIVATE_KEY" > "$wg_key_file"
+    wg_args=(set "$TUN_NAME" listen-port "$INGRESS_WG_PORT" private-key "$wg_key_file" peer "$INGRESS_WG_PEER_PUBLIC_KEY" endpoint "$WG_ENDPOINT" allowed-ips "0.0.0.0/0,::/0" persistent-keepalive 25)
+    if [[ -n "${INGRESS_WG_PRESHARED_KEY:-}" ]]; then
+      wg_psk_file="$(mktemp /run/elektrine-ig-psk.XXXXXX)"
+      chmod 0600 "$wg_psk_file"
+      printf '%s\n' "$INGRESS_WG_PRESHARED_KEY" > "$wg_psk_file"
+      wg_args+=(preshared-key "$wg_psk_file")
+    fi
+    wg "${wg_args[@]}"
+    rm -f "$wg_key_file" "${wg_psk_file:-}"
+  elif [[ -n "${INGRESS_FOU_PORT:-}" ]]; then
     [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "INGRESS_FOU_PORT requires IPv4 INGRESS_REMOTE_PUBLIC_IP" >&2; exit 1; }
     if ! nft list chain inet elektrine_guard public_input 2>/dev/null | grep -Fq "ip saddr ${INGRESS_REMOTE_PUBLIC_IP} udp sport ${INGRESS_FOU_PORT} udp dport ${INGRESS_FOU_PORT} accept"; then
       nft insert rule inet elektrine_guard public_input ip saddr "$INGRESS_REMOTE_PUBLIC_IP" udp sport "$INGRESS_FOU_PORT" udp dport "$INGRESS_FOU_PORT" accept 2>/dev/null || true
@@ -1438,7 +1487,11 @@ if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]
   fi
   if [[ -n "${INGRESS_PEER_TUNNEL_IP:-}" ]]; then
     [[ "$INGRESS_PEER_TUNNEL_IP" =~ $ip_re ]] || { echo "invalid INGRESS_PEER_TUNNEL_IP" >&2; exit 1; }
-    ip route replace default via "$INGRESS_PEER_TUNNEL_IP" dev "$TUN_NAME" table 200
+    if [[ "$USE_WG_TUNNEL" -eq 1 ]]; then
+      ip route replace default dev "$TUN_NAME" table 200
+    else
+      ip route replace default via "$INGRESS_PEER_TUNNEL_IP" dev "$TUN_NAME" table 200
+    fi
     if [[ -n "${INGRESS_LOCAL_TUNNEL_IP:-}" ]]; then
       [[ "$INGRESS_LOCAL_TUNNEL_IP" =~ $ip_re ]] || { echo "invalid INGRESS_LOCAL_TUNNEL_IP" >&2; exit 1; }
       ip rule add from "$INGRESS_LOCAL_TUNNEL_IP" table 200 priority 100 2>/dev/null || true
@@ -1447,7 +1500,7 @@ if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]
       ip rule add from "$INGRESS_ROUTED_CIDR" table 200 priority 101 2>/dev/null || true
     fi
   fi
-  # Optional dual-stack IPv6 inside the same GRE tunnel (preserves real visitor IPv6 addresses).
+  # Optional dual-stack IPv6 inside the same ingress tunnel (preserves real visitor IPv6 addresses).
   if [[ -n "${INGRESS_TUNNEL_CIDR6:-}" ]]; then
     [[ "$INGRESS_TUNNEL_CIDR6" =~ $cidr_re ]] || { echo "invalid INGRESS_TUNNEL_CIDR6" >&2; exit 1; }
     sysctl -w "net.ipv6.conf.${TUN_NAME}.disable_ipv6=0" >/dev/null 2>&1 || true
@@ -1455,7 +1508,11 @@ if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]
   fi
   if [[ -n "${INGRESS_PEER_TUNNEL_IP6:-}" ]]; then
     [[ "$INGRESS_PEER_TUNNEL_IP6" =~ $ip_re ]] || { echo "invalid INGRESS_PEER_TUNNEL_IP6" >&2; exit 1; }
-    ip -6 route replace default via "$INGRESS_PEER_TUNNEL_IP6" dev "$TUN_NAME" table 200
+    if [[ "$USE_WG_TUNNEL" -eq 1 ]]; then
+      ip -6 route replace default dev "$TUN_NAME" table 200
+    else
+      ip -6 route replace default via "$INGRESS_PEER_TUNNEL_IP6" dev "$TUN_NAME" table 200
+    fi
     if [[ -n "${INGRESS_LOCAL_TUNNEL_IP6:-}" ]]; then
       [[ "$INGRESS_LOCAL_TUNNEL_IP6" =~ $ip_re ]] || { echo "invalid INGRESS_LOCAL_TUNNEL_IP6" >&2; exit 1; }
       ip -6 rule add from "$INGRESS_LOCAL_TUNNEL_IP6" table 200 priority 100 2>/dev/null || true
