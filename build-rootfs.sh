@@ -784,7 +784,9 @@ After=elektrine-uki-mount-data.service
 
 [Service]
 ExecStartPost=-/usr/local/sbin/elektrine-edge-masque-nft
+ExecStartPost=-/usr/local/sbin/elektrine-edge-ingress-tunnel
 ExecReload=-/usr/local/sbin/elektrine-edge-masque-nft
+ExecReload=-/usr/local/sbin/elektrine-edge-ingress-tunnel
 EOF
 else
   cat > "${ROOTFS}/etc/systemd/system/elektrine-firewall.service.d/10-uki.conf" <<'EOF'
@@ -1392,9 +1394,13 @@ if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]
   [[ "$INGRESS_LOCAL_PUBLIC_IP" =~ $ip_re ]] || { echo "invalid INGRESS_LOCAL_PUBLIC_IP" >&2; exit 1; }
   [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ $ip_re ]] || { echo "invalid INGRESS_REMOTE_PUBLIC_IP" >&2; exit 1; }
   if [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
-    nft insert rule inet elektrine_guard public_input ip saddr "$INGRESS_REMOTE_PUBLIC_IP" ip protocol gre accept 2>/dev/null || true
+    if ! nft list chain inet elektrine_guard public_input 2>/dev/null | grep -Fq "ip saddr ${INGRESS_REMOTE_PUBLIC_IP} ip protocol gre accept"; then
+      nft insert rule inet elektrine_guard public_input ip saddr "$INGRESS_REMOTE_PUBLIC_IP" ip protocol gre accept 2>/dev/null || true
+    fi
   elif [[ "$INGRESS_REMOTE_PUBLIC_IP" =~ ^[0-9a-fA-F:]+$ ]]; then
-    nft insert rule inet elektrine_guard public_input ip6 saddr "$INGRESS_REMOTE_PUBLIC_IP" ip6 nexthdr gre accept 2>/dev/null || true
+    if ! nft list chain inet elektrine_guard public_input 2>/dev/null | grep -Fq "ip6 saddr ${INGRESS_REMOTE_PUBLIC_IP} ip6 nexthdr gre accept"; then
+      nft insert rule inet elektrine_guard public_input ip6 saddr "$INGRESS_REMOTE_PUBLIC_IP" ip6 nexthdr gre accept 2>/dev/null || true
+    fi
   fi
   ip tunnel del "$TUN_NAME" 2>/dev/null || true
   ip tunnel add "$TUN_NAME" mode gre local "$INGRESS_LOCAL_PUBLIC_IP" remote "$INGRESS_REMOTE_PUBLIC_IP" ttl 255
@@ -1464,7 +1470,7 @@ EOF
 [Unit]
 Description=Elektrine Confidential Edge Ingress Tunnel
 ConditionPathExists=/etc/elektrine-edge/ingress.env
-After=network-online.target elektrine-uki-mount-data.service
+After=network-online.target elektrine-uki-mount-data.service elektrine-firewall.service
 Wants=network-online.target
 Requires=elektrine-uki-mount-data.service
 
@@ -1732,6 +1738,7 @@ stage_meta="$(/usr/local/bin/uki-seal stage-tree \
   --max-file-bytes 4194304 \
   --max-total-bytes 11534336 \
   --max-files 512)" || exit 0
+rm -rf "${stage_dir}/run/caddy/locks" 2>/dev/null || true
 file_count="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^file_count=/){sub(/^file_count=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
 digest="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^sha256=/){sub(/^sha256=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
 [[ "${file_count:-0}" -gt 0 && -n "$digest" ]] || exit 0

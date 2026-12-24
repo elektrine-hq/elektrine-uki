@@ -882,6 +882,7 @@ restore_raw_state_slots() {
     && [[ -d "${caddy_stage}/run/caddy" ]]; then
     install -d -m 0700 "${ram_root}/run/caddy"
     cp -a "${caddy_stage}/run/caddy/." "${ram_root}/run/caddy/"
+    rm -rf "${ram_root}/run/caddy/locks" 2>/dev/null || true
     if [[ -z "$ram_root" ]]; then
       chown -R caddy:caddy /run/caddy 2>/dev/null || true
     fi
