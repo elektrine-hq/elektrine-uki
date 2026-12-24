@@ -433,7 +433,8 @@ mkdir -p "$ohttp_only_caddy_dir" "$ohttp_only_env_dir"
 )
 ohttp_only_caddy="$(cat "${ohttp_only_caddy_dir}/node-edge.caddy")"
 assert_contains "$ohttp_only_caddy" "email acme-nod_ohttp01@elektrine.com" "ohttp-only node-edge.caddy uses per-node ACME email"
-assert_eq "4" "$(grep -c 'dir https://acme.zerossl.com/v2/DV90' "${ohttp_only_caddy_dir}/node-edge.caddy")" "ohttp-only node-edge.caddy has ZeroSSL fallback for DNS-01 and HTTP-01 on both blocks"
+assert_eq "4" "$(grep -c 'dir https://acme.zerossl.com/v2/DV90' "${ohttp_only_caddy_dir}/node-edge.caddy")" "ohttp-only node-edge.caddy uses ZeroSSL for DNS-01 and HTTP-01 on both blocks"
+assert_eq "4" "$(grep -c 'issuer acme' "${ohttp_only_caddy_dir}/node-edge.caddy")" "ohttp-only node-edge.caddy has no non-ZeroSSL ACME issuers"
 
 # -- 5. Signed Attestation Metadata & SEV-SNP REPORT_DATA Binding ------------
 

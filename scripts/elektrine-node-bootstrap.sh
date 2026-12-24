@@ -2102,11 +2102,6 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   local dns_issuer_block=""
   if [[ -n "${EDGE_SITE_TOKEN:-}" ]]; then
     dns_issuer_block="    issuer acme {
-      dns elektrine
-      propagation_delay 5s
-      propagation_timeout 90s
-    }
-    issuer acme {
       dir https://acme.zerossl.com/v2/DV90
       email ${node_acme_email}
       dns elektrine
@@ -2138,9 +2133,6 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
     else
       edge_node_tls_block="  tls {
 ${dns_issuer_block}    issuer acme {
-      disable_tlsalpn_challenge
-    }
-    issuer acme {
       dir https://acme.zerossl.com/v2/DV90
       email ${node_acme_email}
       disable_tlsalpn_challenge
@@ -2149,9 +2141,6 @@ ${dns_issuer_block}    issuer acme {
       edge_catchall_tls_block="  tls {
     on_demand
 ${dns_issuer_block}    issuer acme {
-      disable_tlsalpn_challenge
-    }
-    issuer acme {
       dir https://acme.zerossl.com/v2/DV90
       email ${node_acme_email}
       disable_tlsalpn_challenge
@@ -2250,9 +2239,6 @@ ${alt_svc_block}
       else
         tls_block="  tls {
 ${dns_issuer_block}    issuer acme {
-      disable_tlsalpn_challenge
-    }
-    issuer acme {
       dir https://acme.zerossl.com/v2/DV90
       email ${node_acme_email}
       disable_tlsalpn_challenge
@@ -2261,9 +2247,6 @@ ${dns_issuer_block}    issuer acme {
         extra_tls_block="  tls {
     on_demand
 ${dns_issuer_block}    issuer acme {
-      disable_tlsalpn_challenge
-    }
-    issuer acme {
       dir https://acme.zerossl.com/v2/DV90
       email ${node_acme_email}
       disable_tlsalpn_challenge
@@ -2276,8 +2259,7 @@ ${dns_issuer_block}    issuer acme {
       # and serve HTTP->HTTPS redirects on :80 so public traffic reaches the node.
       listen_suffix=":443"
       tls_block="  tls {
-${dns_issuer_block}    issuer acme
-    issuer acme {
+${dns_issuer_block}    issuer acme {
       dir https://acme.zerossl.com/v2/DV90
       email ${node_acme_email}
     }

@@ -1176,6 +1176,7 @@ EOF
     cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
 {
   admin off
+  acme_ca https://acme.zerossl.com/v2/DV90
   email {$EDGE_ACME_EMAIL:acme@elektrine.com}
   http_port 80
   https_port 18443
@@ -1218,18 +1219,12 @@ https://:18443 {
   tls {
     on_demand
     issuer acme {
-      dns elektrine
-      propagation_delay 5s
-      propagation_timeout 90s
-    }
-    issuer acme {
       dir https://acme.zerossl.com/v2/DV90
       email {$EDGE_ACME_EMAIL:acme@elektrine.com}
       dns elektrine
       propagation_delay 5s
       propagation_timeout 90s
     }
-    issuer acme
     issuer acme {
       dir https://acme.zerossl.com/v2/DV90
       email {$EDGE_ACME_EMAIL:acme@elektrine.com}
@@ -1265,6 +1260,7 @@ EOF
     cat > "${ROOTFS}/etc/caddy/Caddyfile" <<'EOF'
 {
   admin off
+  acme_ca https://acme.zerossl.com/v2/DV90
   email {$EDGE_ACME_EMAIL:acme@elektrine.com}
   http_port 80
   https_port 18443
@@ -1296,6 +1292,7 @@ EOF
     cat > "${ROOTFS}/etc/caddy/Caddyfile.edge" <<'EOF'
 {
   admin off
+  acme_ca https://acme.zerossl.com/v2/DV90
   email {$EDGE_ACME_EMAIL:acme@elektrine.com}
   acme_dns elektrine
   http_port 80
