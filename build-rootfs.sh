@@ -1356,10 +1356,13 @@ INGRESS_TUNNEL_CIDR=""
 INGRESS_ROUTED_CIDR=""
 INGRESS_PEER_TUNNEL_IP=""
 INGRESS_LOCAL_TUNNEL_IP=""
+INGRESS_TUNNEL_CIDR6=""
+INGRESS_PEER_TUNNEL_IP6=""
+INGRESS_LOCAL_TUNNEL_IP6=""
 while IFS= read -r line || [[ -n "$line" ]]; do
   line="${line%$'\r'}"
   case "$line" in
-    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_TUNNEL_CIDR=*|INGRESS_ROUTED_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*)
+    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_TUNNEL_CIDR=*|INGRESS_ROUTED_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*|INGRESS_TUNNEL_CIDR6=*|INGRESS_PEER_TUNNEL_IP6=*|INGRESS_LOCAL_TUNNEL_IP6=*)
       key="${line%%=*}"
       val="${line#*=}"
       val="${val#\"}" ; val="${val%\"}"
@@ -1373,6 +1376,9 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         INGRESS_ROUTED_CIDR) INGRESS_ROUTED_CIDR="$val" ;;
         INGRESS_PEER_TUNNEL_IP) INGRESS_PEER_TUNNEL_IP="$val" ;;
         INGRESS_LOCAL_TUNNEL_IP) INGRESS_LOCAL_TUNNEL_IP="$val" ;;
+        INGRESS_TUNNEL_CIDR6) INGRESS_TUNNEL_CIDR6="$val" ;;
+        INGRESS_PEER_TUNNEL_IP6) INGRESS_PEER_TUNNEL_IP6="$val" ;;
+        INGRESS_LOCAL_TUNNEL_IP6) INGRESS_LOCAL_TUNNEL_IP6="$val" ;;
       esac
       ;;
   esac
@@ -1416,12 +1422,30 @@ if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]
       ip rule add from "$INGRESS_ROUTED_CIDR" table 200 priority 101 2>/dev/null || true
     fi
   fi
+  # Optional dual-stack IPv6 inside the same GRE tunnel (preserves real visitor IPv6 addresses).
+  if [[ -n "${INGRESS_TUNNEL_CIDR6:-}" ]]; then
+    [[ "$INGRESS_TUNNEL_CIDR6" =~ $cidr_re ]] || { echo "invalid INGRESS_TUNNEL_CIDR6" >&2; exit 1; }
+    sysctl -w "net.ipv6.conf.${TUN_NAME}.disable_ipv6=0" >/dev/null 2>&1 || true
+    ip -6 addr replace "$INGRESS_TUNNEL_CIDR6" dev "$TUN_NAME" nodad
+  fi
+  if [[ -n "${INGRESS_PEER_TUNNEL_IP6:-}" ]]; then
+    [[ "$INGRESS_PEER_TUNNEL_IP6" =~ $ip_re ]] || { echo "invalid INGRESS_PEER_TUNNEL_IP6" >&2; exit 1; }
+    ip -6 route replace default via "$INGRESS_PEER_TUNNEL_IP6" dev "$TUN_NAME" table 200
+    if [[ -n "${INGRESS_LOCAL_TUNNEL_IP6:-}" ]]; then
+      [[ "$INGRESS_LOCAL_TUNNEL_IP6" =~ $ip_re ]] || { echo "invalid INGRESS_LOCAL_TUNNEL_IP6" >&2; exit 1; }
+      ip -6 rule add from "$INGRESS_LOCAL_TUNNEL_IP6" table 200 priority 100 2>/dev/null || true
+    fi
+  fi
   # Clamp TCP MSS on GRE egress so large PQ TLS handshakes avoid PMTUD blackholes on MTU 1476.
   MSS=$(( MTU - 40 ))
+  MSS6=$(( MTU - 60 ))
   if (( MSS >= 536 && MSS <= 8960 )); then
     nft add chain inet elektrine_guard gre_mss_clamp '{ type filter hook output priority mangle; policy accept; }' 2>/dev/null || true
     nft flush chain inet elektrine_guard gre_mss_clamp 2>/dev/null || true
-    nft add rule inet elektrine_guard gre_mss_clamp oifname "$TUN_NAME" tcp flags syn tcp option maxseg size set "$MSS" 2>/dev/null || true
+    nft add rule inet elektrine_guard gre_mss_clamp oifname "$TUN_NAME" meta nfproto ipv4 tcp flags syn tcp option maxseg size set "$MSS" 2>/dev/null || true
+    if (( MSS6 >= 536 && MSS6 <= 8940 )); then
+      nft add rule inet elektrine_guard gre_mss_clamp oifname "$TUN_NAME" meta nfproto ipv6 tcp flags syn tcp option maxseg size set "$MSS6" 2>/dev/null || true
+    fi
   fi
 fi
 EOF
