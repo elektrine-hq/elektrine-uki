@@ -1359,10 +1359,11 @@ INGRESS_LOCAL_TUNNEL_IP=""
 INGRESS_TUNNEL_CIDR6=""
 INGRESS_PEER_TUNNEL_IP6=""
 INGRESS_LOCAL_TUNNEL_IP6=""
+INGRESS_ORIGIN_WG_IP=""
 while IFS= read -r line || [[ -n "$line" ]]; do
   line="${line%$'\r'}"
   case "$line" in
-    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_TUNNEL_CIDR=*|INGRESS_ROUTED_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*|INGRESS_TUNNEL_CIDR6=*|INGRESS_PEER_TUNNEL_IP6=*|INGRESS_LOCAL_TUNNEL_IP6=*)
+    INGRESS_GRE_IFACE=*|INGRESS_LOCAL_PUBLIC_IP=*|INGRESS_REMOTE_PUBLIC_IP=*|INGRESS_GRE_MTU=*|INGRESS_TUNNEL_CIDR=*|INGRESS_ROUTED_CIDR=*|INGRESS_PEER_TUNNEL_IP=*|INGRESS_LOCAL_TUNNEL_IP=*|INGRESS_TUNNEL_CIDR6=*|INGRESS_PEER_TUNNEL_IP6=*|INGRESS_LOCAL_TUNNEL_IP6=*|INGRESS_ORIGIN_WG_IP=*)
       key="${line%%=*}"
       val="${line#*=}"
       val="${val#\"}" ; val="${val%\"}"
@@ -1379,6 +1380,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         INGRESS_TUNNEL_CIDR6) INGRESS_TUNNEL_CIDR6="$val" ;;
         INGRESS_PEER_TUNNEL_IP6) INGRESS_PEER_TUNNEL_IP6="$val" ;;
         INGRESS_LOCAL_TUNNEL_IP6) INGRESS_LOCAL_TUNNEL_IP6="$val" ;;
+        INGRESS_ORIGIN_WG_IP) INGRESS_ORIGIN_WG_IP="$val" ;;
       esac
       ;;
   esac
@@ -1447,6 +1449,18 @@ if [[ -n "${INGRESS_LOCAL_PUBLIC_IP:-}" && -n "${INGRESS_REMOTE_PUBLIC_IP:-}" ]]
       nft add rule inet elektrine_guard gre_mss_clamp oifname "$TUN_NAME" meta nfproto ipv6 tcp flags syn tcp option maxseg size set "$MSS6" 2>/dev/null || true
     fi
   fi
+fi
+
+# Optional WireGuard mesh pin for origin.elektrine.com so edge UKIs talk to
+# origin over wg-mesh without needing origin.elektrine.com in public DNS.
+if [[ -n "${INGRESS_ORIGIN_WG_IP:-}" ]]; then
+  wg_re='^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}$'
+  [[ "$INGRESS_ORIGIN_WG_IP" =~ $wg_re ]] || { echo "invalid INGRESS_ORIGIN_WG_IP" >&2; exit 1; }
+  tmp_hosts="$(mktemp /tmp/elektrine-hosts.XXXXXX)"
+  grep -vE '[[:space:]]origin\.elektrine\.com([[:space:]]|$)' /etc/hosts > "$tmp_hosts" 2>/dev/null || true
+  printf '%s origin.elektrine.com\n' "$INGRESS_ORIGIN_WG_IP" >> "$tmp_hosts"
+  chmod 0644 "$tmp_hosts"
+  mv -f "$tmp_hosts" /etc/hosts
 fi
 EOF
   chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-edge-ingress-tunnel"
