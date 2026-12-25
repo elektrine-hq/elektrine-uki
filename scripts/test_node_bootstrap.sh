@@ -456,6 +456,9 @@ cat > "${fake_proc_clean}/net/tcp" <<'EOF'
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:46A2 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10001        0 12345 1
 EOF
+cat > "${fake_proc_clean}/net/udp" <<'EOF'
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+EOF
 cat > "${fake_proc_clean}/4242/status" <<'EOF'
 Name:	elektrine-edge
 State:	S (sleeping)
@@ -529,6 +532,7 @@ mkdir -p "${fake_proc_unlocked}/5555" "${fake_proc_unlocked}/net"
 cp "${fake_proc_clean}/mounts" "${fake_proc_unlocked}/mounts"
 cp "${fake_proc_clean}/meminfo" "${fake_proc_unlocked}/meminfo"
 cp "${fake_proc_clean}/net/tcp" "${fake_proc_unlocked}/net/tcp"
+cp "${fake_proc_clean}/net/udp" "${fake_proc_unlocked}/net/udp"
 cat > "${fake_proc_unlocked}/5555/status" <<'EOF'
 Name:	elektrine-edge
 VmLck:	       0 kB
@@ -846,6 +850,9 @@ assert_fails "bootstrap_node_env_from_cmdline rejects symlink destination" \
 # -- 7b. SEV-SNP Attestation-Gated X25519+HKDF+AES-256-GCM Bootstrap ---------
 
 att_port_file="${TMP_ROOT}/mock_attested_bootstrap_port"
+boot_cp_priv="${TMP_ROOT}/boot-cp-ed25519.pem"
+openssl genpkey -algorithm ED25519 -out "$boot_cp_priv" 2>/dev/null
+boot_cp_pub_hex="$(python3 -c 'import subprocess, sys; der = subprocess.check_output(["openssl", "pkey", "-in", sys.argv[1], "-pubout", "-outform", "DER"], stderr=subprocess.DEVNULL); print(der[-32:].hex())' "$boot_cp_priv")"
 mock_sev_cmd="${TMP_ROOT}/mock_sev_report.py"
 cat > "$mock_sev_cmd" <<'PY'
 #!/usr/bin/env python3
@@ -861,7 +868,7 @@ print(base64.b64encode(bytes(report)).decode("ascii"))
 PY
 chmod 0755 "$mock_sev_cmd"
 
-python3 - "$att_port_file" "$boot_expected_digest" <<'PY' &
+python3 - "$att_port_file" "$boot_expected_digest" "$boot_cp_priv" <<'PY' &
 import base64
 import ctypes
 import ctypes.util
@@ -875,7 +882,7 @@ import subprocess
 import sys
 import tempfile
 
-port_file, expected_digest = sys.argv[1:3]
+port_file, expected_digest, cp_priv_pem = sys.argv[1:4]
 expected_path = "/api/compute/nodes/nod_abcdef123456/bootstrap"
 X25519_SPKI_PREFIX = bytes.fromhex("302a300506032b656e032100")
 
@@ -973,12 +980,27 @@ def seal_box(node_id: str, b_nonce: str, guest_pub_b64: str, aad_override=None):
     aes_key = hmac.new(prk, b"elektrine-node-bootstrap-env-v1\x01", hashlib.sha256).digest()
     iv = os.urandom(12)
     ct, tag = aes_256_gcm_encrypt(aes_key, iv, node_env_text.encode("utf-8"), aad)
+    srv_pub_b64 = base64.b64encode(srv_pub).decode("ascii")
+    iv_b64 = base64.b64encode(iv).decode("ascii")
+    ct_b64 = base64.b64encode(ct).decode("ascii")
+    tag_b64 = base64.b64encode(tag).decode("ascii")
+    ct_hash = hashlib.sha256(ct).hexdigest()
+    sig_payload = f"elektrine-node-bootstrap-sig-v1\n{node_id}\n{b_nonce}\n{srv_pub_b64}\n{iv_b64}\n{ct_hash}\n{tag_b64}".encode("utf-8")
+    with tempfile.TemporaryDirectory() as sd:
+        msg_path = os.path.join(sd, "msg")
+        with open(msg_path, "wb") as fh:
+            fh.write(sig_payload)
+        sig = subprocess.check_output(
+            ["openssl", "pkeyutl", "-sign", "-inkey", cp_priv_pem, "-rawin", "-in", msg_path],
+            stderr=subprocess.DEVNULL,
+        )
     return {
         "version": "node-bootstrap-box-v1",
-        "server_x25519_public_key": base64.b64encode(srv_pub).decode("ascii"),
-        "nonce": base64.b64encode(iv).decode("ascii"),
-        "ciphertext": base64.b64encode(ct).decode("ascii"),
-        "tag": base64.b64encode(tag).decode("ascii"),
+        "server_x25519_public_key": srv_pub_b64,
+        "nonce": iv_b64,
+        "ciphertext": ct_b64,
+        "tag": tag_b64,
+        "control_plane_signature": base64.b64encode(sig).decode("ascii"),
     }
 
 
@@ -1034,6 +1056,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 aad_override="elektrine-node-bootstrap-v1:nod_abcdef123456:wrong_nonce",
             )
             resp = {"ok": True, **box}
+        elif b_nonce == "nonce_tamper_sig":
+            box = seal_box("nod_abcdef123456", b_nonce, guest_pub_b64)
+            sg = bytearray(base64.b64decode(box["control_plane_signature"]))
+            sg[0] ^= 0x01
+            box["control_plane_signature"] = base64.b64encode(bytes(sg)).decode("ascii")
+            resp = {"ok": True, **box}
         elif b_nonce == "nonce_nested_box":
             box = seal_box("nod_abcdef123456", b_nonce, guest_pub_b64)
             resp = {"ok": True, "encrypted_node_env": box}
@@ -1074,6 +1102,7 @@ att_env_out="${TMP_ROOT}/ram/attested-node.env"
 NODE_ENV_PATH="$att_env_out" \
 NODE_CMDLINE_PATH="$cmdline_att" \
 NODE_SEV_SNP_REPORT_CMD="python3 ${mock_sev_cmd}" \
+NODE_BOOT_CONTROL_PLANE_PUBKEY_HEX="$boot_cp_pub_hex" \
 NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
   bootstrap_node_env_from_cmdline >/dev/null
 
@@ -1094,19 +1123,20 @@ nested_env_out="${TMP_ROOT}/ram/nested-node.env"
 NODE_ENV_PATH="$nested_env_out" \
 NODE_CMDLINE_PATH="$cmdline_nested" \
 NODE_SEV_SNP_REPORT_CMD="python3 ${mock_sev_cmd}" \
+NODE_BOOT_CONTROL_PLANE_PUBKEY_HEX="$boot_cp_pub_hex" \
 NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
   bootstrap_node_env_from_cmdline >/dev/null
 load_node_env "$nested_env_out"
 assert_eq "attested_node_api_key_value" "$NODE_API_KEY" "attested bootstrap supports nested encrypted_node_env box"
 
-# Tampered ciphertext, tampered tag, AAD mismatch, and plaintext downgrade MUST ALL FAIL CLOSED
-for tamper_nonce in nonce_tamper_ct nonce_tamper_tag nonce_tamper_aad nonce_plaintext_downgrade; do
+# Tampered ciphertext, tampered tag, tampered signature, AAD mismatch, and plaintext downgrade MUST ALL FAIL CLOSED
+for tamper_nonce in nonce_tamper_ct nonce_tamper_tag nonce_tamper_sig nonce_tamper_aad nonce_plaintext_downgrade; do
   cmdline_t="${TMP_ROOT}/cmdline_${tamper_nonce}"
   printf 'elektrine.node_id=nod_abcdef123456 elektrine.control_plane=http://127.0.0.1:%s elektrine.bootstrap_nonce=%s\n' \
     "$att_port" "$tamper_nonce" > "$cmdline_t"
   tamper_out="${TMP_ROOT}/ram/${tamper_nonce}.env"
   assert_fails "attested bootstrap fails closed on ${tamper_nonce}" \
-    env NODE_ENV_PATH="$tamper_out" NODE_CMDLINE_PATH="$cmdline_t" NODE_SEV_SNP_REPORT_CMD="python3 ${mock_sev_cmd}" NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
+    env NODE_ENV_PATH="$tamper_out" NODE_CMDLINE_PATH="$cmdline_t" NODE_SEV_SNP_REPORT_CMD="python3 ${mock_sev_cmd}" NODE_BOOT_CONTROL_PLANE_PUBKEY_HEX="$boot_cp_pub_hex" NODE_BOOTSTRAP_MAX_ATTEMPTS=1 \
     bash -c 'NODE_BOOTSTRAP_LIB_ONLY=1 source "$1"; bootstrap_node_env_from_cmdline' _ "$BOOTSTRAP_SH"
   assert_eq "missing" "$( [[ -e "$tamper_out" ]] && echo exists || echo missing )" \
     "attested bootstrap leaves no node.env file on ${tamper_nonce}"

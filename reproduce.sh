@@ -20,6 +20,7 @@ MTA_REF="${ELEKTRINE_MTA_REF:-main}"
 MAID_REF="${ELEKTRINE_MAID_REF:-main}"
 SUITE_REF="${ELEKTRINE_SUITE_REF:-main}"
 OVMF_PATH=""
+ALLOW_VENDOR_PREHASH=0
 VCPUS="${UKI_VCPU_COUNT:-1}"
 VCPU_TYPE="${UKI_VCPU_TYPE:-EPYC-Milan}"
 KEEP_CONTEXT=0
@@ -33,6 +34,7 @@ Options:
   --manifest <path>                   Published elektrine-<profile>.manifest.json to reproduce & verify
   --out <dir>                         Output directory (default: ./out)
   --ovmf <path/to/OVMF.fd>            Independent OVMF firmware image for local sev-snp-measure verification
+  --allow-vendor-prehash              Explicitly opt in to SHA-256 verification without --ovmf (trusts Elektrine vendor-context pre-hashes)
   --vcpus <n>                         vCPU count for --ovmf sev-snp-measure (default: 1)
   --vcpu-type <type>                  vCPU model for --ovmf sev-snp-measure (default: EPYC-Milan)
   --mta-ref <git-ref>                 Branch/tag/commit for elektrine-hq/elektrine-mta (default: main)
@@ -66,6 +68,10 @@ while [[ $# -gt 0 ]]; do
     --ovmf)
       OVMF_PATH="${2:?missing value for --ovmf}"
       shift 2
+      ;;
+    --allow-vendor-prehash)
+      ALLOW_VENDOR_PREHASH=1
+      shift
       ;;
     --vcpus)
       VCPUS="${2:?missing value for --vcpus}"
@@ -349,9 +355,13 @@ if known:
 PY
     fi
   else
-    echo "Notice: install sev-snp-measure to compute independent SEV-SNP launch digest against ${OVMF_PATH}." >&2
+    echo "ERROR: --ovmf was provided, but sev-snp-measure is not installed; refusing unverified launch digest." >&2
+    exit 1
   fi
+elif [[ -n "$MANIFEST_PATH" && "$ALLOW_VENDOR_PREHASH" -ne 1 ]]; then
+  echo "ERROR: --ovmf not provided while verifying --manifest; refusing to silently trust Elektrine vendor-context pre-hashes." >&2
+  echo "       Pass --ovmf /path/to/OVMF.fd to compute independent SEV-SNP launch digests, or pass --allow-vendor-prehash to opt into SHA-256-only reproduction." >&2
+  exit 1
 else
-  echo "Notice: --ovmf not provided; expected measurements in the manifest rely on provider pre-hashes in vendor-context." >&2
-  echo "        Pass --ovmf /path/to/OVMF.fd to verify launch digests independently of Elektrine's vendor-context." >&2
+  echo "Notice: --ovmf not provided (--allow-vendor-prehash set or no --manifest); manifest measurements rely on provider pre-hashes in vendor-context." >&2
 fi

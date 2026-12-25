@@ -103,7 +103,10 @@ COPY elektrine-mta/Cargo.toml elektrine-mta/Cargo.lock ./
 COPY elektrine-mta/crates/ ./crates/
 
 RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
- && cargo build --locked --release --bin uki-seal
+ && cargo build --locked --release --bin uki-seal \
+ && cp target/release/uki-seal /usr/local/bin/uki-seal-prod \
+ && cargo build --locked --release --features test-hooks --bin uki-seal \
+ && cp target/release/uki-seal /usr/local/bin/uki-seal-test
 
 FROM rust-build-tools AS edge-builder
 ARG SOURCE_DATE_EPOCH=0
@@ -174,7 +177,8 @@ RUN set -eu; \
 
 WORKDIR /src
 COPY --from=maid-builder /build/target/release/maid-node /usr/local/bin/maid-node
-COPY --from=uki-seal-builder /build/target/release/uki-seal /usr/local/bin/uki-seal
+COPY --from=uki-seal-builder /usr/local/bin/uki-seal-prod /usr/local/bin/uki-seal
+COPY --from=uki-seal-builder /usr/local/bin/uki-seal-test /usr/local/libexec/uki-seal-test
 COPY deploy/ /src/deploy/
 COPY apps/elektrine/priv/security/servury_measured_releases.json /src/apps/elektrine/priv/security/servury_measured_releases.json
 COPY apps/elektrine/priv/security/vpsbg_measured_releases.json /src/apps/elektrine/priv/security/vpsbg_measured_releases.json

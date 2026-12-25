@@ -63,20 +63,66 @@ _sha256_hex_stdin() {
   fi
 }
 
+# Pure-bash RFC 2104 HMAC-SHA256 fallback (no secret bytes ever passed on CLI argv).
+_hmac_sha256_stdin_fallback() {
+  local key="$1"
+  local msg="$2"
+  local LC_ALL=C
+  local key_hex=""
+  if (( ${#key} > 64 )); then
+    key_hex="$(printf '%s' "$key" | _sha256_hex_stdin)" || return 1
+  else
+    local i ch byte
+    for (( i = 0; i < ${#key}; i++ )); do
+      ch="${key:i:1}"
+      printf -v byte '%02x' "'$ch"
+      key_hex+="$byte"
+    done
+  fi
+  local ipad_oct="" opad_oct=""
+  local i=0 b oct
+  while (( i < 64 )); do
+    if (( i * 2 < ${#key_hex} )); then
+      b=$(( 16#${key_hex:i*2:2} ))
+    else
+      b=0
+    fi
+    printf -v oct '\\%03o' "$(( b ^ 0x36 ))"
+    ipad_oct+="$oct"
+    printf -v oct '\\%03o' "$(( b ^ 0x5c ))"
+    opad_oct+="$oct"
+    i=$(( i + 1 ))
+  done
+  local inner_hex=""
+  inner_hex="$({ printf "$ipad_oct"; printf '%s' "$msg"; } | _sha256_hex_stdin)" || return 1
+  local inner_oct=""
+  i=0
+  while (( i < ${#inner_hex} )); do
+    printf -v oct '\\%03o' "$(( 16#${inner_hex:i:2} ))"
+    inner_oct+="$oct"
+    i=$(( i + 2 ))
+  done
+  { printf "$opad_oct"; printf "$inner_oct"; } | _sha256_hex_stdin
+}
+
 # Derives a deterministic, domain-separated 256-bit role-scoped subkey from the
 # node's master NODE_API_KEY so co-hosted daemons never hold the master token.
 # Matches Elektrine.Compute.Bootstrap.derive_role_token/2 byte-for-byte.
+# Never passes the master key on CLI argv (reads from UKI_HMAC_KEY env var).
 _derive_role_token() {
   local master_key="$1"
   local role="$2"
   [[ -n "$master_key" && -n "$role" ]] || return 1
-  if ! command -v openssl >/dev/null 2>&1; then
-    echo "elektrine-node-bootstrap: ERROR openssl required for role token derivation" >&2
-    return 1
+  local seal_bin="" derived=""
+  if seal_bin="$(_uki_seal_bin 2>/dev/null)"; then
+    if derived="$(printf '%s' "elektrine-node-role-key-v1:${role}" \
+      | UKI_HMAC_KEY="$master_key" "$seal_bin" hmac-sha256 2>/dev/null)" \
+      && [[ "$derived" =~ ^[0-9a-f]{64}$ ]]; then
+      printf '%s\n' "$derived"
+      return 0
+    fi
   fi
-  printf '%s' "elektrine-node-role-key-v1:${role}" \
-    | openssl dgst -sha256 -hmac "$master_key" \
-    | awk '{print tolower($NF)}'
+  _hmac_sha256_stdin_fallback "$master_key" "elektrine-node-role-key-v1:${role}"
 }
 
 _cert_sha256_hex() {
@@ -1753,6 +1799,7 @@ ENDPOINT_HOST=${NODE_HOSTNAME}
 LISTEN_PORT=51820
 MAID_NODE_MODE=${maid_mode}
 DNS_FILTERING_RELAY=1
+MAID_SEND_PEER_DNS_HEADER=${MAID_SEND_PEER_DNS_HEADER:-1}
 API_KEY=${maid_role_key}"
     if [[ -n "${MAID_SERVER_ID:-}" ]]; then
       maid_body="${maid_body}

@@ -42,7 +42,9 @@ UKI_MTA_TREE_SHA="${UKI_MTA_TREE_SHA:-baked}"
 UKI_MAID_TREE_SHA="${UKI_MAID_TREE_SHA:-baked}"
 UKI_SUITE_TREE_SHA="${UKI_SUITE_TREE_SHA:-baked}"
 UKI_DIR_TREE_SHA="${UKI_DIR_TREE_SHA:-baked}"
-UKI_REQUIRE_SMT_DISABLED="${UKI_REQUIRE_SMT_DISABLED:-0}"
+UKI_REQUIRE_SMT_DISABLED="${UKI_REQUIRE_SMT_DISABLED:-1}"
+UKI_BOOT_GATE_REQUIRED="${UKI_BOOT_GATE_REQUIRED:-0}"
+UKI_REQUIRE_MIN_SEQ="${UKI_REQUIRE_MIN_SEQ:-0}"
 # Dedicated Edge/DNS-mirror Ed25519 signing pubkey (c421487b...).
 UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX="${UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX:-c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a}"
 if [[ ! "$UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX" =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,3}$ ]]; then
@@ -85,7 +87,11 @@ bash -n \
   "${REPO_SRC}/deploy/uki/scripts/elektrine-uki-mount-data.sh" \
   "${REPO_SRC}/deploy/uki/scripts/elektrine-node-bootstrap.sh" \
   "${REPO_SRC}/deploy/uki/scripts/test_node_bootstrap.sh"
-UKI_SEAL_BIN="$UKI_SEAL_BIN" bash "${REPO_SRC}/deploy/uki/scripts/test_node_bootstrap.sh"
+UKI_SEAL_TEST_BIN="${UKI_SEAL_TEST_BIN:-/usr/local/libexec/uki-seal-test}"
+if [[ ! -x "$UKI_SEAL_TEST_BIN" ]]; then
+  UKI_SEAL_TEST_BIN="$UKI_SEAL_BIN"
+fi
+UKI_SEAL_BIN="$UKI_SEAL_TEST_BIN" bash "${REPO_SRC}/deploy/uki/scripts/test_node_bootstrap.sh"
 python3 -m unittest discover -s "${REPO_SRC}/deploy/uki/scripts" -p 'test_*.py' -v
 
 ROOTFS="${WORK_DIR}/rootfs"
@@ -690,7 +696,7 @@ ConditionPathExists=/run/elektrine/boot-gate-heartbeat.env
 [Service]
 Type=oneshot
 EnvironmentFile=/run/elektrine/boot-gate-heartbeat.env
-ExecStart=/usr/local/bin/uki-seal boot-gate-heartbeat --node-id ${MONARCH_BOOT_GATE_NODE_ID} --monarch-urls ${MONARCH_BOOT_GATE_URLS} --api-key ${MONARCH_BOOT_GATE_API_KEY} --boot-key-file /run/elektrine/boot-gate-key.bin
+ExecStart=/usr/local/bin/uki-seal boot-gate-heartbeat --node-id ${MONARCH_BOOT_GATE_NODE_ID} --monarch-urls ${MONARCH_BOOT_GATE_URLS} --boot-key-file /run/elektrine/boot-gate-key.bin
 LimitCORE=0
 PrivateTmp=true
 ProtectHome=true
@@ -753,6 +759,22 @@ if [[ "$UKI_REQUIRE_SMT_DISABLED" == "1" ]]; then
 Environment=UKI_REQUIRE_SMT_DISABLED=1
 EOF
   chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-require-smt-disabled.conf"
+fi
+if [[ "$UKI_BOOT_GATE_REQUIRED" == "1" ]]; then
+  install -d -m 0755 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d"
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-boot-gate-required.conf" <<'EOF'
+[Service]
+Environment=MONARCH_BOOT_GATE_REQUIRED=1
+EOF
+  chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-boot-gate-required.conf"
+fi
+if [[ "$UKI_REQUIRE_MIN_SEQ" == "1" ]]; then
+  install -d -m 0755 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d"
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-require-min-seq.conf" <<'EOF'
+[Service]
+Environment=UKI_REQUIRE_MIN_SEQ=1
+EOF
+  chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-require-min-seq.conf"
 fi
 
 cat > "${ROOTFS}/etc/modprobe.d/91-elektrine-no-untrusted-fs.conf" <<'EOF'
@@ -3343,6 +3365,9 @@ EOF
 chmod 0755 "${STAGE1}/init"
 
 UKI_CMDLINE='console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0 net.ifnames=0 biosdevname=0 rdinit=/init lockdown=confidentiality module.sig_enforce=1 systemd.debug_shell=0 systemd.import_credentials=no systemd.gpt_auto=0 efi=noruntime init_on_alloc=1 slab_nomerge oops=panic panic=10 random.trust_bootloader=off random.trust_cpu=on'
+if [[ "$UKI_REQUIRE_SMT_DISABLED" == "1" ]]; then
+  UKI_CMDLINE="${UKI_CMDLINE} nosmt"
+fi
 printf '%s' "$UKI_CMDLINE" > "${WORK_DIR}/cmdline.txt"
 printf '%s' "$KVER" > "${WORK_DIR}/uname.txt"
 

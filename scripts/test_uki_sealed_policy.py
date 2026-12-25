@@ -1360,18 +1360,21 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
                 self.assertIn("RestrictNamespaces=true", body, msg=f"{unit_header} missing RestrictNamespaces=true")
                 self.assertIn("RestrictSUIDSGID=true", body, msg=f"{unit_header} missing RestrictSUIDSGID=true")
 
-        # Allowlist regression checks: MAID_NODE_MODE, blocked domains, NODE_THEME_B64, NODE_APPS_STATE_WRAP_KEY.
+        # Allowlist regression checks: MAID_NODE_MODE, MAID_SEND_PEER_DNS_HEADER, blocked domains, NODE_THEME_B64, NODE_APPS_STATE_WRAP_KEY.
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             maid_src = root / "maid.env"
             maid_dst = root / "maid.out"
-            maid_src.write_text("MAID_NODE_MODE=entry\n", encoding="utf-8")
+            maid_src.write_text("MAID_NODE_MODE=entry\nMAID_SEND_PEER_DNS_HEADER=1\n", encoding="utf-8")
             res_m = run_bash(
                 f'source "{MOUNT_SCRIPT}"\n'
                 f'sanitize_env_file "{maid_src}" "{maid_dst}" 0600 "-" "$MAID_AGENT_ENV_ALLOW_RE"\n'
             )
             self.assertEqual(res_m.returncode, 0, msg=res_m.stderr)
-            self.assertEqual(maid_dst.read_text(encoding="utf-8"), "MAID_NODE_MODE=entry\n")
+            self.assertEqual(
+                maid_dst.read_text(encoding="utf-8"),
+                "MAID_NODE_MODE=entry\nMAID_SEND_PEER_DNS_HEADER=1\n",
+            )
 
             node_src = root / "node.env"
             node_dst = root / "node.out"
@@ -1381,7 +1384,8 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
                 "NODE_IPV6=2602:f41c:0:775::1\n"
                 "NODE_IPV6_PREFIX=2602:f41c:0:775::/64\n"
                 "ARBLARG_BLOCKED_DOMAINS=bad.example\n"
-                "SOCIAL_PDS_BLOCKED_DOMAINS=spam.example\n",
+                "SOCIAL_PDS_BLOCKED_DOMAINS=spam.example\n"
+                "MAID_SEND_PEER_DNS_HEADER=1\n",
                 encoding="utf-8",
             )
             res_n = run_bash(
@@ -1396,6 +1400,36 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             self.assertIn("NODE_IPV6_PREFIX=2602:f41c:0:775::/64", out_n)
             self.assertIn("ARBLARG_BLOCKED_DOMAINS=bad.example", out_n)
             self.assertIn("SOCIAL_PDS_BLOCKED_DOMAINS=spam.example", out_n)
+            self.assertIn("MAID_SEND_PEER_DNS_HEADER=1", out_n)
+
+            # Boot-gate fails closed when MONARCH_BOOT_GATE_URLS is set without explicit opt-out.
+            bg_env = root / "etc" / "elektrine" / "boot-gate.env"
+            bg_env.parent.mkdir(parents=True)
+            bg_env.write_text("MONARCH_BOOT_GATE_URLS=https://elektrine.com/monarch\n", encoding="utf-8")
+            bg_status = root / "bg.status"
+            res_bg = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'ELEKTRINE_RAM_ROOT="{root}"\n'
+                f'verify_monarch_boot_gate "{bg_status}"\n'
+            )
+            self.assertNotEqual(res_bg.returncode, 0, msg="configured boot-gate URLs must fail closed when API key is missing")
+            self.assertIn("boot_gate=REFUSED_MISSING_CONFIG", bg_status.read_text(encoding="utf-8"))
+
+            # elektrine.require_min_seq=1 sets UKI_SECRETS_MIN_SEQ=1 when unset.
+            minseq_cmdline = root / "minseq.cmdline"
+            minseq_cmdline.write_text("console=ttyS0 elektrine.require_min_seq=1\n", encoding="utf-8")
+            res_ms = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'UKI_CMDLINE_FILE="{minseq_cmdline}"\n'
+                "resolve_cmdline_policy\n"
+                'printf "min_seq=%s\\n" "${UKI_SECRETS_MIN_SEQ:-}"\n'
+            )
+            self.assertEqual(res_ms.returncode, 0, msg=res_ms.stderr)
+            self.assertIn("min_seq=1", res_ms.stdout)
+
+        # SMT-disabled hardening defaults on in UKI builds and appends nosmt to cmdline.
+        self.assertIn('UKI_REQUIRE_SMT_DISABLED="${UKI_REQUIRE_SMT_DISABLED:-1}"', build_src)
+        self.assertIn('UKI_CMDLINE="${UKI_CMDLINE} nosmt"', build_src)
 
         # Dedicated node IPv6 RA + ECH Caddyfile.edge invariants.
         self.assertIn("net.ipv6.conf.all.accept_ra = 2", build_src)

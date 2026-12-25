@@ -113,26 +113,39 @@ bootstrap.
     WireGuard peers, DKIM keys) and receive Monarch unseal shares. Edge config
     revisions and UKI measurement pins are logged in Key Transparency and
     published on [`/transparency`](https://elektrine.com/transparency).
-  - Servury EPYC Milan hosts currently boot with `POLICY.SMT=1` (`0x30000`).
-    `UKI_REQUIRE_SMT_DISABLED=1` and `SEV_SNP_REQUIRE_SMT_DISABLED=true` are
-    ready for `SMT=0` / Genoa / Turin hosts.
+  - UKI builds default `UKI_REQUIRE_SMT_DISABLED=1` (baking `nosmt` into the
+    measured kernel cmdline and refusing to unseal when host `POLICY.SMT=1`
+    unless explicitly overridden with `UKI_REQUIRE_SMT_DISABLED=0` for legacy
+    SMT-on Milan hosts). Monarch Boot-Gate (`UKI_BOOT_GATE_REQUIRED=1` or
+    configuring `MONARCH_BOOT_GATE_URLS`) and raw-vault sequence floors
+    (`UKI_REQUIRE_MIN_SEQ=1` / `elektrine.*_min_seq=<N>`) fail closed when
+    enabled.
+  - `.forgejo/workflows/uki.yml` produces detached Ed25519 `.efi.sha256.sig`
+    and `.manifest.json.sig` release signatures verified by
+    `scripts/deploy/roll_uki.py --require-signed-release`.
 
 ## Reproducing and verifying a release
 
-Needs Linux with Docker (`docker buildx`), `git`, and `python3`:
+Needs Linux with Docker (`docker buildx`), `git`, `python3`, and
+`sev-snp-measure` (when verifying launch digests against `--ovmf`):
 
 ```sh
 git clone https://github.com/elektrine-hq/elektrine-uki.git
 cd elektrine-uki
 
-# Download elektrine-<profile>.manifest.json from GitHub Releases, then run:
-./reproduce.sh --manifest /path/to/elektrine-mx.manifest.json
+# Download elektrine-<profile>.manifest.json from GitHub Releases and the
+# provider OVMF firmware image, then run:
+./reproduce.sh --manifest /path/to/elektrine-mx.manifest.json --ovmf /path/to/OVMF.fd
 ```
 
 `./reproduce.sh` clones the sibling repos, pins both the Debian 13 rootfs and
 Debian 12 builder toolchains to the exact `snapshot.debian.org` timestamps in the
-manifest, builds `elektrine-<profile>.efi`, and checks its SHA-256 against the
-manifest.
+manifest, builds `elektrine-<profile>.efi`, checks its SHA-256 against the
+manifest, and computes the AMD SEV-SNP launch digest locally from `--ovmf` with
+`sev-snp-measure`. When `--manifest` is passed without `--ovmf`, `./reproduce.sh`
+fails closed rather than silently trusting Elektrine's `vendor-context/`
+pre-hashes; pass `--allow-vendor-prehash` to explicitly opt into SHA-256-only
+reproduction.
 
 If the manifest includes `bootstrap_pubkey_sha256`, pass the published Ed25519
 bootstrap public key:
@@ -157,7 +170,13 @@ manifest against the provider's OVMF image (`ovmf_sha256` in the manifest):
   default).
 - `UKI_BOOTSTRAP_PUBKEY`: Ed25519 public key baked into the image for attested
   RAM bootstrap envelopes.
-- `UKI_REQUIRE_SMT_DISABLED`: Set to `1` (or `elektrine.require_smt_disabled=1`
-  on the kernel cmdline) to refuse booting when `SMT` is enabled.
+- `UKI_REQUIRE_SMT_DISABLED`: Defaults to `1` (bakes `nosmt` into the kernel
+  cmdline and refuses booting when `SMT` is enabled). Set to `0` explicitly only
+  for legacy `POLICY.SMT=1` hosts.
+- `UKI_BOOT_GATE_REQUIRED`: Set to `1` (or pass `elektrine.boot_gate_required=1`
+  on the cmdline, or populate `MONARCH_BOOT_GATE_URLS`) to require Monarch
+  Boot-Gate quorum approval and a non-zero vault sequence floor before unseal.
+- `UKI_REQUIRE_MIN_SEQ`: Set to `1` (or pass `elektrine.require_min_seq=1` on
+  the cmdline) to enforce a minimum raw vault sequence floor (`>= 1`) by default.
 - `ELEKTRINE_MTA_REF` / `ELEKTRINE_MAID_REF` / `ELEKTRINE_SUITE_REF`: Override
   Git refs for the sibling repos in `./reproduce.sh`.

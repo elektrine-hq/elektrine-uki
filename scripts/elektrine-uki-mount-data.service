@@ -1,5 +1,11 @@
 [Unit]
 Description=Unseal hardware-bound Elektrine secrets and load sanitized config into RAM
+# Runs before sysinit.target and systemd-networkd.service so unsealed network units
+# (/etc/systemd/network/10-elektrine-disk-*.network and wg-mesh) are in place before
+# systemd-networkd starts. When elektrine.boot_gate_required=1 is active, the script
+# stages raw network metadata and brings up a temporary outbound-only bootstrap network
+# (and optional bootstrap wg-mesh) before contacting Monarch, avoiding any ordering
+# cycle with sysinit.target / systemd-networkd.service.
 DefaultDependencies=no
 After=local-fs.target systemd-udevd.service systemd-udev-trigger.service
 Wants=systemd-udev-trigger.service
@@ -10,6 +16,8 @@ Type=oneshot
 RemainAfterExit=yes
 StandardOutput=journal+console
 StandardError=journal+console
+EnvironmentFile=-/etc/elektrine/boot-gate.env
+EnvironmentFile=-/run/elektrine/boot-gate.env
 ExecStart=/usr/local/sbin/elektrine-uki-mount-data
 
 [Install]
