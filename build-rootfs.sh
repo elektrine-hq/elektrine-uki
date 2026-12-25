@@ -989,6 +989,9 @@ Environment=ELEKTRINE_BAYES_STATE_PATH=/run/elektrine/mta-state/bayes.enc
 Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/run/elektrine/mta-state/mx-tls.enc
 EnvironmentFile=/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+Environment=MALLOC_TRIM_THRESHOLD_=131072
 ExecStart=/usr/local/bin/mta-inbound
 ExecStopPost=-+/usr/local/sbin/elektrine-seal-mta-state
 Restart=always
@@ -996,7 +999,7 @@ RestartSec=2
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
 LimitMEMLOCK=1073741824
 LimitCORE=0
-MemoryMax=512M
+MemoryMax=1024M
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=-/var/lib/elektrine/mta-state -/run/elektrine/mta-state
@@ -2295,6 +2298,9 @@ Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/run/elektrine/mta-state/mx-tls.enc
 EnvironmentFile=-/run/elektrine/role-env/mta.env
 EnvironmentFile=-/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+Environment=MALLOC_TRIM_THRESHOLD_=131072
 ExecStart=/usr/local/bin/mta-inbound
 ExecStopPost=-+/usr/local/sbin/elektrine-seal-mta-state
 Restart=always
@@ -2302,7 +2308,7 @@ RestartSec=2
 CapabilityBoundingSet=CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
 LimitMEMLOCK=1073741824
 LimitCORE=0
-MemoryMax=512M
+MemoryMax=1024M
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=-/run/elektrine/mta-state
