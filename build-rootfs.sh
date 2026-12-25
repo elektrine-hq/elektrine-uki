@@ -3075,6 +3075,10 @@ for masked_unit in \
   emergency.service \
   rescue.service \
   systemd-firstboot.service \
+  systemd-pstore.service \
+  sys-fs-pstore.mount \
+  sys-kernel-debug.mount \
+  sys-kernel-tracing.mount \
   swap.target \
   ctrl-alt-del.target; do
   ln -sf /dev/null "${ROOTFS}/etc/systemd/system/${masked_unit}"
@@ -3117,7 +3121,22 @@ rm -f \
   "${ROOTFS}/bin/login" \
   "${ROOTFS}/usr/bin/login" \
   "${ROOTFS}/sbin/agetty" \
-  "${ROOTFS}/usr/sbin/agetty"
+  "${ROOTFS}/usr/sbin/agetty" \
+  "${ROOTFS}/usr/bin/doas" \
+  "${ROOTFS}/usr/bin/gdb" \
+  "${ROOTFS}/usr/bin/strace" \
+  "${ROOTFS}/usr/bin/ltrace" \
+  "${ROOTFS}/usr/bin/tcpdump" \
+  "${ROOTFS}/usr/sbin/tcpdump" \
+  "${ROOTFS}/bin/nc" \
+  "${ROOTFS}/usr/bin/nc" \
+  "${ROOTFS}/usr/bin/ncat" \
+  "${ROOTFS}/usr/bin/socat" \
+  "${ROOTFS}/usr/bin/scp" \
+  "${ROOTFS}/usr/bin/sftp" \
+  "${ROOTFS}/usr/sbin/rsyslogd" \
+  "${ROOTFS}/usr/sbin/syslog-ng" \
+  "${ROOTFS}/usr/sbin/auditd"
 
 # Snapshot full sorted dpkg package list for independent third-party reproduction.
 chroot "$ROOTFS" dpkg-query -W -f='${Package}=${Version}\n' | LC_ALL=C sort > "${WORK_DIR}/packages.txt"
@@ -3364,7 +3383,7 @@ exec switch_root /newroot /sbin/init
 EOF
 chmod 0755 "${STAGE1}/init"
 
-UKI_CMDLINE='console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0 net.ifnames=0 biosdevname=0 rdinit=/init lockdown=confidentiality module.sig_enforce=1 systemd.debug_shell=0 systemd.import_credentials=no systemd.gpt_auto=0 efi=noruntime init_on_alloc=1 slab_nomerge oops=panic panic=10 random.trust_bootloader=off random.trust_cpu=on'
+UKI_CMDLINE='console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0 net.ifnames=0 biosdevname=0 rdinit=/init lockdown=confidentiality debugfs=off module.sig_enforce=1 systemd.debug_shell=0 systemd.import_credentials=no systemd.gpt_auto=0 efi=noruntime init_on_alloc=1 slab_nomerge oops=panic panic=10 random.trust_bootloader=off random.trust_cpu=on'
 if [[ "$UKI_REQUIRE_SMT_DISABLED" == "1" ]]; then
   UKI_CMDLINE="${UKI_CMDLINE} nosmt"
 fi

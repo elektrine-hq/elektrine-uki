@@ -1408,6 +1408,23 @@ main() {
   udevadm trigger --type=devices --action=add 2>/dev/null || true
   udevadm settle --timeout=15 2>/dev/null || true
 
+  # Unmount (or remount read-only) persistent/debugging pseudo-filesystems that
+  # systemd's early C mount table may mount rw at PID 1 init so zero-log
+  # runtime invariants (no writable pstore/debugfs/tracefs/efivarfs) hold.
+  if [[ -z "${ELEKTRINE_RAM_ROOT:-}" ]]; then
+    local _pseudo_mp=""
+    for _pseudo_mp in \
+      /sys/kernel/debug/tracing \
+      /sys/kernel/tracing \
+      /sys/kernel/debug \
+      /sys/fs/pstore \
+      /sys/firmware/efi/efivars; do
+      if mountpoint -q "$_pseudo_mp" 2>/dev/null; then
+        umount "$_pseudo_mp" 2>/dev/null || mount -o remount,ro "$_pseudo_mp" 2>/dev/null || true
+      fi
+    done
+  fi
+
   # Ensure /dev/sev-guest is group-owned by elektrine (GID 10001) before
   # shell-isolated daemons (elektrine-edge, kt-witness) start.
   if [[ -z "${ELEKTRINE_RAM_ROOT:-}" && -c "$SEV_GUEST_DEV" ]] && getent group 10001 >/dev/null 2>&1; then
