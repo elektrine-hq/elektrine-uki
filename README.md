@@ -113,10 +113,11 @@ bootstrap.
     WireGuard peers, DKIM keys) and receive Monarch unseal shares. Edge config
     revisions and UKI measurement pins are logged in Key Transparency and
     published on [`/transparency`](https://elektrine.com/transparency).
-  - UKI builds default `UKI_REQUIRE_SMT_DISABLED=1` (baking `nosmt` into the
-    measured kernel cmdline and refusing to unseal when host `POLICY.SMT=1`
-    unless explicitly overridden with `UKI_REQUIRE_SMT_DISABLED=0` for legacy
-    SMT-on Milan hosts). Monarch Boot-Gate (`UKI_BOOT_GATE_REQUIRED=1` or
+  - `UKI_REQUIRE_SMT_DISABLED=1` (opt-in for single-tenant bare-metal hosts
+    with host SMT disabled in BIOS) bakes `nosmt` into the measured kernel
+    cmdline and refuses to unseal when host `POLICY.SMT=1` or `platform_info.SMT=1`.
+    Defaults to `0` for cloud SEV-SNP hosts (VPS.BG, Servury, Onidel) that run
+    host SMT enabled. Monarch Boot-Gate (`UKI_BOOT_GATE_REQUIRED=1` or
     configuring `MONARCH_BOOT_GATE_URLS`) and raw-vault sequence floors
     (`UKI_REQUIRE_MIN_SEQ=1` / `elektrine.*_min_seq=<N>`) fail closed when
     enabled.
@@ -170,9 +171,10 @@ manifest against the provider's OVMF image (`ovmf_sha256` in the manifest):
   default).
 - `UKI_BOOTSTRAP_PUBKEY`: Ed25519 public key baked into the image for attested
   RAM bootstrap envelopes.
-- `UKI_REQUIRE_SMT_DISABLED`: Defaults to `1` (bakes `nosmt` into the kernel
-  cmdline and refuses booting when `SMT` is enabled). Set to `0` explicitly only
-  for legacy `POLICY.SMT=1` hosts.
+- `UKI_REQUIRE_SMT_DISABLED`: Defaults to `0` for cloud SEV-SNP hosts where
+  host SMT is enabled (`POLICY.SMT=1`). Set to `1` (or pass
+  `elektrine.require_smt_disabled=1` on the cmdline) on bare-metal hosts with
+  SMT disabled in BIOS to bake `nosmt` and refuse unseal if SMT is enabled.
 - `UKI_BOOT_GATE_REQUIRED`: Set to `1` (or pass `elektrine.boot_gate_required=1`
   on the cmdline, or populate `MONARCH_BOOT_GATE_URLS`) to require Monarch
   Boot-Gate quorum approval and a non-zero vault sequence floor before unseal.

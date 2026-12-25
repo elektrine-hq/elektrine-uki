@@ -1427,8 +1427,9 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             self.assertEqual(res_ms.returncode, 0, msg=res_ms.stderr)
             self.assertIn("min_seq=1", res_ms.stdout)
 
-        # SMT-disabled hardening defaults on in UKI builds and appends nosmt to cmdline.
-        self.assertIn('UKI_REQUIRE_SMT_DISABLED="${UKI_REQUIRE_SMT_DISABLED:-1}"', build_src)
+        # SMT-disabled hardening is supported via UKI_REQUIRE_SMT_DISABLED=1 (opt-in
+        # for bare-metal non-SMT hosts; defaults to 0 for cloud SEV-SNP hosts with host SMT).
+        self.assertIn('UKI_REQUIRE_SMT_DISABLED="${UKI_REQUIRE_SMT_DISABLED:-0}"', build_src)
         self.assertIn('UKI_CMDLINE="${UKI_CMDLINE} nosmt"', build_src)
 
         # Dedicated node IPv6 RA + ECH Caddyfile.edge invariants.
