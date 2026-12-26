@@ -779,6 +779,15 @@ assert_contains "$mta_generated" "ELEKTRINE_PRIMARY_DOMAIN=full.nodes.elektrine.
   "configure_role_runtime_env writes ELEKTRINE_PRIMARY_DOMAIN for mta-outbound"
 assert_contains "$mta_generated" "ELEKTRINE_PRIMARY_DOMAINS=full.nodes.elektrine.com" \
   "configure_role_runtime_env writes ELEKTRINE_PRIMARY_DOMAINS for mta-inbound"
+assert_contains "$mta_generated" "ELEKTRINE_MX_ENCLAVE_TLS=1" \
+  "configure_role_runtime_env enables enclave MX TLS for mta_relay"
+assert_contains "$mta_generated" "ELEKTRINE_STATE_SEAL_KEY_HEX=" \
+  "configure_role_runtime_env writes ELEKTRINE_STATE_SEAL_KEY_HEX for mta_relay DKIM and state sealing"
+mta_seal_hex="$(awk -F= '$1=="ELEKTRINE_STATE_SEAL_KEY_HEX"{print $2; exit}' "${TMP_ROOT}/role-env/mta.env")"
+assert_eq "yes" "$( [[ "$mta_seal_hex" =~ ^[0-9a-f]{64}$ ]] && echo yes || echo no )" \
+  "ELEKTRINE_STATE_SEAL_KEY_HEX is a valid 64-char lowercase hex key"
+assert_contains "$mta_generated" "ELEKTRINE_MX_TLS_SIGNCSR_URL=https://elektrine.com/api/compute/" \
+  "configure_role_runtime_env configures dedicated MX TLS CSR signing URL"
 assert_contains "$mta_generated" "ELEKTRINE_TLS_CERT=${TMP_ROOT}/mx-tls/fullchain.pem" \
   "configure_role_runtime_env points mta_relay at dedicated mx-tls cert path"
 assert_contains "$mta_generated" "ELEKTRINE_TLS_KEY=${TMP_ROOT}/mx-tls/privkey.pem" \

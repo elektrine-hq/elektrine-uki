@@ -1223,6 +1223,7 @@ load_node_env() {
   KT_WITNESS_REQUIRE_PEER_FLOOR=""
   NODE_APP_RETENTION=""
   NODE_APPS_STATE_WRAP_KEY=""
+  ELEKTRINE_STATE_SEAL_KEY_HEX=""
   NODE_THEME_JSON=""
   NODE_THEME_B64=""
   ARBLARG_DOMAIN=""
@@ -1328,6 +1329,7 @@ load_node_env() {
       KT_WITNESS_REQUIRE_PEER_FLOOR) KT_WITNESS_REQUIRE_PEER_FLOOR="$val" ;;
       NODE_APP_RETENTION) NODE_APP_RETENTION="$val" ;;
       NODE_APPS_STATE_WRAP_KEY) NODE_APPS_STATE_WRAP_KEY="$val" ;;
+      ELEKTRINE_STATE_SEAL_KEY_HEX) ELEKTRINE_STATE_SEAL_KEY_HEX="$val" ;;
       NODE_THEME_JSON) NODE_THEME_JSON="$val" ;;
       NODE_THEME_B64) NODE_THEME_B64="$val" ;;
       ARBLARG_DOMAIN) ARBLARG_DOMAIN="$val" ;;
@@ -1691,13 +1693,35 @@ configure_role_runtime_env() {
       install -m 0640 -o 0 -g 10001 "$tls_key" "$mx_tls_key" 2>/dev/null || cp -f "$tls_key" "$mx_tls_key"
     fi
     local mta_env="${NODE_ROLE_ENV_DIR}/mta.env"
-    local mta_role_key mta_webhook_key
+    local mta_role_key mta_webhook_key mta_state_seal_key=""
     mta_role_key="$(_derive_role_token "$NODE_API_KEY" "mta_relay")"
     mta_webhook_key="${NODE_WEBHOOK_SECRET:-$(_derive_role_token "$NODE_API_KEY" "mta_webhook")}"
+    if [[ "${ELEKTRINE_STATE_SEAL_KEY_HEX:-}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      mta_state_seal_key="$(printf '%s' "$ELEKTRINE_STATE_SEAL_KEY_HEX" | tr 'A-F' 'a-f')"
+    elif [[ -r "$mta_env" && ! -L "$mta_env" ]]; then
+      local existing_seal_key=""
+      existing_seal_key="$(awk -F= '$1=="ELEKTRINE_STATE_SEAL_KEY_HEX"{print $2; exit}' "$mta_env" 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ "$existing_seal_key" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        mta_state_seal_key="$(printf '%s' "$existing_seal_key" | tr 'A-F' 'a-f')"
+      fi
+    fi
+    if [[ -z "$mta_state_seal_key" ]]; then
+      if command -v openssl >/dev/null 2>&1; then
+        mta_state_seal_key="$(openssl rand -hex 32 2>/dev/null | tr 'A-F' 'a-f' || true)"
+      fi
+      if [[ ! "$mta_state_seal_key" =~ ^[0-9a-f]{64}$ ]]; then
+        mta_state_seal_key="$(od -An -tx1 -N32 /dev/urandom 2>/dev/null | tr -d ' \n\r\t' | tr 'A-F' 'a-f' || true)"
+      fi
+    fi
     # Keep dedicated mta_relay webhooks on ELEKTRINE_API_BASE_URL (https://elektrine.com)
     # because origin.elektrine.com drops direct port 443 from non-edge IPs under
     # EDGE_ORIGIN_LOCKDOWN=true, whereas the edge POPs proxy /api/mta/* with HMAC auth.
     local mta_api_base="${ELEKTRINE_API_BASE_URL%/}"
+    local mta_signcsr_line=""
+    if [[ -n "${NODE_PUBLIC_ID:-}" ]]; then
+      mta_signcsr_line="
+ELEKTRINE_MX_TLS_SIGNCSR_URL=${mta_api_base}/api/compute/${NODE_PUBLIC_ID}/mx-tls/signcsr"
+    fi
     local mta_body
     mta_body="PHOENIX_BASE_URL=${mta_api_base}
 MTA_WEBHOOK_URL=${mta_api_base}/api/mta/inbound
@@ -1709,6 +1733,8 @@ ELEKTRINE_MX_ROLE=dedicated
 ELEKTRINE_PRIMARY_DOMAIN=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}
 ELEKTRINE_PRIMARY_DOMAINS=${NODE_CUSTOM_DOMAIN:-$NODE_HOSTNAME}
 ELEKTRINE_FILTER_MODE=builtin
+ELEKTRINE_MX_ENCLAVE_TLS=1
+ELEKTRINE_STATE_SEAL_KEY_HEX=${mta_state_seal_key}${mta_signcsr_line}
 ELEKTRINE_TLS_CERT=${mx_tls_cert}
 ELEKTRINE_TLS_KEY=${mx_tls_key}"
     _write_atomic "$mta_env" 0600 "$mta_body"
