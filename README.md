@@ -26,12 +26,15 @@ bootstrap.
 
 - **`mx`**: Primary mail relay (`mta-inbound`, `mta-outbound` with built-in
   `mta-filter`), `monarch`, `kt-witness`, `maid-node`, and `uki-seal`.
-- **`edge`**: Edge proxy and OHTTP relay (`elektrine-edge` with TCP/SNI routing,
-  UDP 443 HTTP/3 QUIC forwarding, Authenticated Origin Pulls, origin TLS SPKI
-  pinning, backup origin failover, `cache_epoch` purge, `stale-if-error`, and
-  custom error pages; Caddy with TLS 1.3 ECH, HTTP/3, Zstd/Gzip compression,
-  and RAM-only DNS-01 ACME; `monarch`, `kt-witness`, `elektrine-dns-mirror`,
-  `uki-seal`).
+- **`edge`**: Edge proxy and OHTTP relay (`elektrine-edge` with TCP/SNI routing
+  for `blind_l4` passthrough and `confidential_l7`, Monarch 2-of-N Threshold TLS
+  for platform and customer L7 domains, UDP 443 HTTP/3 QUIC forwarding for
+  non-Threshold-TLS hosts, Authenticated Origin Pulls, origin TLS SPKI pinning,
+  backup origin failover, `cache_epoch` purge, `stale-if-error`, and custom
+  error pages; Caddy with TLS 1.3 ECH, HTTP/3, Zstd/Gzip compression, and
+  RAM-only DNS-01 ACME; `monarch`, `kt-witness`, `elektrine-dns-mirror`,
+  `uki-seal`). `ohttp_relay` targets verified Elektrine clients and pinned
+  customer APIs or native apps, not unverified stock browser HTML.
 - **`maid`**: Stateless WireGuard exit image (`maid-node`, `uki-seal`,
   WireGuard-only `nftables` rules blocking TCP 22 and 25).
 - **`node`**: Multi-role Compute image (`elektrine-node.efi`). Only enables
@@ -88,17 +91,29 @@ bootstrap.
   rejects host disk rollbacks. `kt-witness` also checks WireGuard-mesh peer
   witnesses (`KT_WITNESS_PEER_FLOOR_URLS`, `KT_WITNESS_PEER_PUBKEYS`) to catch
   snapshot rollbacks.
-- **Signed edge config & RAM-only TLS**: `elektrine-edge` requires Ed25519
-  signatures and expiry checks on config bundles against the pinned key.
-  `edge` UKIs issue their own `elektrine.com` / `*.elektrine.com` certificates
-  inside SEV-SNP RAM via DNS-01 (Let's Encrypt primary with ZeroSSL fallback)
-  and seal the Caddy cache (`caddy-cache` slot) strictly to `GUEST_FIELD_MEASUREMENT`
-  by default (or chip+policy+TCB `VCEK` mixed with a dedicated offline
-  `EDGE_CADDY_CACHE_WRAP_KEY`, never control-plane-shared bearer tokens) so ACME
-  private keys stay hardware-isolated. Dedicated `node` UKIs apply the same
-  upgrade-surviving wrap binding to `node-apps-state` via a per-node
-  `NODE_APPS_STATE_WRAP_KEY` (with 16 MiB A/B raw vault slots on NVMe disks
-  >= 161 MiB, keeping 4 MiB compatibility for legacy/small disks), while
+- **Signed edge config, Threshold TLS & RAM-only TLS**: `elektrine-edge`
+  requires Ed25519 signatures and expiry checks on config bundles against the
+  pinned key. For platform and customer L7 domains (`customer_threshold_tls_certs`
+  in `ConfigBundle`, carrying `host`, `fullchain_pem`, `tweak_domain`,
+  `tweak_epoch`, optional `spki_sha256`, and optional `key_id`), Monarch 2-of-N
+  Threshold TLS derives per-domain tweaked P-256 keys (`Q_domain = Q_group + t * G`
+  using `"elektrine-customer-tls-tweak-v1\0" || norm_domain || "\0" || epoch_u64_be`
+  mod `P256_N`) over one shared pre-signature pool so edge RAM never holds
+  long-term TLS private keys. `elektrine-edge` cryptographically verifies every
+  customer cert's leaf X.509 SPKI against `Q_domain` before installing, disables
+  TLS 1.3 resumption tickets (`send_tls13_tickets = 0`, `NoServerSessionStorage`),
+  and sends `Alt-Svc: clear` to prevent browsers from upgrading Threshold-TLS
+  hosts to Caddy UDP :443. If a host reboots (for example to attach a physical
+  `TEE.fail` DDR5 interposer), Monarch Boot-Gate returns `403` and blocks
+  signing for both platform and customer Threshold-TLS domains. Non-Threshold-TLS
+  Caddy certs on `edge` UKIs are issued inside SEV-SNP RAM via DNS-01 (Let's
+  Encrypt primary with ZeroSSL fallback) and seal `caddy-cache` strictly to
+  `GUEST_FIELD_MEASUREMENT` by default (or chip+policy+TCB `VCEK` mixed with a
+  dedicated offline `EDGE_CADDY_CACHE_WRAP_KEY`, never control-plane-shared
+  bearer tokens) so ACME private keys stay hardware-isolated. Dedicated `node`
+  UKIs apply the same upgrade-surviving wrap binding to `node-apps-state` via a
+  per-node `NODE_APPS_STATE_WRAP_KEY` (with 16 MiB A/B raw vault slots on NVMe
+  disks >= 161 MiB, keeping 4 MiB compatibility for legacy/small disks), while
   `secrets`, `kt-witness-state`, and `mta-state` remain strictly
   measurement-bound. Theme config is passed via `NODE_THEME_B64` (URL-safe
   base64) alongside the legacy `NODE_THEME_JSON` fallback.
@@ -112,7 +127,12 @@ bootstrap.
   - Live daemons still pull runtime config from Elektrine (edge routing,
     WireGuard peers, DKIM keys) and receive Monarch unseal shares. Edge config
     revisions and UKI measurement pins are logged in Key Transparency and
-    published on [`/transparency`](https://elektrine.com/transparency).
+    published on [`/transparency`](https://elektrine.com/transparency). While a
+    `confidential_l7` edge is healthy and unquarantined, L7 termination uses
+    ephemeral TLS session keys in SEV-SNP RAM for WAF and caching; customer
+    sites with high-sensitivity routes (`checkout.`, `api.`, `admin.`,
+    `webhooks.`) should use the `confidential_l7` + `blind_l4` Zero-Trust Split
+    so those routes terminate TLS end-to-end on the origin with zero edge keys.
   - `UKI_REQUIRE_SMT_DISABLED=1` (opt-in for single-tenant bare-metal hosts
     with host SMT disabled in BIOS) bakes `nosmt` into the measured kernel
     cmdline and refuses to unseal when host `POLICY.SMT=1` or `platform_info.SMT=1`.
