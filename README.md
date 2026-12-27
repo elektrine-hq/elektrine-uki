@@ -194,3 +194,7 @@ manifest against the provider's OVMF image (`ovmf_sha256` in the manifest):
   the cmdline) to enforce a minimum raw vault sequence floor (`>= 1`) by default.
 - `ELEKTRINE_MTA_REF` / `ELEKTRINE_MAID_REF` / `ELEKTRINE_SUITE_REF`: Override
   Git refs for the sibling repos in `./reproduce.sh`.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
