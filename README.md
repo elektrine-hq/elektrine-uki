@@ -103,9 +103,7 @@ bootstrap.
   customer cert's leaf X.509 SPKI against `Q_domain` before installing, disables
   TLS 1.3 resumption tickets (`send_tls13_tickets = 0`, `NoServerSessionStorage`),
   and sends `Alt-Svc: clear` to prevent browsers from upgrading Threshold-TLS
-  hosts to Caddy UDP :443. If a host reboots (for example to attach a physical
-  `TEE.fail` DDR5 interposer), Monarch Boot-Gate returns `403` and blocks
-  signing for both platform and customer Threshold-TLS domains. Non-Threshold-TLS
+  hosts to Caddy UDP :443. Non-Threshold-TLS
   Caddy certs on `edge` UKIs are issued inside SEV-SNP RAM via DNS-01 (Let's
   Encrypt primary with ZeroSSL fallback) and seal `caddy-cache` strictly to
   `GUEST_FIELD_MEASUREMENT` by default (or chip+policy+TCB `VCEK` mixed with a
@@ -127,20 +125,17 @@ bootstrap.
   - Live daemons still pull runtime config from Elektrine (edge routing,
     WireGuard peers, DKIM keys) and receive Monarch unseal shares. Edge config
     revisions and UKI measurement pins are logged in Key Transparency and
-    published on [`/transparency`](https://elektrine.com/transparency). While a
-    `confidential_l7` edge is healthy and unquarantined, L7 termination uses
-    ephemeral TLS session keys in SEV-SNP RAM for WAF and caching; customer
-    sites with high-sensitivity routes (`checkout.`, `api.`, `admin.`,
-    `webhooks.`) should use the `confidential_l7` + `blind_l4` Zero-Trust Split
-    so those routes terminate TLS end-to-end on the origin with zero edge keys.
+    published on [`/transparency`](https://elektrine.com/transparency). A
+    `confidential_l7` edge terminates TLS using ephemeral session keys in RAM
+    for WAF and caching; customer sites with high-sensitivity routes (`checkout.`,
+    `api.`, `admin.`, `webhooks.`) should use `blind_l4` passthrough so those
+    routes terminate TLS end-to-end on the origin with zero edge keys.
   - `UKI_REQUIRE_SMT_DISABLED=1` (opt-in for single-tenant bare-metal hosts
     with host SMT disabled in BIOS) bakes `nosmt` into the measured kernel
     cmdline and refuses to unseal when host `POLICY.SMT=1` or `platform_info.SMT=1`.
     Defaults to `0` for cloud SEV-SNP hosts (VPS.BG, Servury, Onidel) that run
-    host SMT enabled. Monarch Boot-Gate (`UKI_BOOT_GATE_REQUIRED=1` or
-    configuring `MONARCH_BOOT_GATE_URLS`) and raw-vault sequence floors
-    (`UKI_REQUIRE_MIN_SEQ=1` / `elektrine.*_min_seq=<N>`) fail closed when
-    enabled.
+    host SMT enabled. Raw-vault sequence floors (`UKI_REQUIRE_MIN_SEQ=1` /
+    `elektrine.*_min_seq=<N>`) fail closed when enabled.
   - `.forgejo/workflows/uki.yml` produces detached Ed25519 `.efi.sha256.sig`
     and `.manifest.json.sig` release signatures verified by
     `scripts/deploy/roll_uki.py --require-signed-release`.
@@ -195,9 +190,6 @@ manifest against the provider's OVMF image (`ovmf_sha256` in the manifest):
   host SMT is enabled (`POLICY.SMT=1`). Set to `1` (or pass
   `elektrine.require_smt_disabled=1` on the cmdline) on bare-metal hosts with
   SMT disabled in BIOS to bake `nosmt` and refuse unseal if SMT is enabled.
-- `UKI_BOOT_GATE_REQUIRED`: Set to `1` (or pass `elektrine.boot_gate_required=1`
-  on the cmdline, or populate `MONARCH_BOOT_GATE_URLS`) to require Monarch
-  Boot-Gate quorum approval and a non-zero vault sequence floor before unseal.
 - `UKI_REQUIRE_MIN_SEQ`: Set to `1` (or pass `elektrine.require_min_seq=1` on
   the cmdline) to enforce a minimum raw vault sequence floor (`>= 1`) by default.
 - `ELEKTRINE_MTA_REF` / `ELEKTRINE_MAID_REF` / `ELEKTRINE_SUITE_REF`: Override

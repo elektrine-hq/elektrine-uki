@@ -310,7 +310,7 @@ sanitize_env_file() {
 # allowlists because systemd applies EnvironmentFile= AFTER Environment=
 # regardless of line order.
 MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_SEAL_ED25519_SEED_HEX|KT_WITNESS_ALLOW_CIDRS|SMTP_RATE_EXEMPT_CIDRS|ELEKTRINE_MX_ENCLAVE_TLS|ELEKTRINE_MX_TLS_SIGNCSR_URL|ELEKTRINE_STATE_SEAL_KEY_HEX|ELEKTRINE_INBOUND_CONTROL_API_KEY|STEALTH_COVER_INTERVAL_SECS|STEALTH_COVER_SINK_ADDR|STEALTH_COVER_FROM_ADDR|MONARCH_FROST_URLS|MONARCH_FROST_API_KEY|MONARCH_FROST_DKIM_GROUP_PUBKEY|MONARCH_FROST_DKIM_VERIFYING_SHARES|MONARCH_FROST_DKIM_THRESHOLD|DKIM_FROST_DOMAIN|DKIM_FROST_SELECTOR|DKIM_FROST_KEY_ID|SPLIT_MX_ENABLED|SPLIT_MX_ROLE|SPLIT_MX_PEER_ADDR|SPLIT_MX_LISTEN_ADDR|SPLIT_MX_PEER_PUBKEY_HEX|SPLIT_MX_HMAC_KEY|SPLIT_MX_TLS_P256_SHARE_HEX|SPLIT_MX_TLS_P256_PEER_PUB_HEX|SPLIT_MX_TLS_FROST_SHARE_HEX|SPLIT_MX_TLS_FROST_GROUP_PK_HEX|SPLIT_MX_TLS_FROST_PEER_VK_HEX|SPLIT_MX_TLS_CERT_PEM_PATH|SPLIT_MX_ALLOW_SINGLE_BOX_FALLBACK)$'
-MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_FROST_ORACLE_ALLOWED_KEYS|MONARCH_FROST_DNSSEC_ALLOWED_IPS|MONARCH_FROST_DNSSEC_LOCKED_DOMAINS|MONARCH_BOOT_GATE_OPERATOR_PUBKEY_HEX|MONARCH_BOOT_GATE_STATE_FILE|MONARCH_BOOT_GATE_ENFORCEMENT_MODE|MONARCH_BOOT_GATE_REQUIRE_SEV_REPORT|MONARCH_FROST_KT_STATE_FILE|ELEKTRINE_HTTP_API_LISTEN)$'
+MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_FROST_ORACLE_ALLOWED_KEYS|MONARCH_FROST_DNSSEC_ALLOWED_IPS|MONARCH_FROST_DNSSEC_LOCKED_DOMAINS|MONARCH_FROST_KT_STATE_FILE|ELEKTRINE_HTTP_API_LISTEN)$'
 MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY|MAID_SEND_PEER_DNS_HEADER|MAID_NODE_MODE)$'
 KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_PEER_PUBKEYS|KT_WITNESS_REQUIRE_PEER_FLOOR|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE|KT_WITNESS_ALLOW_CIDRS|KT_WITNESS_STATE_WRAP_KEY)$'
 EDGE_ENV_ALLOW_RE='^(EDGE_SITE_ID|EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CADDY_CACHE_WRAP_KEY|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ECH_PUBLIC_NAME|EDGE_ACME_EMAIL|EDGE_PLATFORM_DOMAIN|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS|EDGE_THRESHOLD_TLS_ENABLED|EDGE_THRESHOLD_TLS_KEY_ID|EDGE_THRESHOLD_TLS_MONARCH_URLS|EDGE_THRESHOLD_TLS_MONARCH_API_KEY|EDGE_THRESHOLD_TLS_GROUP_PUBKEY_HEX|EDGE_H3_ENABLED)$'
@@ -1210,185 +1210,15 @@ resolve_cmdline_policy() {
     if grep -qE '(^|[[:space:]])elektrine\.require_smt_disabled=(1|true)([[:space:]]|$)' "$cmdline_file" 2>/dev/null; then
       export UKI_REQUIRE_SMT_DISABLED=1
     fi
-    if grep -qE '(^|[[:space:]])elektrine\.boot_gate_required=(1|true)([[:space:]]|$)' "$cmdline_file" 2>/dev/null; then
-      export MONARCH_BOOT_GATE_REQUIRED=1
-    fi
     if grep -qE '(^|[[:space:]])elektrine\.require_min_seq=(1|true)([[:space:]]|$)' "$cmdline_file" 2>/dev/null; then
       export UKI_REQUIRE_MIN_SEQ=1
     fi
   fi
-  if [[ "${UKI_REQUIRE_MIN_SEQ:-0}" == "1" || "${MONARCH_BOOT_GATE_REQUIRED:-0}" == "1" ]]; then
+  if [[ "${UKI_REQUIRE_MIN_SEQ:-0}" == "1" ]]; then
     if [[ -z "${UKI_SECRETS_MIN_SEQ:-}" ]]; then
       export UKI_SECRETS_MIN_SEQ=1
     fi
   fi
-}
-
-# Safely parses allowlisted KEY=VALUE boot-gate settings without executing shell code.
-load_boot_gate_env_file() {
-  local src="$1"
-  [[ -f "$src" && ! -L "$src" ]] || return 0
-  local line="" key="" val=""
-  local dq_re='^"(.*)"$'
-  local sq_re="^'(.*)'$"
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
-    key="${line%%=*}"
-    val="${line#*=}"
-    if [[ "$val" =~ $dq_re ]]; then
-      val="${BASH_REMATCH[1]}"
-    elif [[ "$val" =~ $sq_re ]]; then
-      val="${BASH_REMATCH[1]}"
-    fi
-    if [[ "$val" == *'$'* || "$val" == *'`'* || "$val" == *';'* || "$val" == *'|'* || "$val" == *'&'* || "$val" == *'<'* || "$val" == *'>'* || "$val" == *'\'* ]]; then
-      continue
-    fi
-    case "$key" in
-      MONARCH_BOOT_GATE_URLS)
-        local u="" urls_ok=1
-        local -a url_arr=()
-        IFS=',' read -ra url_arr <<<"$val"
-        [[ "${#url_arr[@]}" -gt 0 ]] || urls_ok=0
-        for u in "${url_arr[@]}"; do
-          if ! is_allowed_elektrine_url "$u"; then
-            urls_ok=0
-            break
-          fi
-        done
-        if [[ "$urls_ok" -eq 1 && -z "${MONARCH_BOOT_GATE_URLS:-}" ]]; then
-          MONARCH_BOOT_GATE_URLS="$val"
-        fi
-        ;;
-      MONARCH_BOOT_GATE_API_KEY)
-        if [[ -z "${MONARCH_BOOT_GATE_API_KEY:-}" && -n "$val" ]]; then
-          MONARCH_BOOT_GATE_API_KEY="$val"
-        fi
-        ;;
-      MONARCH_BOOT_GATE_QUORUM)
-        if [[ -z "${MONARCH_BOOT_GATE_QUORUM:-}" && "$val" =~ ^[1-9][0-9]*$ ]]; then
-          MONARCH_BOOT_GATE_QUORUM="$val"
-        fi
-        ;;
-      MONARCH_BOOT_GATE_NODE_ID)
-        if [[ -z "${MONARCH_BOOT_GATE_NODE_ID:-}" && "$val" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
-          MONARCH_BOOT_GATE_NODE_ID="$val"
-        fi
-        ;;
-      MONARCH_BOOT_TICKET_FILE|MONARCH_BOOT_GATE_WG_CONF)
-        if [[ "$val" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
-          if [[ "$key" == "MONARCH_BOOT_TICKET_FILE" && -z "${MONARCH_BOOT_TICKET_FILE:-}" ]]; then
-            MONARCH_BOOT_TICKET_FILE="$val"
-          elif [[ "$key" == "MONARCH_BOOT_GATE_WG_CONF" && -z "${MONARCH_BOOT_GATE_WG_CONF:-}" ]]; then
-            MONARCH_BOOT_GATE_WG_CONF="$val"
-          fi
-        fi
-        ;;
-      MONARCH_BOOT_GATE_REQUIRED)
-        if [[ -z "${MONARCH_BOOT_GATE_REQUIRED:-}" && ( "$val" == "1" || "$val" == "true" ) ]]; then
-          MONARCH_BOOT_GATE_REQUIRED=1
-        fi
-        ;;
-    esac
-  done < "$src"
-}
-
-# Optional Monarch-Gated Boot verification (fail-closed when MONARCH_BOOT_GATE_REQUIRED=1).
-# Runs BEFORE secrets unseal so Half 2 is cryptographically combined into ELKRAW01
-# decryption via `uki-seal raw-unseal --monarch-half-file` and immediately scrubbed
-# after unseal (and on EXIT trap) while keeping the RAM-only ephemeral boot key for 30s heartbeats.
-verify_monarch_boot_gate() {
-  local status_file="$1"
-  local ram_root="${ELEKTRINE_RAM_ROOT:-}"
-
-  load_boot_gate_env_file "${ram_root}/etc/elektrine/boot-gate.env"
-  load_boot_gate_env_file "${ram_root}/run/elektrine/boot-gate.env"
-
-  # Fail closed when boot-gate URLs are configured unless explicitly disabled.
-  if [[ -z "${MONARCH_BOOT_GATE_REQUIRED:-}" && -n "${MONARCH_BOOT_GATE_URLS:-}" ]]; then
-    MONARCH_BOOT_GATE_REQUIRED=1
-  fi
-
-  if [[ "${MONARCH_BOOT_GATE_REQUIRED:-0}" != "1" ]]; then
-    return 0
-  fi
-
-  local gate_urls="${MONARCH_BOOT_GATE_URLS:-}"
-  local gate_api_key="${MONARCH_BOOT_GATE_API_KEY:-${MONARCH_ORACLE_API_KEY:-}}"
-  local ticket_file="${MONARCH_BOOT_TICKET_FILE:-${ram_root}/run/elektrine/boot-ticket.json}"
-  local half_out="${ram_root}/run/elektrine/monarch-unseal-half.bin"
-  local boot_key_out="${ram_root}/run/elektrine/boot-gate-key.bin"
-  local min_quorum="${MONARCH_BOOT_GATE_QUORUM:-2}"
-  local node_id="${MONARCH_BOOT_GATE_NODE_ID:-}"
-  if [[ -z "$node_id" ]]; then
-    node_id="$(resolve_bootstrap_node_id 2>/dev/null || true)"
-  fi
-
-  if [[ -z "$gate_urls" || -z "$gate_api_key" ]]; then
-    echo "elektrine-uki-mount-data: CRITICAL Monarch boot-gate required but URLs or API key missing; refusing unseal" >&2
-    printf 'boot_gate=REFUSED_MISSING_CONFIG\n' >> "$status_file"
-    return 1
-  fi
-
-  # Import optional bootstrap WireGuard mesh config and bring up outbound-only
-  # early networking so Monarch is reachable before systemd-networkd.service starts.
-  if [[ "${UKI_BOOT_GATE_SKIP_NET:-0}" != "1" && "${UKI_BOOTSTRAP_SKIP_NET:-0}" != "1" ]]; then
-    local wg_boot_conf=""
-    for wg_boot_conf in \
-      "${MONARCH_BOOT_GATE_WG_CONF:-}" \
-      "${ram_root}/run/elektrine/boot-gate-wg.conf" \
-      "${ram_root}/etc/elektrine/boot-gate-wg.conf"; do
-      if [[ -n "$wg_boot_conf" && -f "$wg_boot_conf" && ! -L "$wg_boot_conf" ]]; then
-        if [[ -x "$WG_IMPORT_BIN" ]]; then
-          "$WG_IMPORT_BIN" "$wg_boot_conf" "$SYSTEMD_NET_OUT_DIR" "$WG_KEY_OUT_DIR" >/dev/null 2>&1 || true
-        fi
-        break
-      fi
-    done
-    bring_up_attested_bootstrap_network 0 || {
-      echo "elektrine-uki-mount-data: CRITICAL failed to bring up early boot-gate network" >&2
-      printf 'boot_gate=REFUSED_NETWORK_FAILED\n' >> "$status_file"
-      return 1
-    }
-  fi
-
-  install -d -m 0700 "${ram_root}/run/elektrine"
-  local -a gate_args=(
-    boot-gate-unseal
-    --node-id "$node_id"
-    --monarch-urls "$gate_urls"
-    --out-half-file "$half_out"
-    --out-boot-key-file "$boot_key_out"
-    --quorum "$min_quorum"
-  )
-  if [[ -f "$ticket_file" && ! -L "$ticket_file" ]]; then
-    gate_args+=(--ticket-file "$ticket_file")
-  fi
-
-  local gate_rc=0
-  if ! MONARCH_BOOT_GATE_API_KEY="$gate_api_key" "$UKI_SEAL_BIN" "${gate_args[@]}" >/dev/null 2>&1; then
-    gate_rc=1
-  fi
-  cleanup_attested_bootstrap_net
-
-  if [[ "$gate_rc" -ne 0 ]]; then
-    echo "elektrine-uki-mount-data: CRITICAL Monarch boot-gate denied boot for ${node_id}; halting secrets mount" >&2
-    printf 'boot_gate=QUARANTINED_REFUSED\n' >> "$status_file"
-    scrub_monarch_unseal_half
-    rm -f "$boot_key_out" "$ticket_file" 2>/dev/null || true
-    return 1
-  fi
-
-  # Write heartbeat config env file strictly in RAM tmpfs for `elektrine-boot-gate-heartbeat.service`.
-  local hb_env="${ram_root}/run/elektrine/boot-gate-heartbeat.env"
-  (
-    umask 077
-    printf 'MONARCH_BOOT_GATE_NODE_ID=%s\nMONARCH_BOOT_GATE_URLS=%s\nMONARCH_BOOT_GATE_API_KEY=%s\n' \
-      "$node_id" "$gate_urls" "$gate_api_key" > "$hb_env"
-  )
-  printf 'boot_gate=approved (quorum=%s)\n' "$min_quorum" >> "$status_file"
-  return 0
 }
 
 main() {
@@ -1454,18 +1284,13 @@ main() {
   chmod 0644 "$status_file"
   printf 'forbid_ext4_data=true\n' >> "$status_file"
 
-  # Pre-stage sanitized raw network units and node_id from ELKMTA01 before
-  # Monarch Boot-Gate brings up its early outbound-only network.
+  # Pre-stage sanitized raw network units and node_id from ELKMTA01.
   if [[ -n "$RAW_VAULT_DEV" && -x "$UKI_SEAL_BIN" ]]; then
     local pre_raw_node_id=""
     pre_raw_node_id="$("$UKI_SEAL_BIN" raw-meta-get --device "$RAW_VAULT_DEV" --out-network-dir "$SYSTEMD_NET_OUT_DIR" 2>/dev/null | head -n1 | tr -d '\r\n' || true)"
     if [[ -n "$pre_raw_node_id" && -z "${UKI_BOOTSTRAP_NODE_ID:-}" ]]; then
       UKI_BOOTSTRAP_NODE_ID="$pre_raw_node_id"
     fi
-  fi
-
-  if ! verify_monarch_boot_gate "$status_file"; then
-    return 1
   fi
 
   if [[ -n "$RAW_VAULT_DEV" && "$cmdline_node_bootstrap" -eq 1 ]]; then

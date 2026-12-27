@@ -43,7 +43,6 @@ UKI_MAID_TREE_SHA="${UKI_MAID_TREE_SHA:-baked}"
 UKI_SUITE_TREE_SHA="${UKI_SUITE_TREE_SHA:-baked}"
 UKI_DIR_TREE_SHA="${UKI_DIR_TREE_SHA:-baked}"
 UKI_REQUIRE_SMT_DISABLED="${UKI_REQUIRE_SMT_DISABLED:-0}"
-UKI_BOOT_GATE_REQUIRED="${UKI_BOOT_GATE_REQUIRED:-0}"
 UKI_REQUIRE_MIN_SEQ="${UKI_REQUIRE_MIN_SEQ:-0}"
 # Dedicated Edge/DNS-mirror Ed25519 signing pubkey (c421487b...).
 UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX="${UKI_EDGE_CONTROL_PLANE_PUBKEY_HEX:-c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a}"
@@ -686,39 +685,6 @@ EOF
 chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-nts-watchdog.service" "${ROOTFS}/etc/systemd/system/elektrine-nts-watchdog.timer"
 ln -sf /etc/systemd/system/elektrine-nts-watchdog.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-nts-watchdog.timer"
 
-cat > "${ROOTFS}/etc/systemd/system/elektrine-boot-gate-heartbeat.service" <<'EOF'
-[Unit]
-Description=Monarch Boot-Gate Ephemeral Key Liveness Heartbeat
-After=network-online.target systemd-networkd.service
-ConditionPathExists=/run/elektrine/boot-gate-key.bin
-ConditionPathExists=/run/elektrine/boot-gate-heartbeat.env
-
-[Service]
-Type=oneshot
-EnvironmentFile=/run/elektrine/boot-gate-heartbeat.env
-ExecStart=/usr/local/bin/uki-seal boot-gate-heartbeat --node-id ${MONARCH_BOOT_GATE_NODE_ID} --monarch-urls ${MONARCH_BOOT_GATE_URLS} --boot-key-file /run/elektrine/boot-gate-key.bin
-LimitCORE=0
-PrivateTmp=true
-ProtectHome=true
-PrivateDevices=true
-DevicePolicy=closed
-NoNewPrivileges=true
-EOF
-cat > "${ROOTFS}/etc/systemd/system/elektrine-boot-gate-heartbeat.timer" <<'EOF'
-[Unit]
-Description=Send Monarch Boot-Gate signed liveness heartbeat every 30 seconds
-ConditionPathExists=/run/elektrine/boot-gate-key.bin
-
-[Timer]
-OnBootSec=30s
-OnUnitActiveSec=30s
-AccuracySec=2s
-
-[Install]
-WantedBy=timers.target
-EOF
-chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-boot-gate-heartbeat.service" "${ROOTFS}/etc/systemd/system/elektrine-boot-gate-heartbeat.timer"
-ln -sf /etc/systemd/system/elektrine-boot-gate-heartbeat.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-boot-gate-heartbeat.timer"
 cat > "${ROOTFS}/etc/systemd/network/99-elektrine-dhcp.network" <<'EOF'
 [Match]
 Name=eth* en*
@@ -759,14 +725,6 @@ if [[ "$UKI_REQUIRE_SMT_DISABLED" == "1" ]]; then
 Environment=UKI_REQUIRE_SMT_DISABLED=1
 EOF
   chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-require-smt-disabled.conf"
-fi
-if [[ "$UKI_BOOT_GATE_REQUIRED" == "1" ]]; then
-  install -d -m 0755 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d"
-  cat > "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-boot-gate-required.conf" <<'EOF'
-[Service]
-Environment=MONARCH_BOOT_GATE_REQUIRED=1
-EOF
-  chmod 0644 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d/10-boot-gate-required.conf"
 fi
 if [[ "$UKI_REQUIRE_MIN_SEQ" == "1" ]]; then
   install -d -m 0755 "${ROOTFS}/etc/systemd/system/elektrine-uki-mount-data.service.d"

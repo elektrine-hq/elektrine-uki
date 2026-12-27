@@ -1402,19 +1402,6 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             self.assertIn("SOCIAL_PDS_BLOCKED_DOMAINS=spam.example", out_n)
             self.assertIn("MAID_SEND_PEER_DNS_HEADER=1", out_n)
 
-            # Boot-gate fails closed when MONARCH_BOOT_GATE_URLS is set without explicit opt-out.
-            bg_env = root / "etc" / "elektrine" / "boot-gate.env"
-            bg_env.parent.mkdir(parents=True)
-            bg_env.write_text("MONARCH_BOOT_GATE_URLS=https://elektrine.com/monarch\n", encoding="utf-8")
-            bg_status = root / "bg.status"
-            res_bg = run_bash(
-                f'source "{MOUNT_SCRIPT}"\n'
-                f'ELEKTRINE_RAM_ROOT="{root}"\n'
-                f'verify_monarch_boot_gate "{bg_status}"\n'
-            )
-            self.assertNotEqual(res_bg.returncode, 0, msg="configured boot-gate URLs must fail closed when API key is missing")
-            self.assertIn("boot_gate=REFUSED_MISSING_CONFIG", bg_status.read_text(encoding="utf-8"))
-
             # elektrine.require_min_seq=1 sets UKI_SECRETS_MIN_SEQ=1 when unset.
             minseq_cmdline = root / "minseq.cmdline"
             minseq_cmdline.write_text("console=ttyS0 elektrine.require_min_seq=1\n", encoding="utf-8")
