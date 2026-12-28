@@ -630,6 +630,7 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
             'source "$CONF"',
             "95.173.206.45",
             "45.76.29.191",
+            "192.209.63.147",
             "2001:19f0:5c00:4221",
             'iifname != "eth0"',
             "ELEKTRINE_MX_COUNTRY=BG",
