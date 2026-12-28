@@ -988,8 +988,8 @@ EOF
 [Unit]
 Description=Elektrine Monarch RAM Oracle
 ConditionPathExists=/opt/elektrine-monarch/monarch.env
-After=network-online.target systemd-sysctl.service elektrine-uki-mount-data.service elektrine-nts-sync.service
-Wants=network-online.target systemd-sysctl.service
+After=network-online.target unbound.service systemd-sysctl.service elektrine-uki-mount-data.service elektrine-nts-sync.service
+Wants=network-online.target unbound.service systemd-sysctl.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 StartLimitIntervalSec=0
@@ -1935,8 +1935,8 @@ EOF
 [Unit]
 Description=Elektrine Monarch RAM Oracle
 ConditionPathExists=/opt/elektrine-monarch/monarch.env
-After=network-online.target systemd-sysctl.service elektrine-uki-mount-data.service elektrine-nts-sync.service
-Wants=network-online.target systemd-sysctl.service
+After=network-online.target unbound.service systemd-sysctl.service elektrine-uki-mount-data.service elektrine-nts-sync.service
+Wants=network-online.target unbound.service systemd-sysctl.service
 Requires=elektrine-nts-sync.service
 Requires=elektrine-uki-mount-data.service
 StartLimitIntervalSec=0
