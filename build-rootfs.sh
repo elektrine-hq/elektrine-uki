@@ -887,6 +887,7 @@ Environment=ELEKTRINE_DKIM_DIR=/var/lib/elektrine/dkim
 Environment=ELEKTRINE_LEGACY_DKIM_DIRS=/etc/elektrine/legacy-dkim
 Environment=ELEKTRINE_DKIM_SELECTOR=default
 Environment=ELEKTRINE_FILTER_MODE=builtin
+Environment=OUTBOUND_SEAL_KEY_ROTATE_SECS=3600
 EnvironmentFile=/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_DNS_SERVERS=127.0.0.1:53
 Environment=ELEKTRINE_DNSSEC_VALIDATE=1
@@ -945,6 +946,9 @@ Environment=ELEKTRINE_KT_VERIFY_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7
 Environment=ELEKTRINE_INBOUND_CONTROL_LISTEN=0.0.0.0:18085
 Environment=ELEKTRINE_BAYES_STATE_PATH=/run/elektrine/mta-state/bayes.enc
 Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/run/elektrine/mta-state/mx-tls.enc
+Environment=SPLIT_MX_RA_MODE=required
+Environment=SPLIT_MX_SEALED_RECORD_ENABLED=true
+Environment=SPLIT_MX_ALLOW_SINGLE_BOX_FALLBACK=false
 EnvironmentFile=/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 Environment=MALLOC_ARENA_MAX=2
@@ -996,6 +1000,7 @@ User=elektrine
 Group=elektrine
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
 Environment=MALLOC_ARENA_MAX=2
+Environment=MONARCH_P256_RA_MODE=required
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
 Environment=ELEKTRINE_ORACLE_ONLY=1
 Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
@@ -1430,6 +1435,7 @@ elif [[ -n "${INGRESS_FOU_PORT:-}" ]]; then
   [[ "$INGRESS_FOU_PORT" =~ ^[0-9]{4,5}$ ]] && (( INGRESS_FOU_PORT >= 1024 && INGRESS_FOU_PORT <= 65535 )) || { echo "invalid INGRESS_FOU_PORT" >&2; exit 1; }
   DEFAULT_MTU="1468"
 else
+  echo "WARN: ingress tunnel ${TUN_NAME} using unencrypted GRE; configure INGRESS_WG_PRIVATE_KEY + INGRESS_WG_PEER_PUBLIC_KEY for WireGuard encryption" >&2
   DEFAULT_MTU="1476"
 fi
 MTU="${INGRESS_GRE_MTU:-$DEFAULT_MTU}"
@@ -1643,6 +1649,7 @@ Environment=EDGE_SNI_LISTEN_ADDR=[::]:443
 Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443
 Environment=EDGE_MASQUE_LISTEN_ADDR=[::]:8444
 Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64
+Environment=EDGE_MONARCH_RA_MODE=required
 EnvironmentFile=-/run/elektrine/role-env/edge.env
 EnvironmentFile=-/etc/elektrine-edge/env
 Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
@@ -1940,6 +1947,7 @@ User=elektrine
 Group=elektrine
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
 Environment=MALLOC_ARENA_MAX=2
+Environment=MONARCH_P256_RA_MODE=required
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
 Environment=ELEKTRINE_ORACLE_ONLY=1
 Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
