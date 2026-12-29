@@ -947,7 +947,6 @@ Environment=ELEKTRINE_INBOUND_CONTROL_LISTEN=0.0.0.0:18085
 Environment=ELEKTRINE_BAYES_STATE_PATH=/run/elektrine/mta-state/bayes.enc
 Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/run/elektrine/mta-state/mx-tls.enc
 Environment=SPLIT_MX_RA_MODE=required
-Environment=SPLIT_MX_SEALED_RECORD_ENABLED=true
 Environment=SPLIT_MX_ALLOW_SINGLE_BOX_FALLBACK=false
 EnvironmentFile=/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
