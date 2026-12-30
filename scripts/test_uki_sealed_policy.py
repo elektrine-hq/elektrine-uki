@@ -191,11 +191,17 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                     "MONARCH_ADMIN_API_KEY=admin-secret",
                     "MONARCH_LISTEN=100.127.250.2:18081",
                     "MONARCH_NODE_ID=1",
+                    "MONARCH_RSA_DKIM_ALLOWED_KEYS=dkim_rsa_elektrine_com",
+                    "MONARCH_P256_ACME_ALLOWED_TLS_SPKIS=77eb3ad1081a18248400f52700d44f2f4cb9c1b38ff683bbc4c48e155e5bff7f",
+                    "MONARCH_FROST_KT_LOG_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe",
+                    "MONARCH_FROST_KT_WITNESS_STATE_FILE=/var/lib/elektrine-monarch/kt_witness_state.json",
+                    "MONARCH_FROST_EDGE_CP_STATE_FILE=/var/lib/elektrine-monarch/edge_cp_state.json",
                     # Hardcoded unit security invariants MUST be stripped so EnvironmentFile= cannot override Environment=:
                     "MONARCH_ADMIN_ALLOW_WG_MESH=0",
                     "MONARCH_DISABLE_LOOPBACK_CONTROL=0",
                     "ELEKTRINE_HTTP_REQUIRE_HMAC=0",
                     "ELEKTRINE_ORACLE_ONLY=0",
+                    "MONARCH_RSA_DKIM_ALLOW_RAW_DIGEST=1",
                     # Legacy/disallowed keys:
                     "MONARCH_ADMIN_ALLOW_NETBIRD_MESH=1",
                     "MONARCH_CONTROL_SOCKET=/tmp/evil.sock",
@@ -212,6 +218,11 @@ class TestSanitizeEnvPolicy(unittest.TestCase):
                 "MONARCH_ADMIN_API_KEY": "admin-secret",
                 "MONARCH_LISTEN": "100.127.250.2:18081",
                 "MONARCH_NODE_ID": "1",
+                "MONARCH_RSA_DKIM_ALLOWED_KEYS": "dkim_rsa_elektrine_com",
+                "MONARCH_P256_ACME_ALLOWED_TLS_SPKIS": "77eb3ad1081a18248400f52700d44f2f4cb9c1b38ff683bbc4c48e155e5bff7f",
+                "MONARCH_FROST_KT_LOG_PUBKEY_HEX": "be6ad5ffe17bea43d3d164ae927073a911de7106cdd1a978f8569fa8a7dcfbbe",
+                "MONARCH_FROST_KT_WITNESS_STATE_FILE": "/var/lib/elektrine-monarch/kt_witness_state.json",
+                "MONARCH_FROST_EDGE_CP_STATE_FILE": "/var/lib/elektrine-monarch/edge_cp_state.json",
             },
         )
 
@@ -816,10 +827,18 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         # blocked in seccomp), so its unit must isolate devices to /dev/sev-guest, /dev/null, /dev/urandom.
         monarch_idx = src.find("elektrine-monarch.service")
         self.assertNotEqual(monarch_idx, -1, msg="missing elektrine-monarch.service")
-        monarch_window = src[monarch_idx : monarch_idx + 1400]
+        monarch_window = src[monarch_idx : monarch_idx + 2200]
         self.assertIn("User=elektrine", monarch_window)
         self.assertIn("DevicePolicy=closed", monarch_window)
         self.assertIn("DeviceAllow=/dev/sev-guest rw", monarch_window)
+        self.assertIn(
+            "Environment=MONARCH_FROST_KT_WITNESS_STATE_FILE=/var/lib/elektrine-monarch/kt_witness_state.json",
+            monarch_window,
+        )
+        self.assertIn(
+            "Environment=MONARCH_FROST_EDGE_CP_STATE_FILE=/var/lib/elektrine-monarch/edge_cp_state.json",
+            monarch_window,
+        )
 
         # Fail-closed NTS sync must run before and be required by critical daemons.
         self.assertIn("bindcmdaddress /run/chrony/chronyd.sock", src)

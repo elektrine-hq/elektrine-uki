@@ -247,11 +247,15 @@ validate_roles() {
 }
 
 # Computes SHA-256 hex matching Elektrine.Compute.Catalog.role_mask_digest/2
-# bit-for-bit:
-#   "elektrine-node-roles-v1:<sorted_unique_lower_csv>:rspamd=<true|false>"
+# bit-for-bit (v1), or isolation-bound v2 when isolation_level /
+# control_plane_admin_mode are supplied:
+#   v1: "elektrine-node-roles-v1:<sorted_unique_lower_csv>:rspamd=<true|false>"
+#   v2: "elektrine-node-roles-v2:<sorted_unique_lower_csv>:rspamd=<true|false>:isolation=<iso>:admin=<mode>"
 compute_role_mask_digest() {
   local roles_csv="${1:-}"
   local rspamd_raw="${2:-false}"
+  local isolation_raw="${3:-}"
+  local admin_mode_raw="${4:-}"
 
   if [[ "$roles_csv" == *$'\n'* || "$roles_csv" == *$'\r'* ]]; then
     echo "elektrine-node-bootstrap: ERROR role list contains control characters" >&2
@@ -287,7 +291,18 @@ compute_role_mask_digest() {
   local rspamd_bool
   rspamd_bool="$(normalize_bool "$rspamd_raw")"
 
-  local canonical="elektrine-node-roles-v1:${sorted_csv}:rspamd=${rspamd_bool}"
+  local iso_norm admin_norm
+  iso_norm="$(_trim_lower "$isolation_raw")"
+  admin_norm="$(_trim_lower "$admin_mode_raw")"
+
+  local canonical
+  if [[ -z "$iso_norm" && -z "$admin_norm" ]]; then
+    canonical="elektrine-node-roles-v1:${sorted_csv}:rspamd=${rspamd_bool}"
+  else
+    [[ -z "$iso_norm" ]] && iso_norm="operator_managed_tee"
+    [[ -z "$admin_norm" ]] && admin_norm="enabled"
+    canonical="elektrine-node-roles-v2:${sorted_csv}:rspamd=${rspamd_bool}:isolation=${iso_norm}:admin=${admin_norm}"
+  fi
   printf '%s' "$canonical" | _sha256_hex_stdin
 }
 
@@ -969,6 +984,8 @@ build_attestation_metadata() {
       NODE_ATT_ECH_CFG="$ech_cfg" \
       NODE_ATT_OHTTP_CFG="$ohttp_cfg" \
       NODE_ATT_NODE_APPS_STATE_SEQ="$node_apps_seq" \
+      NODE_ATT_ISOLATION_LEVEL="${NODE_ISOLATION_LEVEL:-}" \
+      NODE_ATT_CONTROL_PLANE_ADMIN_MODE="${NODE_CONTROL_PLANE_ADMIN_MODE:-}" \
       NODE_ATT_PROC_MOUNTS_FILE="$proc_mounts_file" \
       NODE_ATT_PROC_MEMINFO_FILE="$proc_meminfo_file" \
       NODE_ATT_PROC_NET_DIR="${NODE_PROC_NET_DIR:-${proc_root}/net}" \
@@ -1523,15 +1540,26 @@ load_node_env() {
   fi
   NODE_RSPAMD_ENABLED="$effective_rspamd"
 
-  NODE_COMPUTED_ROLE_MASK_DIGEST="$(compute_role_mask_digest "$NODE_ROLES" "$NODE_RSPAMD_ENABLED")" || return 1
+  if [[ "${NODE_ISOLATION_LEVEL:-}" == "hardware_isolated" && "${NODE_CONTROL_PLANE_ADMIN_MODE:-}" == "enabled" ]]; then
+    if role_enabled "$NODE_ROLES" "arblarg_node" || role_enabled "$NODE_ROLES" "social_pds"; then
+      echo "elektrine-node-bootstrap: ERROR NODE_ISOLATION_LEVEL=hardware_isolated conflicts with NODE_CONTROL_PLANE_ADMIN_MODE=enabled" >&2
+      return 1
+    fi
+  fi
+
+  local computed_v1="" computed_v2=""
+  computed_v1="$(compute_role_mask_digest "$NODE_ROLES" "$NODE_RSPAMD_ENABLED")" || return 1
+  computed_v2="$(compute_role_mask_digest "$NODE_ROLES" "$NODE_RSPAMD_ENABLED" "${NODE_ISOLATION_LEVEL:-}" "${NODE_CONTROL_PLANE_ADMIN_MODE:-}")" || return 1
+  NODE_COMPUTED_ROLE_MASK_DIGEST="$computed_v1"
 
   if [[ -n "$NODE_ROLE_MASK_DIGEST" ]]; then
     local expected_lower
     expected_lower="$(_trim_lower "$NODE_ROLE_MASK_DIGEST")"
-    if [[ "$expected_lower" != "$NODE_COMPUTED_ROLE_MASK_DIGEST" ]]; then
-      echo "elektrine-node-bootstrap: ERROR role_mask_digest mismatch (expected=${expected_lower}, computed=${NODE_COMPUTED_ROLE_MASK_DIGEST})" >&2
+    if [[ "$expected_lower" != "$computed_v2" && "$expected_lower" != "$computed_v1" ]]; then
+      echo "elektrine-node-bootstrap: ERROR role_mask_digest mismatch (expected=${expected_lower}, computed=${computed_v2})" >&2
       return 1
     fi
+    NODE_COMPUTED_ROLE_MASK_DIGEST="$expected_lower"
   elif [[ -f /etc/elektrine-uki-native ]]; then
     echo "elektrine-node-bootstrap: ERROR missing required NODE_ROLE_MASK_DIGEST on sealed UKI" >&2
     return 1
@@ -1859,10 +1887,17 @@ MAID_WG_ALLOW_TCP_PORTS=1025,1143,8080,8081"
     sev_snp_attested=1
   fi
 
+  local cp_admin_disabled=0
+  if [[ "${NODE_CONTROL_PLANE_ADMIN_MODE:-}" == "disabled" ]]; then
+    cp_admin_disabled=1
+  fi
+
   if role_enabled "$NODE_ROLES" "arblarg_node"; then
     local arblarg_env="${NODE_ROLE_ENV_DIR}/arblarg.env"
-    local arblarg_role_key
-    arblarg_role_key="$(_derive_role_token "$NODE_API_KEY" "arblarg_node")"
+    local arblarg_role_key=""
+    if [[ "$cp_admin_disabled" -eq 0 ]]; then
+      arblarg_role_key="$(_derive_role_token "$NODE_API_KEY" "arblarg_node")"
+    fi
     local arblarg_body
     arblarg_body="ARBLARG_DOMAIN=${ARBLARG_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
 ARBLARG_ADMIN_TOKEN=${arblarg_role_key}
@@ -1874,6 +1909,8 @@ NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
 NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
 NODE_HOSTNAME=${NODE_HOSTNAME}
+NODE_ISOLATION_LEVEL=${NODE_ISOLATION_LEVEL:-}
+NODE_CONTROL_PLANE_ADMIN_MODE=${NODE_CONTROL_PLANE_ADMIN_MODE:-}
 NODE_THEME_JSON=${NODE_THEME_JSON:-}
 NODE_THEME_B64=${NODE_THEME_B64:-}"
     _write_atomic "$arblarg_env" 0600 "$arblarg_body"
@@ -1882,8 +1919,10 @@ NODE_THEME_B64=${NODE_THEME_B64:-}"
 
   if role_enabled "$NODE_ROLES" "social_pds"; then
     local social_env="${NODE_ROLE_ENV_DIR}/social-pds.env"
-    local social_role_key
-    social_role_key="$(_derive_role_token "$NODE_API_KEY" "social_pds")"
+    local social_role_key=""
+    if [[ "$cp_admin_disabled" -eq 0 ]]; then
+      social_role_key="$(_derive_role_token "$NODE_API_KEY" "social_pds")"
+    fi
     local social_body
     social_body="SOCIAL_PDS_DOMAIN=${SOCIAL_PDS_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
 SOCIAL_PDS_HANDLE=${SOCIAL_PDS_HANDLE:-me}
@@ -1896,6 +1935,8 @@ NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
 NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
 NODE_HOSTNAME=${NODE_HOSTNAME}
+NODE_ISOLATION_LEVEL=${NODE_ISOLATION_LEVEL:-}
+NODE_CONTROL_PLANE_ADMIN_MODE=${NODE_CONTROL_PLANE_ADMIN_MODE:-}
 NODE_THEME_JSON=${NODE_THEME_JSON:-}
 NODE_THEME_B64=${NODE_THEME_B64:-}"
     _write_atomic "$social_env" 0600 "$social_body"
@@ -2385,6 +2426,13 @@ ${dns_issuer_block}    issuer acme {
   handle @internal_edge {
     respond 403
   }"
+    if [[ "${NODE_CONTROL_PLANE_ADMIN_MODE:-}" == "disabled" ]]; then
+      routes="${routes}
+  @disabled_cp_admin path /api/admin /api/admin/* /_arblarg/admin /_arblarg/admin/*
+  handle @disabled_cp_admin {
+    respond 403
+  }"
+    fi
     if [[ "$has_edge" -eq 1 || "$has_ohttp" -eq 1 ]]; then
       routes="${routes}
   @edge_control_paths path /ohttp /ohttp/* /_edge/* /.well-known/ohttp-gateway /.well-known/masque/udp/*

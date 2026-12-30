@@ -946,9 +946,9 @@ Environment=ELEKTRINE_KT_VERIFY_PUBKEY_HEX=be6ad5ffe17bea43d3d164ae927073a911de7
 Environment=ELEKTRINE_INBOUND_CONTROL_LISTEN=0.0.0.0:18085
 Environment=ELEKTRINE_BAYES_STATE_PATH=/run/elektrine/mta-state/bayes.enc
 Environment=ELEKTRINE_MX_TLS_SEAL_PATH=/run/elektrine/mta-state/mx-tls.enc
+EnvironmentFile=/opt/elektrine-mta/mta.env
 Environment=SPLIT_MX_RA_MODE=required
 Environment=SPLIT_MX_ALLOW_SINGLE_BOX_FALLBACK=false
-EnvironmentFile=/opt/elektrine-mta/mta.env
 Environment=ELEKTRINE_REQUIRE_SECRETMEM=1
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=131072
@@ -999,15 +999,21 @@ User=elektrine
 Group=elektrine
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
 Environment=MALLOC_ARENA_MAX=2
-Environment=MONARCH_P256_RA_MODE=required
+Environment=MONARCH_FROST_KT_STATE_FILE=/var/lib/elektrine-monarch/kt_state.json
+Environment=MONARCH_FROST_KT_WITNESS_STATE_FILE=/var/lib/elektrine-monarch/kt_witness_state.json
+Environment=MONARCH_FROST_EDGE_CP_STATE_FILE=/var/lib/elektrine-monarch/edge_cp_state.json
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
+Environment=MONARCH_P256_RA_MODE=required
 Environment=ELEKTRINE_ORACLE_ONLY=1
 Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
 Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 ExecStart=/usr/local/bin/monarch daemon
+ExecStopPost=-+/usr/local/sbin/elektrine-seal-monarch-state
 Restart=always
 RestartSec=3
+StateDirectory=elektrine-monarch
+StateDirectoryMode=0750
 CapabilityBoundingSet=CAP_IPC_LOCK
 AmbientCapabilities=CAP_IPC_LOCK
 LimitMEMLOCK=infinity
@@ -1016,6 +1022,7 @@ LimitCORE=0
 MemoryMax=256M
 NoNewPrivileges=true
 ProtectSystem=strict
+ReadWritePaths=-/var/lib/elektrine-monarch
 PrivateTmp=true
 ProtectHome=true
 DevicePolicy=closed
@@ -1648,9 +1655,9 @@ Environment=EDGE_SNI_LISTEN_ADDR=[::]:443
 Environment=EDGE_L7_TLS_BACKEND=127.0.0.1:18443
 Environment=EDGE_MASQUE_LISTEN_ADDR=[::]:8444
 Environment=EDGE_ECH_CONFIG_FILE=/run/elektrine-edge/ech-config-list.b64
-Environment=EDGE_MONARCH_RA_MODE=required
 EnvironmentFile=-/run/elektrine/role-env/edge.env
 EnvironmentFile=-/etc/elektrine-edge/env
+Environment=EDGE_MONARCH_RA_MODE=required
 Environment=EDGE_PLATFORM_CERT_DIR=/run/elektrine-edge/certs
 Environment=EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX=c421487b8aa767c8f4513158953ded84f3dd83042ed47483f2372a83c1c3fa6a
 Environment=EDGE_PRODUCTION=1
@@ -1946,15 +1953,21 @@ User=elektrine
 Group=elektrine
 Environment=MONARCH_LOCAL_ADDR=127.0.0.1:18081
 Environment=MALLOC_ARENA_MAX=2
-Environment=MONARCH_P256_RA_MODE=required
+Environment=MONARCH_FROST_KT_STATE_FILE=/var/lib/elektrine-monarch/kt_state.json
+Environment=MONARCH_FROST_KT_WITNESS_STATE_FILE=/var/lib/elektrine-monarch/kt_witness_state.json
+Environment=MONARCH_FROST_EDGE_CP_STATE_FILE=/var/lib/elektrine-monarch/edge_cp_state.json
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
+Environment=MONARCH_P256_RA_MODE=required
 Environment=ELEKTRINE_ORACLE_ONLY=1
 Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
 Environment=MONARCH_ADMIN_ALLOW_WG_MESH=1
 Environment=ELEKTRINE_HTTP_REQUIRE_HMAC=1
 ExecStart=/usr/local/bin/monarch daemon
+ExecStopPost=-+/usr/local/sbin/elektrine-seal-monarch-state
 Restart=always
 RestartSec=3
+StateDirectory=elektrine-monarch
+StateDirectoryMode=0750
 CapabilityBoundingSet=CAP_IPC_LOCK
 AmbientCapabilities=CAP_IPC_LOCK
 LimitMEMLOCK=infinity
@@ -1963,6 +1976,7 @@ LimitCORE=0
 MemoryMax=256M
 NoNewPrivileges=true
 ProtectSystem=strict
+ReadWritePaths=-/var/lib/elektrine-monarch
 PrivateTmp=true
 ProtectHome=true
 DevicePolicy=closed
@@ -2337,6 +2351,7 @@ Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
 EnvironmentFile=
 EnvironmentFile=-/run/elektrine/role-env/monarch.env
 EnvironmentFile=-/opt/elektrine-monarch/monarch.env
+Environment=MONARCH_P256_RA_MODE=required
 EOF
 
     mkdir -p "${ROOTFS}/etc/systemd/system/elektrine-edge.service.d"
@@ -2725,6 +2740,90 @@ EOF
   if [[ "$PROFILE" == "mx" || "$PROFILE" == "edge" ]]; then
     install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
     ln -sf /etc/systemd/system/elektrine-seal-kt-witness-state.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-seal-kt-witness-state.timer"
+  fi
+
+  cat > "${ROOTFS}/usr/local/sbin/elektrine-seal-monarch-state" <<'EOF'
+#!/usr/bin/env bash
+# Persists /var/lib/elektrine-monarch encrypted via AMD SEV-SNP uki-seal
+# (domain-separated `monarch-state`) into the ELKRAW01 A/B vault so Monarch
+# KT/edge_cp/witness anti-rollback state survives UKI reboots with zero
+# plaintext state on disk.
+set -euo pipefail
+
+[[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal && -d /var/lib/elektrine-monarch && ! -L /var/lib/elektrine-monarch ]] || exit 0
+
+status_file="/run/elektrine-uki-mount.status"
+raw_vault_dev=""
+if [[ -f "$status_file" ]]; then
+  raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
+fi
+[[ -n "$raw_vault_dev" && -b "$raw_vault_dev" ]] || exit 0
+
+stage_dir="$(mktemp -d /tmp/elektrine-monarch-stage.XXXXXX)"
+trap 'rm -rf "$stage_dir" || true' EXIT
+
+stage_meta="$(/usr/local/bin/uki-seal stage-tree \
+  --src /var/lib/elektrine-monarch \
+  --dst "${stage_dir}/var/lib/elektrine-monarch" \
+  --require-uid 10001 \
+  --max-depth 2 \
+  --max-file-bytes 4194304 \
+  --max-total-bytes 11534336 \
+  --max-files 32)" || exit 0
+file_count="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^file_count=/){sub(/^file_count=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
+total_bytes="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^total_bytes=/){sub(/^total_bytes=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
+digest="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^sha256=/){sub(/^sha256=/,"",$i); print $i; exit}}' <<<"$stage_meta")"
+[[ "${file_count:-0}" -ge 1 && "${total_bytes:-0}" -gt 0 && -n "$digest" ]] || exit 0
+
+stamp="/run/elektrine-monarch-state.sha256"
+if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
+  exit 0
+fi
+
+monarch_seal_args=(raw-seal --device "$raw_vault_dev" --domain monarch-state --src-dir "$stage_dir" --seq-file /run/elektrine/monarch-state.seq)
+if [[ -f /opt/elektrine-monarch/monarch.env && ! -L /opt/elektrine-monarch/monarch.env ]]; then
+  monarch_seal_args+=(--wrap-key-env /opt/elektrine-monarch/monarch.env)
+elif [[ -f /run/elektrine/role-env/monarch.env && ! -L /run/elektrine/role-env/monarch.env ]]; then
+  monarch_seal_args+=(--wrap-key-env /run/elektrine/role-env/monarch.env)
+fi
+/usr/local/bin/uki-seal "${monarch_seal_args[@]}"
+printf '%s\n' "$digest" > "$stamp"
+EOF
+  chmod 0755 "${ROOTFS}/usr/local/sbin/elektrine-seal-monarch-state"
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-seal-monarch-state.service" <<'EOF'
+[Unit]
+Description=Seal Monarch anti-rollback state with AMD SEV-SNP uki-seal
+After=elektrine-monarch.service elektrine-uki-mount-data.service
+Requires=elektrine-uki-mount-data.service
+
+[Service]
+Type=oneshot
+PrivateTmp=true
+LimitCORE=0
+ExecStart=/usr/local/sbin/elektrine-seal-monarch-state
+EOF
+
+  cat > "${ROOTFS}/etc/systemd/system/elektrine-seal-monarch-state.timer" <<'EOF'
+[Unit]
+Description=Periodically seal Monarch anti-rollback state with AMD SEV-SNP uki-seal
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=5m
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  chmod 0644 \
+    "${ROOTFS}/etc/systemd/system/elektrine-seal-monarch-state.service" \
+    "${ROOTFS}/etc/systemd/system/elektrine-seal-monarch-state.timer"
+
+  if [[ "$PROFILE" == "mx" || "$PROFILE" == "edge" ]]; then
+    install -d -m 0755 "${ROOTFS}/etc/systemd/system/timers.target.wants"
+    ln -sf /etc/systemd/system/elektrine-seal-monarch-state.timer "${ROOTFS}/etc/systemd/system/timers.target.wants/elektrine-seal-monarch-state.timer"
   fi
 fi
 
@@ -3500,6 +3599,7 @@ for rel in [
     "usr/local/sbin/elektrine-node-bootstrap",
     "usr/local/sbin/elektrine-uki-mount-data",
     "usr/local/sbin/elektrine-seal-kt-witness-state",
+    "usr/local/sbin/elektrine-seal-monarch-state",
     "usr/local/sbin/elektrine-seal-mta-state",
     "usr/local/sbin/elektrine-cert-sync",
     "usr/local/sbin/elektrine-mx-firewall-sets",
