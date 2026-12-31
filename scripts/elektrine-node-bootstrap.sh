@@ -2428,7 +2428,7 @@ ${dns_issuer_block}    issuer acme {
   }"
     if [[ "${NODE_CONTROL_PLANE_ADMIN_MODE:-}" == "disabled" ]]; then
       routes="${routes}
-  @disabled_cp_admin path /api/admin /api/admin/* /_arblarg/admin /_arblarg/admin/*
+  @disabled_cp_admin path /api/admin /api/admin/* /_arblarg/api/admin /_arblarg/api/admin/* /_arblarg/admin /_arblarg/admin/*
   handle @disabled_cp_admin {
     respond 403
   }"
