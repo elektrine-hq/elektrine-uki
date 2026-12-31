@@ -452,6 +452,13 @@ net.ipv4.ip_nonlocal_bind = 1
 net.ipv6.ip_nonlocal_bind = 1
 kernel.kexec_load_disabled = 1
 kernel.sysrq = 0
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 1048576 16777216
+net.ipv4.tcp_wmem = 4096 1048576 16777216
+net.ipv4.tcp_slow_start_after_idle = 0
 EOF
 if [[ "$PROFILE" == "mx" || "$PROFILE" == "maid" || "$PROFILE" == "node" ]]; then
   # Pre-enable IP forwarding at boot so maid-node keeps ProtectKernelTunables=yes
@@ -475,6 +482,8 @@ nft_chain_nat
 nft_masq
 xt_MASQUERADE
 xt_conntrack
+sch_fq
+tcp_bbr
 EOF
 chmod 0644 "${ROOTFS}/etc/modules-load.d/elektrine-vpn.conf"
 install -m 0644 "${REPO_SRC}/deploy/infra/templates/no-coredump-systemd.conf" "${ROOTFS}/etc/systemd/coredump.conf.d/90-elektrine-no-coredump.conf"
