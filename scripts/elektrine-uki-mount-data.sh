@@ -441,12 +441,36 @@ install_secrets_from_root() {
       "${ram_root}/run/elektrine/node.env" \
       "0600" "$owner_root" \
       "$NODE_ENV_ALLOW_RE"
+    if [[ -f "${secret_root}/run/elektrine/node.env.sig" && ! -L "${secret_root}/run/elektrine/node.env.sig" ]]; then
+      local sig_size=""
+      sig_size="$(wc -c < "${secret_root}/run/elektrine/node.env.sig" 2>/dev/null | tr -dc '0-9' || true)"
+      if [[ -n "$sig_size" && "$sig_size" -gt 0 && "$sig_size" -le 4096 ]]; then
+        install -d -m 0750 "${ram_root}/run/elektrine"
+        cp "${secret_root}/run/elektrine/node.env.sig" "${ram_root}/run/elektrine/node.env.sig"
+        if [[ -n "$owner_root" && "$owner_root" != "-" ]]; then
+          chown "$owner_root" "${ram_root}/run/elektrine/node.env.sig"
+        fi
+        chmod 0600 "${ram_root}/run/elektrine/node.env.sig"
+      fi
+    fi
   elif [[ -f "${secret_root}/etc/elektrine-node/node.env" && ! -L "${secret_root}/etc/elektrine-node/node.env" ]]; then
     sanitize_env_file \
       "${secret_root}/etc/elektrine-node/node.env" \
       "${ram_root}/run/elektrine/node.env" \
       "0600" "$owner_root" \
       "$NODE_ENV_ALLOW_RE"
+    if [[ -f "${secret_root}/etc/elektrine-node/node.env.sig" && ! -L "${secret_root}/etc/elektrine-node/node.env.sig" ]]; then
+      local sig_size=""
+      sig_size="$(wc -c < "${secret_root}/etc/elektrine-node/node.env.sig" 2>/dev/null | tr -dc '0-9' || true)"
+      if [[ -n "$sig_size" && "$sig_size" -gt 0 && "$sig_size" -le 4096 ]]; then
+        install -d -m 0750 "${ram_root}/run/elektrine"
+        cp "${secret_root}/etc/elektrine-node/node.env.sig" "${ram_root}/run/elektrine/node.env.sig"
+        if [[ -n "$owner_root" && "$owner_root" != "-" ]]; then
+          chown "$owner_root" "${ram_root}/run/elektrine/node.env.sig"
+        fi
+        chmod 0600 "${ram_root}/run/elektrine/node.env.sig"
+      fi
+    fi
   fi
 
   copy_regular_tree "${secret_root}/opt/elektrine/certs" "${ram_root}/opt/elektrine/certs" "0600" "$owner_root" "0755"

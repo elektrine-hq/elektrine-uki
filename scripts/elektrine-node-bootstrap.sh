@@ -633,7 +633,7 @@ resolve_role_units() {
   fi
 
   if [[ "$has_monarch" -eq 1 ]]; then
-    units+=(elektrine-monarch.service)
+    units+=(elektrine-monarch.service elektrine-seal-monarch-state.timer)
   fi
 
   if [[ "$has_arblarg" -eq 1 ]]; then
@@ -1146,19 +1146,38 @@ bootstrap_node_env_from_cmdline() {
     rc=0
     local seal_bin=""
     seal_bin="$(_uki_seal_bin)" || return 1
+    local boot_err_file=""
+    boot_err_file="$(mktemp "${TMPDIR:-/tmp}/elektrine-boot-err.XXXXXX")"
+    chmod 0600 "$boot_err_file"
     node_env="$(
       NODE_BOOT_ENDPOINT="$endpoint" \
       NODE_BOOT_NODE_ID="$node_id" \
       NODE_BOOT_NONCE="$bootstrap_nonce" \
       NODE_BOOT_SEV_DEV="$sev_dev" \
       NODE_BOOT_SEV_CMD="$sev_report_cmd" \
-      "$seal_bin" node-attested-bootstrap
+      "$seal_bin" node-attested-bootstrap 2>"$boot_err_file"
     )" || rc=$?
+    local boot_err=""
+    boot_err="$(cat "$boot_err_file" 2>/dev/null || true)"
+    rm -f "$boot_err_file" || true
 
     if [[ "$rc" -eq 0 && -n "$node_env" ]]; then
       _write_atomic "$env_file" 0600 "$node_env"
       echo "elektrine-node-bootstrap: bootstrapped ${env_file} from ${control_plane} for ${node_id} (mode=attested)"
+      if ! seal_node_env_to_raw_vault "$env_file"; then
+        echo "elektrine-node-bootstrap: WARN failed to seal ${env_file} into ELKRAW01 secrets slot" >&2
+      fi
       return 0
+    fi
+
+    if [[ "$rc" -eq 2 && "$boot_err" == *"HTTP 401"* ]]; then
+      if restore_sealed_node_env_from_raw_vault "$env_file" "$node_id" "$cmdline_path"; then
+        return 0
+      fi
+    fi
+
+    if [[ -n "$boot_err" ]]; then
+      printf '%s\n' "$boot_err" >&2
     fi
 
     if [[ "$rc" -eq 2 || "$attempt" -ge "$max_attempts" ]]; then
@@ -1173,6 +1192,194 @@ bootstrap_node_env_from_cmdline() {
   done
 
   return 1
+}
+
+_resolve_node_raw_vault_dev() {
+  local status_file="${UKI_MOUNT_STATUS_FILE:-${NODE_UKI_MOUNT_STATUS_FILE:-/run/elektrine-uki-mount.status}}"
+  local raw_vault_dev=""
+  local storage_mode=""
+  if [[ -f "$status_file" && ! -L "$status_file" ]]; then
+    raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
+    storage_mode="$(awk -F= '$1=="storage_mode"{print $2; exit}' "$status_file" 2>/dev/null || true)"
+  fi
+  if [[ -z "$raw_vault_dev" || "$storage_mode" == "cmdline-ram-only" || "$storage_mode" == "ram-only-no-disk" ]]; then
+    return 1
+  fi
+  if [[ ! -b "$raw_vault_dev" ]]; then
+    [[ "${NODE_ENV_SEAL_ALLOW_FILE_VAULT:-0}" == "1" && -f "$raw_vault_dev" && ! -L "$raw_vault_dev" ]] || return 1
+  fi
+  printf '%s\n' "$raw_vault_dev"
+  return 0
+}
+
+# Hardware-seals a verified /run/elektrine/node.env (and optional .sig) into the
+# ELKRAW01 `secrets` domain strictly on persistent/sealed-NVMe nodes with an
+# initialized raw vault device. RAM-only nodes never persist node.env to disk.
+seal_node_env_to_raw_vault() {
+  local env_file="${1:-${NODE_ENV_PATH:-$NODE_ENV_FILE}}"
+  if [[ "${NODE_PERSIST_ENV_SEAL:-1}" == "0" ]]; then
+    return 0
+  fi
+  if [[ -L "$env_file" || ! -f "$env_file" ]]; then
+    return 1
+  fi
+
+  local raw_vault_dev=""
+  if ! raw_vault_dev="$(_resolve_node_raw_vault_dev)"; then
+    return 0
+  fi
+
+  local sev_dev="${NODE_SEV_GUEST_DEV:-/dev/sev-guest}"
+  if [[ ! -c "$sev_dev" && "${NODE_ENV_SEAL_ALLOW_FILE_VAULT:-0}" != "1" ]]; then
+    return 0
+  fi
+
+  local seal_bin=""
+  seal_bin="$(_uki_seal_bin 2>/dev/null || true)"
+  if [[ -z "$seal_bin" || ! -x "$seal_bin" ]]; then
+    return 0
+  fi
+
+  if ! "$seal_bin" node-verify-env --input "$env_file" >/dev/null 2>&1; then
+    echo "elektrine-node-bootstrap: ERROR refusing to seal unverified ${env_file}" >&2
+    return 1
+  fi
+
+  local stage_dir=""
+  stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/elektrine-node-env-seal.XXXXXX")"
+  chmod 0700 "$stage_dir"
+  mkdir -p "${stage_dir}/run/elektrine"
+  chmod 0700 "${stage_dir}/run" "${stage_dir}/run/elektrine"
+  cp "$env_file" "${stage_dir}/run/elektrine/node.env"
+  chmod 0600 "${stage_dir}/run/elektrine/node.env"
+  if [[ -f "${env_file}.sig" && ! -L "${env_file}.sig" ]]; then
+    cp "${env_file}.sig" "${stage_dir}/run/elektrine/node.env.sig"
+    chmod 0600 "${stage_dir}/run/elektrine/node.env.sig"
+  fi
+
+  local seq_file="${NODE_SECRETS_SEQ_FILE:-${NODE_RUN_DIR}/secrets.seq}"
+  mkdir -p "$(dirname "$seq_file")"
+  local rc=0
+  "$seal_bin" raw-seal \
+    --device "$raw_vault_dev" \
+    --domain secrets \
+    --src-dir "$stage_dir" \
+    --seq-file "$seq_file" >/dev/null 2>&1 || rc=$?
+  rm -rf "$stage_dir" || true
+
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  echo "elektrine-node-bootstrap: sealed verified ${env_file} into ELKRAW01 secrets slot on ${raw_vault_dev}"
+  return 0
+}
+
+# Restores a previously sealed node.env from the ELKRAW01 `secrets` slot on
+# persistent/sealed-NVMe nodes when an unplanned reboot hits HTTP 401 on an
+# already-consumed one-time bootstrap_nonce. Fails closed on RAM-only nodes,
+# verification errors, or NODE_PUBLIC_ID mismatch against the measured cmdline.
+restore_sealed_node_env_from_raw_vault() {
+  local env_file="${1:-${NODE_ENV_PATH:-$NODE_ENV_FILE}}"
+  local expected_node_id="${2:-}"
+  local cmdline_path="${3:-${UKI_CMDLINE_FILE:-${NODE_CMDLINE_PATH:-/proc/cmdline}}}"
+
+  if [[ -L "$env_file" ]]; then
+    echo "elektrine-node-bootstrap: ERROR refusing symlink node env destination at ${env_file}" >&2
+    return 1
+  fi
+
+  local raw_vault_dev=""
+  if ! raw_vault_dev="$(_resolve_node_raw_vault_dev)"; then
+    return 1
+  fi
+
+  local sev_dev="${NODE_SEV_GUEST_DEV:-/dev/sev-guest}"
+  if [[ ! -c "$sev_dev" && "${NODE_ENV_SEAL_ALLOW_FILE_VAULT:-0}" != "1" ]]; then
+    return 1
+  fi
+
+  local seal_bin=""
+  seal_bin="$(_uki_seal_bin 2>/dev/null || true)"
+  if [[ -z "$seal_bin" || ! -x "$seal_bin" ]]; then
+    return 1
+  fi
+
+  local min_seq="${UKI_SECRETS_MIN_SEQ:-}"
+  if [[ -z "$min_seq" && -r "$cmdline_path" ]]; then
+    local tok=""
+    local -a cmd_tokens=()
+    IFS=' ' read -r -a cmd_tokens < "$cmdline_path" || true
+    for tok in "${cmd_tokens[@]}"; do
+      case "$tok" in
+        elektrine.secrets_min_seq=*)
+          local v="${tok#elektrine.secrets_min_seq=}"
+          if [[ "$v" =~ ^[0-9]+$ && "$v" -gt 0 ]]; then
+            min_seq="$v"
+          fi
+          ;;
+      esac
+    done
+  fi
+
+  local stage_dir=""
+  stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/elektrine-node-env-unseal.XXXXXX")"
+  chmod 0700 "$stage_dir"
+  local seq_file="${NODE_SECRETS_SEQ_FILE:-${NODE_RUN_DIR}/secrets.seq}"
+  mkdir -p "$(dirname "$seq_file")"
+  local -a unseal_args=(raw-unseal --device "$raw_vault_dev" --domain secrets --dest-dir "$stage_dir" --seq-file "$seq_file")
+  if [[ -n "$min_seq" && "$min_seq" =~ ^[0-9]+$ && "$min_seq" -gt 0 ]]; then
+    unseal_args+=(--min-seq "$min_seq")
+  fi
+
+  if ! "$seal_bin" "${unseal_args[@]}" >/dev/null 2>&1; then
+    rm -rf "$stage_dir" || true
+    return 1
+  fi
+
+  local sealed_src=""
+  if [[ -f "${stage_dir}/run/elektrine/node.env" && ! -L "${stage_dir}/run/elektrine/node.env" ]]; then
+    sealed_src="${stage_dir}/run/elektrine/node.env"
+  elif [[ -f "${stage_dir}/etc/elektrine-node/node.env" && ! -L "${stage_dir}/etc/elektrine-node/node.env" ]]; then
+    sealed_src="${stage_dir}/etc/elektrine-node/node.env"
+  else
+    rm -rf "$stage_dir" || true
+    return 1
+  fi
+
+  if ! "$seal_bin" node-verify-env --input "$sealed_src" >/dev/null 2>&1; then
+    echo "elektrine-node-bootstrap: ERROR unsealed node.env failed uki-seal node-verify-env" >&2
+    rm -rf "$stage_dir" || true
+    return 1
+  fi
+
+  if [[ -n "$expected_node_id" ]]; then
+    local unsealed_id=""
+    unsealed_id="$(awk -F= '$1=="NODE_PUBLIC_ID"{print $2; exit}' "$sealed_src" 2>/dev/null | tr -d "\"'\r\n[:space:]" || true)"
+    if [[ "$unsealed_id" != "$expected_node_id" ]]; then
+      echo "elektrine-node-bootstrap: ERROR unsealed node.env NODE_PUBLIC_ID (${unsealed_id:-empty}) does not match cmdline (${expected_node_id})" >&2
+      rm -rf "$stage_dir" || true
+      return 1
+    fi
+  fi
+
+  mkdir -p "$(dirname "$env_file")"
+  local tmp_env=""
+  tmp_env="$(mktemp "$(dirname "$env_file")/.tmp.XXXXXX")"
+  chmod 0600 "$tmp_env"
+  cp "$sealed_src" "$tmp_env"
+  chmod 0600 "$tmp_env"
+  mv -f "$tmp_env" "$env_file"
+  if [[ -f "${sealed_src}.sig" && ! -L "${sealed_src}.sig" && ! -L "${env_file}.sig" ]]; then
+    local tmp_sig=""
+    tmp_sig="$(mktemp "$(dirname "$env_file")/.tmp.sig.XXXXXX")"
+    chmod 0600 "$tmp_sig"
+    cp "${sealed_src}.sig" "$tmp_sig"
+    chmod 0600 "$tmp_sig"
+    mv -f "$tmp_sig" "${env_file}.sig"
+  fi
+  rm -rf "$stage_dir" || true
+  echo "elektrine-node-bootstrap: restored verified sealed ${env_file} from ELKRAW01 secrets slot on ${raw_vault_dev}"
+  return 0
 }
 
 load_node_env() {
@@ -1218,6 +1425,7 @@ load_node_env() {
   NODE_IPV6_PREFIX=""
   NODE_PUBLIC_IFACE=""
   NODE_TLS_CERT_SHA256=""
+  NODE_TLS_SPKI_SHA256=""
   NODE_HEARTBEAT_INTERVAL_SECS="60"
   NODE_KT_WITNESS_PUBLIC_KEY=""
   NODE_MONARCH_R255_PUBKEY_HEX=""
@@ -1620,11 +1828,12 @@ ensure_ephemeral_node_tls_cert() {
 
 rotate_ephemeral_node_tls_cert_if_needed() {
   local force_rotate="${1:-0}"
-  local has_mta=0 has_kt=0 has_monarch=0
+  local has_mta=0 has_kt=0 has_monarch=0 has_edge=0
   role_enabled "$NODE_ROLES" "mta_relay" && has_mta=1
   role_enabled "$NODE_ROLES" "kt_witness" && has_kt=1
   role_enabled "$NODE_ROLES" "monarch_oracle" && has_monarch=1
-  if [[ "$has_mta" -eq 0 && "$has_kt" -eq 0 && "$has_monarch" -eq 0 ]]; then
+  role_enabled "$NODE_ROLES" "edge_proxy" && has_edge=1
+  if [[ "$has_mta" -eq 0 && "$has_kt" -eq 0 && "$has_monarch" -eq 0 && "$has_edge" -eq 0 && "$(normalize_bool "${COOP_EDGE:-false}")" != "true" ]]; then
     return 0
   fi
 
@@ -1671,7 +1880,9 @@ rotate_ephemeral_node_tls_cert_if_needed() {
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl restart --no-block elektrine-node-control-tls.service 2>/dev/null || true
+    if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
+      systemctl restart --no-block elektrine-node-control-tls.service 2>/dev/null || true
+    fi
     if [[ "$has_mta" -eq 1 ]]; then
       systemctl restart --no-block elektrine-mta-inbound.service 2>/dev/null || true
     fi
@@ -1681,6 +1892,30 @@ rotate_ephemeral_node_tls_cert_if_needed() {
     collect_live_role_keys
     post_node_attestation
   fi
+}
+
+_stage_node_app_sev_snp_report() {
+  local binding="$1"
+  local out_path="$2"
+  local sev_dev="${NODE_SEV_GUEST_DEV:-/dev/sev-guest}"
+  if [[ -L "$out_path" ]]; then
+    echo "elektrine-node-bootstrap: ERROR refusing symlink SEV-SNP report path ${out_path}" >&2
+    return 1
+  fi
+  if [[ ! -c "$sev_dev" && "${NODE_APP_REPORT_ALLOW_MOCK:-0}" != "1" ]]; then
+    return 0
+  fi
+  local seal_bin=""
+  seal_bin="$(_uki_seal_bin 2>/dev/null || true)"
+  if [[ -z "$seal_bin" || ! -x "$seal_bin" ]]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$out_path")"
+  if "$seal_bin" node-app-report "$binding" "$out_path" >/dev/null 2>&1 && [[ -f "$out_path" && ! -L "$out_path" ]]; then
+    chmod 0444 "$out_path" 2>/dev/null || true
+    chown 0:10001 "$out_path" 2>/dev/null || true
+  fi
+  return 0
 }
 
 configure_role_runtime_env() {
@@ -1698,7 +1933,7 @@ configure_role_runtime_env() {
   local tls_cert="" tls_key=""
   NODE_TLS_CERT_SHA256=""
   NODE_TLS_SPKI_SHA256=""
-  if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 ]]; then
+  if [[ "$has_mta" -eq 1 || "$has_kt" -eq 1 || "$has_monarch" -eq 1 || "$has_edge" -eq 1 || "$(normalize_bool "${COOP_EDGE:-false}")" == "true" ]]; then
     ensure_ephemeral_node_tls_cert
     local tls_dir="${NODE_TLS_DIR:-${NODE_RUN_DIR}/tls}"
     tls_cert="${tls_dir}/fullchain.pem"
@@ -1894,12 +2129,15 @@ MAID_WG_ALLOW_TCP_PORTS=1025,1143,8080,8081"
 
   if role_enabled "$NODE_ROLES" "arblarg_node"; then
     local arblarg_env="${NODE_ROLE_ENV_DIR}/arblarg.env"
+    local arblarg_domain="${ARBLARG_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}"
+    local arblarg_report="${NODE_RUN_DIR}/arblarg-sev-snp.report"
+    _stage_node_app_sev_snp_report "elektrine-arblarg-v1:${arblarg_domain}" "$arblarg_report"
     local arblarg_role_key=""
     if [[ "$cp_admin_disabled" -eq 0 ]]; then
       arblarg_role_key="$(_derive_role_token "$NODE_API_KEY" "arblarg_node")"
     fi
     local arblarg_body
-    arblarg_body="ARBLARG_DOMAIN=${ARBLARG_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
+    arblarg_body="ARBLARG_DOMAIN=${arblarg_domain}
 ARBLARG_ADMIN_TOKEN=${arblarg_role_key}
 ARBLARG_RETENTION_HOURS=${ARBLARG_RETENTION_HOURS:-24}
 ARBLARG_PERSISTENT_IDENTITY=${ARBLARG_PERSISTENT_IDENTITY:-true}
@@ -1908,6 +2146,7 @@ ARBLARG_BLOCKED_DOMAINS=${ARBLARG_BLOCKED_DOMAINS:-}
 NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
 NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
+NODE_SEV_SNP_REPORT_FILE=${arblarg_report}
 NODE_HOSTNAME=${NODE_HOSTNAME}
 NODE_ISOLATION_LEVEL=${NODE_ISOLATION_LEVEL:-}
 NODE_CONTROL_PLANE_ADMIN_MODE=${NODE_CONTROL_PLANE_ADMIN_MODE:-}
@@ -1919,12 +2158,15 @@ NODE_THEME_B64=${NODE_THEME_B64:-}"
 
   if role_enabled "$NODE_ROLES" "social_pds"; then
     local social_env="${NODE_ROLE_ENV_DIR}/social-pds.env"
+    local pds_domain="${SOCIAL_PDS_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}"
+    local pds_report="${NODE_RUN_DIR}/social-pds-sev-snp.report"
+    _stage_node_app_sev_snp_report "elektrine-social-pds-v1:${pds_domain}" "$pds_report"
     local social_role_key=""
     if [[ "$cp_admin_disabled" -eq 0 ]]; then
       social_role_key="$(_derive_role_token "$NODE_API_KEY" "social_pds")"
     fi
     local social_body
-    social_body="SOCIAL_PDS_DOMAIN=${SOCIAL_PDS_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
+    social_body="SOCIAL_PDS_DOMAIN=${pds_domain}
 SOCIAL_PDS_HANDLE=${SOCIAL_PDS_HANDLE:-me}
 SOCIAL_PDS_HANDLE_DOMAIN=${SOCIAL_PDS_HANDLE_DOMAIN:-${NODE_CUSTOM_DOMAIN:-${NODE_HOSTNAME}}}
 SOCIAL_PDS_PROFILE_URL=${SOCIAL_PDS_PROFILE_URL:-}
@@ -1934,6 +2176,7 @@ SOCIAL_PDS_ADMIN_TOKEN=${social_role_key}
 NODE_APP_RETENTION=${NODE_APP_RETENTION:-ram}
 NODE_RAW_VAULT_DEV=${resolved_raw_vault_dev}
 NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
+NODE_SEV_SNP_REPORT_FILE=${pds_report}
 NODE_HOSTNAME=${NODE_HOSTNAME}
 NODE_ISOLATION_LEVEL=${NODE_ISOLATION_LEVEL:-}
 NODE_CONTROL_PLANE_ADMIN_MODE=${NODE_CONTROL_PLANE_ADMIN_MODE:-}
@@ -1945,10 +2188,13 @@ NODE_THEME_B64=${NODE_THEME_B64:-}"
 
   if role_enabled "$NODE_ROLES" "ap_relay"; then
     local ap_env="${NODE_ROLE_ENV_DIR}/ap-relay.env"
+    local ap_report="${NODE_RUN_DIR}/ap-relay-sev-snp.report"
+    _stage_node_app_sev_snp_report "elektrine-ap-relay-v1:${NODE_HOSTNAME}" "$ap_report"
     local ap_role_key="${AP_RELAY_TOKEN:-$(_derive_role_token "$NODE_API_KEY" "ap_relay")}"
     local ap_body
     ap_body="AP_RELAY_TOKEN=${ap_role_key}
 NODE_SEV_SNP_ATTESTED=${sev_snp_attested}
+NODE_SEV_SNP_REPORT_FILE=${ap_report}
 NODE_HOSTNAME=${NODE_HOSTNAME}"
     _write_atomic "$ap_env" 0600 "$ap_body"
     chown 0:0 "$ap_env" 2>/dev/null || true
@@ -2466,6 +2712,10 @@ ${dns_issuer_block}    issuer acme {
       routes="${routes}
   @ap_relay_paths path /v1/fetch
   handle @ap_relay_paths {
+    reverse_proxy 127.0.0.1:18430
+  }
+  handle /_ap_relay/health {
+    rewrite * /health
     reverse_proxy 127.0.0.1:18430
   }"
     fi

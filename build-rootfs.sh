@@ -1833,14 +1833,7 @@ EOF
 # plaintext private keys ever touch disk.
 set -euo pipefail
 
-[[ -c /dev/sev-guest && -x /usr/local/bin/uki-seal && -d /run/caddy && ! -L /run/caddy ]] || exit 0
-
-status_file="/run/elektrine-uki-mount.status"
-raw_vault_dev=""
-if [[ -f "$status_file" ]]; then
-  raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
-fi
-[[ -n "$raw_vault_dev" && -b "$raw_vault_dev" ]] || exit 0
+[[ -x /usr/local/bin/uki-seal && -d /run/caddy && ! -L /run/caddy ]] || exit 0
 
 caddy_uid="$(id -u caddy 2>/dev/null || echo 10001)"
 
@@ -1902,6 +1895,13 @@ if [[ -f /run/elektrine/role-env/mta.env && ! -L /run/elektrine/role-env/mta.env
     fi
   fi
 fi
+
+status_file="/run/elektrine-uki-mount.status"
+raw_vault_dev=""
+if [[ -f "$status_file" ]]; then
+  raw_vault_dev="$(awk -F= '$1=="raw_vault_dev"{print $2; exit}' "$status_file" 2>/dev/null || true)"
+fi
+[[ -c /dev/sev-guest && -n "$raw_vault_dev" && -b "$raw_vault_dev" ]] || exit 0
 
 stamp="/run/elektrine/edge-caddy-cache.sha256"
 if [[ -f "$stamp" && "$(cat "$stamp" 2>/dev/null || true)" == "$digest" ]]; then
@@ -2382,7 +2382,7 @@ EOF
 [Unit]
 Description=Elektrine Grid Authoritative DNSSEC Mirror (RAM-only UKI)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target elektrine-node-bootstrap.service elektrine-nts-sync.service
+After=network-online.target elektrine-nts-sync.service
 Wants=network-online.target
 Requires=elektrine-nts-sync.service
 
@@ -2427,7 +2427,7 @@ EOF
 [Unit]
 Description=Elektrine Sovereign Arblarg 1.0 Federation Node (Measured Boot UKI)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target elektrine-node-bootstrap.service elektrine-nts-sync.service
+After=network-online.target elektrine-nts-sync.service
 Wants=network-online.target
 Requires=elektrine-nts-sync.service
 
@@ -2468,7 +2468,7 @@ EOF
 [Unit]
 Description=Elektrine Sovereign ActivityPub + ATProto PDS Node (Measured Boot UKI)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target elektrine-node-bootstrap.service elektrine-nts-sync.service
+After=network-online.target elektrine-nts-sync.service
 Wants=network-online.target
 Requires=elektrine-nts-sync.service
 
@@ -2509,7 +2509,7 @@ EOF
 [Unit]
 Description=Elektrine Grid Stateless ActivityPub Fetch Relay (RAM-only UKI)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target elektrine-node-bootstrap.service elektrine-nts-sync.service
+After=network-online.target elektrine-nts-sync.service
 Wants=network-online.target
 Requires=elektrine-nts-sync.service
 
@@ -2549,7 +2549,7 @@ EOF
 [Unit]
 Description=Elektrine Personal SEV-SNP Mail/DAV Bridge (elektrined, WireGuard-only)
 ConditionPathExists=/run/elektrine/node-role-mask.sha256
-After=network-online.target elektrine-node-bootstrap.service elektrine-nts-sync.service elektrine-maid-agent.service
+After=network-online.target elektrine-nts-sync.service elektrine-maid-agent.service
 Wants=network-online.target
 Requires=elektrine-nts-sync.service
 StartLimitIntervalSec=0

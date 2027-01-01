@@ -268,6 +268,7 @@ assert_eq "elektrine-maid-agent.service" "$units_maid_rspamd" \
 
 units_monarch="$(resolve_role_units "monarch_oracle" "false")"
 assert_contains "$units_monarch" "elektrine-monarch.service" "monarch_oracle enables elektrine-monarch.service"
+assert_contains "$units_monarch" "elektrine-seal-monarch-state.timer" "monarch_oracle enables elektrine-seal-monarch-state.timer"
 assert_contains "$units_monarch" "elektrine-node-control-tls.service" "monarch_oracle enables isolated control TLS wrapper"
 
 units_ohttp="$(resolve_role_units "ohttp_relay" "false")"
@@ -351,6 +352,8 @@ assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18410" "node-apps
 assert_contains "$apps_caddy_content" "path /chat /chat/*" "node-apps.caddy routes /chat to arblarg_node"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18420" "node-apps.caddy routes social_pds"
 assert_contains "$apps_caddy_content" "reverse_proxy 127.0.0.1:18430" "node-apps.caddy routes ap_relay"
+assert_contains "$apps_caddy_content" "handle /_ap_relay/health {" "node-apps.caddy exposes /_ap_relay/health when ap_relay is co-hosted"
+assert_contains "$apps_caddy_content" "rewrite * /health" "node-apps.caddy rewrites /_ap_relay/health to /health for ap_relay"
 assert_contains "$apps_caddy_content" "dir https://acme.zerossl.com/v2/DV90" "standalone node-apps.caddy configures ZeroSSL ACME fallback"
 assert_contains "$apps_caddy_content" "email acme-nod_apps01@elektrine.com" "standalone node-apps.caddy sets per-node ACME email for ZeroSSL fallback"
 
@@ -2010,6 +2013,312 @@ chmod 0755 "${v6_mock_bin}/ip" "${v6_mock_bin}/ping"
 )
 assert_contains "$(cat "$v6_ip_log")" "-6 addr replace 2602:f41c:0:775::1/64 dev eth0 nodad" "configure_node_ipv6 adds static IPv6 address with nodad"
 assert_contains "$(cat "$v6_ip_log")" "-6 route replace default via 2602:f41c:0::1 dev eth0 onlink" "configure_node_ipv6 selects reachable /48::1 IPv6 gateway"
+
+# -- C5 Regression: edge_proxy / COOP_EDGE generates ephemeral TLS cert & SPKI pin --
+coop_tls_dir="${TMP_ROOT}/coop_edge_tls"
+coop_env_dir="${TMP_ROOT}/coop_edge_role_env"
+coop_caddy_dir="${TMP_ROOT}/coop_edge_caddy"
+coop_run_dir="${TMP_ROOT}/coop_edge_run"
+mkdir -p "$coop_run_dir"
+NODE_ROLES="edge_proxy"
+NODE_PUBLIC_ID="nod_coop0001"
+NODE_HOSTNAME="coop01.nodes.elektrine.com"
+NODE_API_KEY="dnk_coop_edge_secret_0123456789"
+NODE_WEBHOOK_SECRET=""
+NODE_CUSTOM_DOMAIN=""
+ARBLARG_DOMAIN=""
+SOCIAL_PDS_DOMAIN=""
+EDGE_SITE_TOKEN="ess_coop_edge_tok"
+ELEKTRINE_API_BASE_URL="https://elektrine.com"
+NODE_ROLE_ENV_DIR="$coop_env_dir" \
+NODE_TLS_DIR="$coop_tls_dir" \
+NODE_CADDY_SNIPPET_DIR="$coop_caddy_dir" \
+NODE_RUN_DIR="$coop_run_dir" \
+  configure_role_runtime_env
+assert_eq "yes" "$( [[ -s "${coop_tls_dir}/fullchain.pem" && -s "${coop_tls_dir}/privkey.pem" ]] && echo yes || echo no )" \
+  "C5: edge_proxy without mta/kt/monarch mints ephemeral TLS cert"
+expected_coop_spki="$(_cert_spki_sha256_hex "${coop_tls_dir}/fullchain.pem")"
+assert_neq "" "$expected_coop_spki" "C5: edge_proxy ephemeral cert has non-empty SPKI SHA-256"
+assert_eq "$expected_coop_spki" "$NODE_TLS_SPKI_SHA256" \
+  "C5: configure_role_runtime_env populates NODE_TLS_SPKI_SHA256 for edge_proxy"
+coop_att_json="$(
+  NODE_ATTEST_KEY_PEM="${TMP_ROOT}/coop-attest-ed25519.pem" \
+  NODE_BOOT_ID="test-boot-coop-001" \
+  NODE_KERNEL_RELEASE="6.12.0-elektrine-node-uki" \
+  NODE_BIN_DIR="${TMP_ROOT}/bin" \
+  NODE_PROC_ROOT="$fake_proc_clean" \
+  NODE_SHELL_ROOT="${TMP_ROOT}/empty_root" \
+  NODE_TLS_DIR="$coop_tls_dir" \
+  NODE_TLS_CERT_SHA256="$NODE_TLS_CERT_SHA256" \
+  NODE_TLS_SPKI_SHA256="$NODE_TLS_SPKI_SHA256" \
+  NODE_SEV_GUEST_DEV="${TMP_ROOT}/no-sev-guest" \
+  build_attestation_metadata "coop01.nodes.elektrine.com" "edge_proxy" "false"
+)"
+coop_att_spki="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["measurements"].get("tls_spki_sha256", ""))' "$coop_att_json")"
+assert_eq "$expected_coop_spki" "$coop_att_spki" \
+  "C5: edge_proxy attestation binds tls_spki_sha256 without mta_relay/kt_witness/monarch_oracle"
+
+# -- H9 Regression: persistent node seals node.env to ELKRAW01 secrets & recovers on HTTP 401 --
+h9_root="${TMP_ROOT}/h9_reboot"
+mkdir -p "${h9_root}/run" "${h9_root}/sealed_store"
+h9_vault="${h9_root}/raw-vault.img"
+printf 'ELKRAW01' > "$h9_vault"
+h9_status="${h9_root}/mount.status"
+printf 'raw_vault_dev=%s\nstorage_mode=cmdline-ram-only-with-raw-vault\n' "$h9_vault" > "$h9_status"
+h9_ram_status="${h9_root}/mount-ram.status"
+printf 'storage_mode=cmdline-ram-only\n' > "$h9_ram_status"
+h9_cmdline="${h9_root}/cmdline"
+printf 'console=ttyS0 elektrine.node_id=nod_a9b0071234 elektrine.control_plane=http://127.0.0.1:18080 elektrine.bootstrap_nonce=nonce_h9_consumed_12345 elektrine.init_raw_vault=1\n' > "$h9_cmdline"
+h9_digest="$(compute_role_mask_digest "monarch_oracle" "false")"
+h9_valid_env="${h9_root}/valid_node.env"
+cat > "$h9_valid_env" <<EOF
+NODE_PUBLIC_ID=nod_a9b0071234
+NODE_HOSTNAME=h9.nodes.elektrine.com
+NODE_ROLES=monarch_oracle
+NODE_RSPAMD_ENABLED=false
+NODE_ROLE_MASK_DIGEST=${h9_digest}
+NODE_API_KEY=dnk_h9_secret_key_0123456789
+ELEKTRINE_API_BASE_URL=https://elektrine.com
+EOF
+h9_calls="${h9_root}/seal.calls"
+h9_mock_seal="${h9_root}/mock-uki-seal"
+cat > "$h9_mock_seal" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="\$1"; shift
+echo "\$cmd \$*" >> "${h9_calls}"
+case "\$cmd" in
+  node-attested-bootstrap)
+    if [[ "\${H9_BOOT_MODE:-ok}" == "401" ]]; then
+      echo "attested bootstrap HTTP 401" >&2
+      exit 2
+    elif [[ "\${H9_BOOT_MODE:-ok}" == "403" ]]; then
+      echo "attested bootstrap HTTP 403" >&2
+      exit 2
+    fi
+    cat "${h9_valid_env}"
+    ;;
+  node-verify-env)
+    inp=""
+    while [[ \$# -gt 0 ]]; do
+      case "\$1" in
+        --input) inp="\$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    grep -q '^NODE_PUBLIC_ID=' "\$inp"
+    ;;
+  raw-seal)
+    domain=""; src=""
+    while [[ \$# -gt 0 ]]; do
+      case "\$1" in
+        --domain) domain="\$2"; shift 2 ;;
+        --src-dir) src="\$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if [[ "\$domain" == "secrets" && -f "\${src}/run/elektrine/node.env" ]]; then
+      cp "\${src}/run/elektrine/node.env" "${h9_root}/sealed_store/node.env"
+      exit 0
+    fi
+    exit 1
+    ;;
+  raw-unseal)
+    domain=""; dst=""; seqf=""
+    while [[ \$# -gt 0 ]]; do
+      case "\$1" in
+        --domain) domain="\$2"; shift 2 ;;
+        --dest-dir) dst="\$2"; shift 2 ;;
+        --seq-file) seqf="\$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if [[ "\$domain" == "secrets" && -f "${h9_root}/sealed_store/node.env" ]]; then
+      mkdir -p "\${dst}/run/elektrine"
+      cp "${h9_root}/sealed_store/node.env" "\${dst}/run/elektrine/node.env"
+      [[ -n "\$seqf" ]] && printf '1\n' > "\$seqf"
+      exit 0
+    fi
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+chmod 0755 "$h9_mock_seal"
+
+# 1. Pure RAM-only node NEVER seals node.env to disk and fails closed on HTTP 401
+h9_ram_env="${h9_root}/ram-node.env"
+: > "$h9_calls"
+(
+  UKI_SEAL_BIN="$h9_mock_seal"
+  UKI_MOUNT_STATUS_FILE="$h9_ram_status"
+  NODE_RUN_DIR="${h9_root}/run"
+  NODE_ENV_SEAL_ALLOW_FILE_VAULT=1
+  NODE_SEV_SNP_REPORT_CMD="true"
+  NODE_BOOTSTRAP_MAX_ATTEMPTS=1
+  H9_BOOT_MODE="ok"
+  export H9_BOOT_MODE
+  bootstrap_node_env_from_cmdline "$h9_ram_env" "$h9_cmdline" >/dev/null
+)
+assert_not_contains "$(cat "$h9_calls")" "raw-seal" \
+  "H9: RAM-only node never calls raw-seal for node.env"
+assert_eq "missing" "$( [[ -e "${h9_root}/sealed_store/node.env" ]] && echo exists || echo missing )" \
+  "H9: RAM-only node preserves 100% zero-persistence"
+
+# 2. Persistent sealed-NVMe node seals node.env on first boot
+h9_persist_env="${h9_root}/persist-node.env"
+: > "$h9_calls"
+(
+  UKI_SEAL_BIN="$h9_mock_seal"
+  UKI_MOUNT_STATUS_FILE="$h9_status"
+  NODE_RUN_DIR="${h9_root}/run"
+  NODE_ENV_SEAL_ALLOW_FILE_VAULT=1
+  NODE_SEV_SNP_REPORT_CMD="true"
+  NODE_BOOTSTRAP_MAX_ATTEMPTS=1
+  H9_BOOT_MODE="ok"
+  export H9_BOOT_MODE
+  bootstrap_node_env_from_cmdline "$h9_persist_env" "$h9_cmdline" >/dev/null
+)
+assert_contains "$(cat "$h9_calls")" "raw-seal --device ${h9_vault} --domain secrets" \
+  "H9: persistent node seals verified node.env into ELKRAW01 secrets slot"
+assert_eq "yes" "$( [[ -s "${h9_root}/sealed_store/node.env" ]] && echo yes || echo no )" \
+  "H9: sealed secrets slot received node.env"
+
+# 3. Autonomous reboot with consumed nonce (HTTP 401, rc=2) unseals and verifies node.env
+h9_reboot_env="${h9_root}/reboot-node.env"
+: > "$h9_calls"
+(
+  UKI_SEAL_BIN="$h9_mock_seal"
+  UKI_MOUNT_STATUS_FILE="$h9_status"
+  NODE_RUN_DIR="${h9_root}/run"
+  NODE_ENV_SEAL_ALLOW_FILE_VAULT=1
+  NODE_SEV_SNP_REPORT_CMD="true"
+  NODE_BOOTSTRAP_MAX_ATTEMPTS=1
+  H9_BOOT_MODE="401"
+  export H9_BOOT_MODE
+  bootstrap_node_env_from_cmdline "$h9_reboot_env" "$h9_cmdline" >/dev/null
+)
+assert_contains "$(cat "$h9_calls")" "raw-unseal --device ${h9_vault} --domain secrets" \
+  "H9: HTTP 401 on reboot triggers ELKRAW01 secrets unseal"
+assert_contains "$(cat "$h9_calls")" "node-verify-env --input" \
+  "H9: unsealed node.env is verified with uki-seal node-verify-env"
+assert_contains "$(cat "$h9_reboot_env")" "NODE_PUBLIC_ID=nod_a9b0071234" \
+  "H9: autonomous reboot restores verified node.env"
+
+# 3b. Pure RAM-only node fails closed on HTTP 401 (no disk recovery)
+h9_ram_401_env="${h9_root}/ram-401.env"
+assert_fails "H9: RAM-only node fails closed on HTTP 401 without unsealing disk" \
+  env UKI_SEAL_BIN="$h9_mock_seal" UKI_MOUNT_STATUS_FILE="$h9_ram_status" NODE_RUN_DIR="${h9_root}/run" NODE_ENV_SEAL_ALLOW_FILE_VAULT=1 NODE_SEV_SNP_REPORT_CMD="true" NODE_BOOTSTRAP_MAX_ATTEMPTS=1 H9_BOOT_MODE="401" \
+  bash -c 'NODE_BOOTSTRAP_LIB_ONLY=1 source "$1"; bootstrap_node_env_from_cmdline "$2" "$3"' _ "$BOOTSTRAP_SH" "$h9_ram_401_env" "$h9_cmdline"
+assert_eq "missing" "$( [[ -e "$h9_ram_401_env" ]] && echo exists || echo missing )" \
+  "H9: RAM-only HTTP 401 leaves no node.env file"
+
+# 4. HTTP 403 (unpinned measurement) must NOT fall back to sealed node.env
+h9_403_env="${h9_root}/reboot-403.env"
+assert_fails "H9: HTTP 403 fails closed without falling back to sealed node.env" \
+  env UKI_SEAL_BIN="$h9_mock_seal" UKI_MOUNT_STATUS_FILE="$h9_status" NODE_RUN_DIR="${h9_root}/run" NODE_ENV_SEAL_ALLOW_FILE_VAULT=1 NODE_SEV_SNP_REPORT_CMD="true" NODE_BOOTSTRAP_MAX_ATTEMPTS=1 H9_BOOT_MODE="403" \
+  bash -c 'NODE_BOOTSTRAP_LIB_ONLY=1 source "$1"; bootstrap_node_env_from_cmdline "$2" "$3"' _ "$BOOTSTRAP_SH" "$h9_403_env" "$h9_cmdline"
+assert_eq "missing" "$( [[ -e "$h9_403_env" ]] && echo exists || echo missing )" \
+  "H9: HTTP 403 leaves no node.env file"
+
+# -- H10 Regression: root-staged SEV-SNP reports for node apps without exposing /dev/sev-guest --
+h10_root="${TMP_ROOT}/h10_reports"
+mkdir -p "${h10_root}/run" "${h10_root}/role-env" "${h10_root}/caddy"
+h10_log="${h10_root}/report.calls"
+h10_mock_seal="${h10_root}/mock-uki-seal"
+cat > "$h10_mock_seal" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cmd="\$1"; shift
+if [[ "\$cmd" == "node-app-report" ]]; then
+  printf '%s|%s\n' "\$1" "\$2" >> "${h10_log}"
+  printf 'REPORT-BYTES' > "\$2"
+  exit 0
+fi
+exit 1
+EOF
+chmod 0755 "$h10_mock_seal"
+(
+  NODE_ROLES="arblarg_node,social_pds,ap_relay"
+  NODE_PUBLIC_ID="nod_h10test01"
+  NODE_HOSTNAME="h10.nodes.elektrine.net"
+  NODE_CUSTOM_DOMAIN="app.h10.example"
+  ARBLARG_DOMAIN="chat.h10.example"
+  SOCIAL_PDS_DOMAIN="social.h10.example"
+  NODE_API_KEY="dnk_h10_secret_key_0123456789"
+  ELEKTRINE_API_BASE_URL="https://elektrine.com"
+  NODE_RUN_DIR="${h10_root}/run"
+  NODE_ROLE_ENV_DIR="${h10_root}/role-env"
+  NODE_CADDY_SNIPPET_DIR="${h10_root}/caddy"
+  NODE_APP_REPORT_ALLOW_MOCK=1
+  UKI_SEAL_BIN="$h10_mock_seal"
+  configure_role_runtime_env
+)
+assert_contains "$(cat "$h10_log")" "elektrine-arblarg-v1:chat.h10.example|${h10_root}/run/arblarg-sev-snp.report" \
+  "H10: root stages SEV-SNP report for arblarg_node with exact binding"
+assert_contains "$(cat "$h10_log")" "elektrine-social-pds-v1:social.h10.example|${h10_root}/run/social-pds-sev-snp.report" \
+  "H10: root stages SEV-SNP report for social_pds with exact binding"
+assert_contains "$(cat "$h10_log")" "elektrine-ap-relay-v1:h10.nodes.elektrine.net|${h10_root}/run/ap-relay-sev-snp.report" \
+  "H10: root stages SEV-SNP report for ap_relay with exact binding"
+assert_contains "$(cat "${h10_root}/role-env/arblarg.env")" "NODE_SEV_SNP_REPORT_FILE=${h10_root}/run/arblarg-sev-snp.report" \
+  "H10: arblarg.env exports NODE_SEV_SNP_REPORT_FILE"
+assert_contains "$(cat "${h10_root}/role-env/social-pds.env")" "NODE_SEV_SNP_REPORT_FILE=${h10_root}/run/social-pds-sev-snp.report" \
+  "H10: social-pds.env exports NODE_SEV_SNP_REPORT_FILE"
+assert_contains "$(cat "${h10_root}/role-env/ap-relay.env")" "NODE_SEV_SNP_REPORT_FILE=${h10_root}/run/ap-relay-sev-snp.report" \
+  "H10: ap-relay.env exports NODE_SEV_SNP_REPORT_FILE"
+assert_eq "0444" \
+  "$(python3 -c 'import os,stat,sys; print(f"{stat.S_IMODE(os.stat(sys.argv[1]).st_mode):04o}")' "${h10_root}/run/arblarg-sev-snp.report")" \
+  "H10: staged SEV-SNP report is mode 0444 readable by UID 10001"
+
+# -- H8 & M9 Static Regression Checks on deploy/uki/build-rootfs.sh --
+BUILD_ROOTFS_SH="${REPO_ROOT}/deploy/uki/build-rootfs.sh"
+python3 - "$BUILD_ROOTFS_SH" <<'PY'
+import re, sys
+
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+
+# H8: none of the 5 role units started by elektrine-node-bootstrap may list
+# elektrine-node-bootstrap.service in After= (avoids circular boot deadlock).
+for unit in (
+    "elektrine-dns-mirror.service",
+    "elektrine-arblarg-node.service",
+    "elektrine-social-pds.service",
+    "elektrine-ap-relay.service",
+    "elektrine-mail-bridge.service",
+):
+    m = re.search(
+        rf'cat > "\$\{{ROOTFS\}}/etc/systemd/system/{re.escape(unit)}" <<\'EOF\'\n(.*?)\nEOF',
+        src,
+        re.S,
+    )
+    assert m, f"missing {unit}"
+    body = m.group(1)
+    after_lines = [ln for ln in body.splitlines() if ln.startswith("After=")]
+    assert after_lines, f"{unit} missing After="
+    for ln in after_lines:
+        assert "elektrine-node-bootstrap.service" not in ln, f"{unit} circular After=: {ln}"
+        assert "network-online.target" in ln and "elektrine-nts-sync.service" in ln, f"{unit} missing NTS/network ordering: {ln}"
+
+# M9: elektrine-edge-seal-caddy-cache must run export-acme-leaf and MX STARTTLS
+# promotion BEFORE the raw_vault_dev guard so RAM-only nodes still run both.
+m_seal = re.search(
+    r'cat > "\$\{ROOTFS\}/usr/local/sbin/elektrine-edge-seal-caddy-cache" <<\'EOF\'\n(.*?)\nEOF',
+    src,
+    re.S,
+)
+assert m_seal, "missing elektrine-edge-seal-caddy-cache"
+seal_body = m_seal.group(1)
+pos_export = seal_body.find("export-acme-leaf")
+pos_mx = seal_body.find("/run/elektrine/mx-tls/fullchain.pem")
+pos_guard = seal_body.find('[[ -c /dev/sev-guest && -n "$raw_vault_dev" && -b "$raw_vault_dev" ]] || exit 0')
+pos_raw_seal = seal_body.find("raw-seal --device")
+assert pos_export != -1 and pos_mx != -1 and pos_guard != -1 and pos_raw_seal != -1, (pos_export, pos_mx, pos_guard, pos_raw_seal)
+assert pos_export < pos_guard < pos_raw_seal, "M9: export-acme-leaf must run before raw_vault_dev guard"
+assert pos_mx < pos_guard < pos_raw_seal, "M9: MX STARTTLS promotion must run before raw_vault_dev guard"
+PY
+pass "H8 & M9: build-rootfs.sh removes circular After=elektrine-node-bootstrap.service on 5 role units and runs ACME leaf export + MX STARTTLS promotion on RAM-only nodes"
 
 printf '\nResults: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 if [[ "$FAIL_COUNT" -ne 0 ]]; then
