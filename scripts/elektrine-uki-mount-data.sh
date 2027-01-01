@@ -311,7 +311,7 @@ sanitize_env_file() {
 # EXCLUDED from these allowlists so unmeasured/replayed env files cannot
 # weaken measured UKI systemd unit invariants.
 MTA_ENV_ALLOW_RE='^(PHOENIX_BASE_URL|MTA_WEBHOOK_URL|PHOENIX_API_KEY|MTA_INBOUND_API_KEY|MTA_HTTP_API_KEY|MTA_OUTBOUND_API_KEY|MTA_API_KEY|ELEKTRINE_OUTBOUND_API_KEY|ELEKTRINE_HTTP_API_LISTEN|ELEKTRINE_BIND_IPV4|ELEKTRINE_BIND_IPV6|ELEKTRINE_MX_HOSTNAME|ELEKTRINE_MX_ROLE|ELEKTRINE_MX_COUNTRY|ELEKTRINE_PRIMARY_DOMAIN|ELEKTRINE_PRIMARY_DOMAINS|LOCAL_DOMAINS|ELEKTRINE_FRANKING_KEY|ELEKTRINE_REQUIRE_STARTTLS_PORT25|ELEKTRINE_SUBMISSION_LISTEN_587|ELEKTRINE_SMTPS_LISTEN_465|ELEKTRINE_HTTP_SEND_DEADLINE_SECS|MTA_SEAL_ED25519_SEED_HEX|OUTBOUND_SEAL_KEY_ROTATE_SECS|KT_WITNESS_ALLOW_CIDRS|SMTP_RATE_EXEMPT_CIDRS|ELEKTRINE_MX_ENCLAVE_TLS|ELEKTRINE_MX_TLS_SIGNCSR_URL|ELEKTRINE_STATE_SEAL_KEY_HEX|ELEKTRINE_INBOUND_CONTROL_API_KEY|STEALTH_COVER_INTERVAL_SECS|STEALTH_COVER_SINK_ADDR|STEALTH_COVER_FROM_ADDR|MONARCH_FROST_URLS|MONARCH_FROST_API_KEY|MONARCH_FROST_DKIM_GROUP_PUBKEY|MONARCH_FROST_DKIM_VERIFYING_SHARES|MONARCH_FROST_DKIM_THRESHOLD|DKIM_FROST_DOMAIN|DKIM_FROST_SELECTOR|DKIM_FROST_KEY_ID|MONARCH_RSA_DKIM_MODULUS_B64|MONARCH_RSA_DKIM_KEY_ID|MONARCH_RSA_DKIM_DOMAIN|MONARCH_RSA_DKIM_SELECTOR|MONARCH_RSA_DKIM_API_KEY|MONARCH_RSA_DKIM_NODES|SPLIT_MX_ENABLED|SPLIT_MX_ROLE|SPLIT_MX_PEER_ADDR|SPLIT_MX_LISTEN_ADDR|SPLIT_MX_PEER_PUBKEY_HEX|SPLIT_MX_HMAC_KEY|SPLIT_MX_TLS_P256_SHARE_HEX|SPLIT_MX_TLS_P256_PEER_PUB_HEX|SPLIT_MX_TLS_FROST_SHARE_HEX|SPLIT_MX_TLS_FROST_GROUP_PK_HEX|SPLIT_MX_TLS_FROST_PEER_VK_HEX|SPLIT_MX_TLS_CERT_PEM_PATH|SPLIT_MX_RA_ALLOWED_MEASUREMENTS|SPLIT_MX_MAX_DATA_BYTES|SPLIT_MX_SEALED_RECORD_ENABLED|SPLIT_MX_SEALED_RECORD_ALWAYS|SPLIT_MX_SEALED_RECORD_MAX_BYTES)$'
-MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_STATE_WRAP_KEY|MONARCH_FROST_ORACLE_ALLOWED_KEYS|MONARCH_FROST_DNSSEC_ALLOWED_DOMAINS|MONARCH_FROST_DNSSEC_LOCKED_DOMAINS|MONARCH_FROST_DKG_IDENTITY_SEED_HEX|MONARCH_FROST_DKG_PEER_IDENTITIES|MONARCH_FROST_KT_STATE_FILE|MONARCH_FROST_KT_STATE_HMAC_KEY|MONARCH_FROST_KT_LOG_PUBKEY_HEX|MONARCH_FROST_EDGE_CP_STATE_FILE|MONARCH_FROST_EDGE_CP_STATE_HMAC_KEY|MONARCH_FROST_KT_WITNESS_STATE_FILE|MONARCH_FROST_KT_WITNESS_STATE_HMAC_KEY|MONARCH_RSA_DKIM_ALLOWED_KEYS|MONARCH_P256_ACME_ALLOWED_TLS_SPKIS|MONARCH_PSS_IDENTITY_SEED_HEX|MONARCH_PSS_PEER_IDENTITIES|ELEKTRINE_MONARCH_DEADMAN_TTL_SECS|ELEKTRINE_MONARCH_DEADMAN_PUBKEY_HEX|ELEKTRINE_MONARCH_MAX_QUERIES_PER_HOUR|ELEKTRINE_MONARCH_AUTOSEAL_RATE_LIMITED_SPIKE|MONARCH_RA_ALLOWED_EDGE_MEASUREMENTS|ELEKTRINE_HTTP_API_LISTEN)$'
+MONARCH_ENV_ALLOW_RE='^(MONARCH_ORACLE_API_KEY|MONARCH_ADMIN_API_KEY|MONARCH_LISTEN|MONARCH_NODE_ID|MONARCH_STATE_WRAP_KEY|MONARCH_FROST_ORACLE_ALLOWED_KEYS|MONARCH_FROST_DNSSEC_ALLOWED_DOMAINS|MONARCH_FROST_DNSSEC_LOCKED_DOMAINS|MONARCH_FROST_DKG_IDENTITY_SEED_HEX|MONARCH_FROST_DKG_PEER_IDENTITIES|MONARCH_FROST_KT_STATE_FILE|MONARCH_FROST_KT_STATE_HMAC_KEY|MONARCH_FROST_KT_LOG_PUBKEY_HEX|MONARCH_FROST_EDGE_CP_STATE_FILE|MONARCH_FROST_EDGE_CP_STATE_HMAC_KEY|MONARCH_FROST_KT_WITNESS_STATE_FILE|MONARCH_FROST_KT_WITNESS_STATE_HMAC_KEY|MONARCH_FROST_REQUIRE_EXISTING_STATE|MONARCH_RSA_DKIM_ALLOWED_KEYS|MONARCH_P256_ACME_ALLOWED_TLS_SPKIS|MONARCH_PSS_IDENTITY_SEED_HEX|MONARCH_PSS_PEER_IDENTITIES|ELEKTRINE_MONARCH_DEADMAN_TTL_SECS|ELEKTRINE_MONARCH_DEADMAN_PUBKEY_HEX|ELEKTRINE_MONARCH_MAX_QUERIES_PER_HOUR|ELEKTRINE_MONARCH_AUTOSEAL_RATE_LIMITED_SPIKE|MONARCH_RA_ALLOWED_EDGE_MEASUREMENTS|ELEKTRINE_HTTP_API_LISTEN)$'
 MAID_AGENT_ENV_ALLOW_RE='^(CONTROL_PLANE_URL|MAID_FLEET_REGISTRATION_KEY|NODE_NAME|NODE_LOCATION|NODE_COUNTRY_CODE|NODE_CITY|PUBLIC_IP|ENDPOINT_HOST|ENDPOINT_PORT|WG_INTERFACE|LISTEN_PORT|EGRESS_INTERFACE|EGRESS_INTERFACE6|MAID_WG_IPV6_SUPERNET|POLL_INTERVAL|ENABLE_SSE_PUSH|SSE_STREAM_MAX_TIME|ACTIVE_WINDOW|ATTEST_INTERVAL|MAID_PQ_PSK_PORT|MAID_AGENT_MAX_USERS|DNS_FILTERING_RELAY|MAID_SEND_PEER_DNS_HEADER|MAID_NODE_MODE)$'
 KT_WITNESS_ENV_ALLOW_RE='^(KT_WITNESS_NAME|KT_WITNESS_LOG_ORIGIN|KT_WITNESS_LOG_PUBKEY|KT_WITNESS_LOGS|KT_WITNESS_PRIVATE_KEY|KT_WITNESS_PEER_FLOOR_URLS|KT_WITNESS_PEER_PUBKEYS|KT_WITNESS_REQUIRE_PEER_FLOOR|KT_WITNESS_MIN_TREE_SIZE|KT_WITNESS_REQUIRE_EXISTING_STATE|KT_WITNESS_ALLOW_CIDRS|KT_WITNESS_STATE_WRAP_KEY)$'
 EDGE_ENV_ALLOW_RE='^(EDGE_SITE_ID|EDGE_SITE_NAME|EDGE_CONTROL_PLANE_URL|EDGE_ORIGIN_URL|EDGE_OHTTP_GATEWAY_URL|EDGE_SITE_TOKEN|EDGE_SITE_HMAC_SECRET|EDGE_CADDY_CACHE_WRAP_KEY|EDGE_OHTTP_KEY_ID|EDGE_ECH_CONFIG_LIST_B64|EDGE_ECH_PUBLIC_NAME|EDGE_ACME_EMAIL|EDGE_PLATFORM_DOMAIN|EDGE_ATOMINE_GATE_ENABLED|EDGE_ATOMINE_DIFFICULTY|EDGE_ATOMINE_POW_ALGORITHM|EDGE_ATOMINE_ARGON2_DIFFICULTY|EDGE_ADAPTIVE_GATE_ENABLED|EDGE_ADAPTIVE_GATE_RPS|EDGE_ADAPTIVE_GATE_PER_SOURCE_RPS|EDGE_ADAPTIVE_GATE_HOLD_SECS|EDGE_ADAPTIVE_GATE_MAX_DIFFICULTY|EDGE_EXEMPT_RATE_LIMIT_PER_MIN|EDGE_VERIFIED_CRAWLER_CIDRS|EDGE_EXTRA_TLS_DOMAINS|EDGE_MAX_CONNECTIONS|EDGE_STREAM_IDLE_TIMEOUT_SECS|EDGE_CACHE_MAX_BYTES|EDGE_CACHE_ENABLED|EDGE_TCP_FORWARDS|EDGE_TCP_MAX_CONNS_PER_IP|EDGE_TCP_CONNECTS_PER_MIN|EDGE_TCP_IDLE_TIMEOUT_SECS|EDGE_XDP_ENABLED|EDGE_XDP_INTERFACE|EDGE_MASQUE_AUTH_TOKEN|EDGE_MASQUE_ALLOWED_TARGETS|EDGE_THRESHOLD_TLS_ENABLED|EDGE_THRESHOLD_TLS_KEY_ID|EDGE_THRESHOLD_TLS_MONARCH_URLS|EDGE_THRESHOLD_TLS_MONARCH_API_KEY|EDGE_THRESHOLD_TLS_GROUP_PUBKEY_HEX|EDGE_MONARCH_RA_ALLOWED_MEASUREMENTS|EDGE_ORIGIN_SEAL_KEY_ID|EDGE_POW_L4_SYNC_LISTEN|EDGE_POW_L4_SYNC_PEERS|EDGE_POW_L4_SYNC_KEY_HEX|EDGE_THRESHOLD_HS_PER_IP_10S|EDGE_THRESHOLD_HS_PER_HOST_10S|EDGE_THRESHOLD_HS_PLATFORM_CONC|EDGE_THRESHOLD_HS_CUSTOMER_CONC|EDGE_H3_ENABLED)$'
@@ -899,6 +899,12 @@ resolve_cmdline_min_seqs() {
           UKI_KT_WITNESS_MIN_SEQ="$val"
         fi
         ;;
+      elektrine.monarch_state_min_seq=*)
+        val="${tok#elektrine.monarch_state_min_seq=}"
+        if [[ -z "${UKI_MONARCH_STATE_MIN_SEQ:-}" && "$val" =~ ^[0-9]+$ && "$val" -gt 0 ]]; then
+          UKI_MONARCH_STATE_MIN_SEQ="$val"
+        fi
+        ;;
     esac
   done
 }
@@ -1075,34 +1081,64 @@ restore_raw_state_slots() {
   fi
   rm -rf "$mta_stage" || true
 
-  # Optional raw-slot Monarch anti-rollback state restore (/var/lib/elektrine-monarch).
+  # Raw-slot Monarch anti-rollback state restore (/var/lib/elektrine-monarch).
   local monarch_stage=""
   monarch_stage="$(mktemp -d "${TMPDIR:-/run}/elektrine-monarch-state-unseal.XXXXXX")"
   chmod 0700 "$monarch_stage"
   local monarch_seq_file="${ram_root}/run/elektrine/monarch-state.seq"
+  local monarch_anti_rollback_env="${ram_root}/run/elektrine/monarch-anti-rollback.env"
+  local monarch_env_file=""
   local -a monarch_unseal_args=(raw-unseal --device "$RAW_VAULT_DEV" --domain monarch-state --dest-dir "$monarch_stage" --seq-file "$monarch_seq_file")
   if [[ -f "${ram_root}/opt/elektrine-monarch/monarch.env" && ! -L "${ram_root}/opt/elektrine-monarch/monarch.env" ]]; then
-    monarch_unseal_args+=(--wrap-key-env "${ram_root}/opt/elektrine-monarch/monarch.env")
+    monarch_env_file="${ram_root}/opt/elektrine-monarch/monarch.env"
+    monarch_unseal_args+=(--wrap-key-env "$monarch_env_file")
   elif [[ -f "${ram_root}/run/elektrine/role-env/monarch.env" && ! -L "${ram_root}/run/elektrine/role-env/monarch.env" ]]; then
-    monarch_unseal_args+=(--wrap-key-env "${ram_root}/run/elektrine/role-env/monarch.env")
+    monarch_env_file="${ram_root}/run/elektrine/role-env/monarch.env"
+    monarch_unseal_args+=(--wrap-key-env "$monarch_env_file")
   fi
-  if "$UKI_SEAL_BIN" "${monarch_unseal_args[@]}" >/dev/null 2>&1; then
-    if [[ -d "${monarch_stage}/var/lib/elektrine-monarch" ]]; then
-      local monarch_state_dest="${ram_root}/var/lib/elektrine-monarch"
-      install -d -m 0750 "$monarch_state_dest"
-      cp -a "${monarch_stage}/var/lib/elektrine-monarch/." "${monarch_state_dest}/"
-      if [[ -z "$ram_root" ]]; then
-        chown -R 10001:10001 "$monarch_state_dest" 2>/dev/null || true
-      fi
-      printf 'monarch_state=unsealed-raw\n' >> "$status_file"
-      if [[ -f "$monarch_seq_file" ]]; then
-        local monarch_seq=""
-        monarch_seq="$(tr -dc '0-9' < "$monarch_seq_file" 2>/dev/null || true)"
-        if [[ -n "$monarch_seq" ]]; then
-          printf 'monarch_state_seq=%s\n' "$monarch_seq" >> "$status_file"
-        fi
+  local monarch_min_seq_enforced=0
+  if [[ -n "${UKI_MONARCH_STATE_MIN_SEQ:-}" && "${UKI_MONARCH_STATE_MIN_SEQ}" =~ ^[0-9]+$ && "${UKI_MONARCH_STATE_MIN_SEQ}" -gt 0 ]]; then
+    monarch_unseal_args+=(--min-seq "${UKI_MONARCH_STATE_MIN_SEQ}")
+    monarch_min_seq_enforced=1
+  fi
+  local monarch_require_existing=0
+  if [[ -n "$monarch_env_file" ]] && grep -qE '^MONARCH_FROST_REQUIRE_EXISTING_STATE=["'\'']?(1|true|TRUE|yes|YES)["'\'']?$' "$monarch_env_file" 2>/dev/null; then
+    monarch_require_existing=1
+  fi
+  if "$UKI_SEAL_BIN" "${monarch_unseal_args[@]}" >/dev/null 2>&1 \
+    && [[ -d "${monarch_stage}/var/lib/elektrine-monarch" && ! -L "${monarch_stage}/var/lib/elektrine-monarch" ]] \
+    && [[ -n "$(find -P "${monarch_stage}/var/lib/elektrine-monarch" -maxdepth 2 -type f ! -type l -print -quit 2>/dev/null || true)" ]]; then
+    local monarch_state_dest="${ram_root}/var/lib/elektrine-monarch"
+    install -d -m 0750 "$monarch_state_dest"
+    cp -a "${monarch_stage}/var/lib/elektrine-monarch/." "${monarch_state_dest}/"
+    if [[ -z "$ram_root" ]]; then
+      chown -R 10001:10001 "$monarch_state_dest" 2>/dev/null || true
+    fi
+    printf 'monarch_state=unsealed-raw\n' >> "$status_file"
+    if [[ -f "$monarch_seq_file" ]]; then
+      local monarch_seq=""
+      monarch_seq="$(tr -dc '0-9' < "$monarch_seq_file" 2>/dev/null || true)"
+      if [[ -n "$monarch_seq" ]]; then
+        printf 'monarch_state_seq=%s\n' "$monarch_seq" >> "$status_file"
       fi
     fi
+    # Emit boot-verified anti-rollback env marker so elektrine-monarch.service
+    # enforces MONARCH_FROST_REQUIRE_EXISTING_STATE=1 after existing state or
+    # a non-zero monarch_state_min_seq floor is unsealed (without breaking
+    # first-boot provisioning when no state slot exists yet).
+    install -d -m 0755 "$(dirname "$monarch_anti_rollback_env")"
+    printf 'MONARCH_FROST_REQUIRE_EXISTING_STATE=1\n' > "$monarch_anti_rollback_env"
+    chmod 0600 "$monarch_anti_rollback_env"
+  elif [[ "$monarch_min_seq_enforced" -eq 1 || "$monarch_require_existing" -eq 1 ]]; then
+    if [[ "$monarch_min_seq_enforced" -eq 1 ]]; then
+      echo "elektrine-uki-mount-data: ERROR monarch-state raw-unseal failed anti-rollback floor (--min-seq ${UKI_MONARCH_STATE_MIN_SEQ})" >&2
+    else
+      echo "elektrine-uki-mount-data: ERROR monarch-state raw-unseal failed while MONARCH_FROST_REQUIRE_EXISTING_STATE is enabled" >&2
+    fi
+    printf 'monarch_state=ROLLBACK_REJECTED\n' >> "$status_file"
+    slot_rc=1
+  else
+    printf 'monarch_state=missing-or-unreadable-raw\n' >> "$status_file"
   fi
   rm -rf "$monarch_stage" || true
 
@@ -1240,6 +1276,7 @@ load_from_raw_vault_device() {
       "${ram_root}/etc/elektrine-edge/env" \
       "${ram_root}/etc/elektrine-edge/ingress.env" \
       "${ram_root}/run/elektrine/caddy-acme.env" \
+      "${ram_root}/run/elektrine/monarch-anti-rollback.env" \
       "${ram_root}/run/elektrine/node.env" \
       "${ram_root}/etc/elektrine/uki_measurements.json" \
       "${SYSTEMD_NET_OUT_DIR}"/20-elektrine-wg-mesh.* 2>/dev/null || true
@@ -1247,6 +1284,7 @@ load_from_raw_vault_device() {
       "${ram_root}/opt/elektrine/certs" \
       "${ram_root}/run/elektrine/mx-tls" \
       "${ram_root}/var/lib/elektrine/dkim" \
+      "${ram_root}/var/lib/elektrine-monarch" \
       "${ram_root}/etc/elektrine/legacy-dkim" \
       "${WG_KEY_OUT_DIR}" 2>/dev/null || true
     return 1
@@ -1378,6 +1416,11 @@ main() {
     if [[ -n "${UKI_SECRETS_MIN_SEQ:-}" && "${UKI_SECRETS_MIN_SEQ}" =~ ^[0-9]+$ && "${UKI_SECRETS_MIN_SEQ}" -gt 0 ]]; then
       echo "elektrine-uki-mount-data: ERROR elektrine.secrets_min_seq=${UKI_SECRETS_MIN_SEQ} requested but no ELKRAW01 raw vault device was found (possible NVMe detach/wipe rollback)" >&2
       printf 'secrets_vault=MISSING_RAW_VAULT_REJECTED\n' >> "$status_file"
+      missing_raw_rollback=1
+    fi
+    if [[ -n "${UKI_MONARCH_STATE_MIN_SEQ:-}" && "${UKI_MONARCH_STATE_MIN_SEQ}" =~ ^[0-9]+$ && "${UKI_MONARCH_STATE_MIN_SEQ}" -gt 0 ]]; then
+      echo "elektrine-uki-mount-data: ERROR elektrine.monarch_state_min_seq=${UKI_MONARCH_STATE_MIN_SEQ} requested but no ELKRAW01 raw vault device was found (possible NVMe detach/wipe rollback)" >&2
+      printf 'monarch_state=MISSING_RAW_VAULT_REJECTED\n' >> "$status_file"
       missing_raw_rollback=1
     fi
 

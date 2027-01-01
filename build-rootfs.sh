@@ -986,7 +986,7 @@ DeviceAllow=/dev/sev-guest rw
 DeviceAllow=/dev/null rw
 DeviceAllow=/dev/urandom r
 DeviceAllow=/dev/zero r
-InaccessiblePaths=-/.uki -/opt/elektrine-monarch -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
+InaccessiblePaths=-/.uki -/opt/elektrine-monarch -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/run/elektrine/tls -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 
 [Install]
 WantedBy=multi-user.target
@@ -1012,6 +1012,7 @@ Environment=MONARCH_FROST_KT_STATE_FILE=/var/lib/elektrine-monarch/kt_state.json
 Environment=MONARCH_FROST_KT_WITNESS_STATE_FILE=/var/lib/elektrine-monarch/kt_witness_state.json
 Environment=MONARCH_FROST_EDGE_CP_STATE_FILE=/var/lib/elektrine-monarch/edge_cp_state.json
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
+EnvironmentFile=-/run/elektrine/monarch-anti-rollback.env
 Environment=MONARCH_P256_RA_MODE=required
 Environment=ELEKTRINE_ORACLE_ONLY=1
 Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
@@ -1966,6 +1967,7 @@ Environment=MONARCH_FROST_KT_STATE_FILE=/var/lib/elektrine-monarch/kt_state.json
 Environment=MONARCH_FROST_KT_WITNESS_STATE_FILE=/var/lib/elektrine-monarch/kt_witness_state.json
 Environment=MONARCH_FROST_EDGE_CP_STATE_FILE=/var/lib/elektrine-monarch/edge_cp_state.json
 EnvironmentFile=/opt/elektrine-monarch/monarch.env
+EnvironmentFile=-/run/elektrine/monarch-anti-rollback.env
 Environment=MONARCH_P256_RA_MODE=required
 Environment=ELEKTRINE_ORACLE_ONLY=1
 Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
@@ -2313,7 +2315,7 @@ DeviceAllow=/dev/sev-guest rw
 DeviceAllow=/dev/null rw
 DeviceAllow=/dev/urandom r
 DeviceAllow=/dev/zero r
-InaccessiblePaths=-/.uki -/opt/elektrine-monarch -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/run/caddy -/run/caddy-control -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/run/elektrine/caddy-acme.env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
+InaccessiblePaths=-/.uki -/opt/elektrine-monarch -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/var/lib/elektrine-node-apps -/run/caddy -/run/caddy-control -/run/elektrine/tls -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/run/elektrine/caddy-acme.env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 
 [Install]
 WantedBy=multi-user.target
@@ -2360,6 +2362,7 @@ Environment=MONARCH_DISABLE_LOOPBACK_CONTROL=1
 EnvironmentFile=
 EnvironmentFile=-/run/elektrine/role-env/monarch.env
 EnvironmentFile=-/opt/elektrine-monarch/monarch.env
+EnvironmentFile=-/run/elektrine/monarch-anti-rollback.env
 Environment=MONARCH_P256_RA_MODE=required
 EOF
 
@@ -3019,7 +3022,11 @@ if [[ -r /run/elektrine/node-apps-state.seq && -r /run/elektrine/node.env && ! -
     api_base="https://elektrine.com"
   fi
   if [[ -n "$new_seq" && -n "$node_pub_id" && -n "$node_api_key" ]]; then
-    state_floor_token="$(printf '%s' "elektrine-node-role-key-v1:state_floor" | openssl dgst -sha256 -hmac "$node_api_key" | awk '{print tolower($NF)}')"
+    state_floor_token="$(printf '%s' "elektrine-node-role-key-v1:state_floor" | UKI_HMAC_KEY="$node_api_key" /usr/local/bin/uki-seal hmac-sha256)"
+    if [[ ! "$state_floor_token" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "elektrine-seal-node-apps-state: ERROR failed to derive state_floor token via uki-seal hmac-sha256" >&2
+      exit 1
+    fi
     for attempt in 1 2 3; do
       if printf '{"seq":%s,"state_sha256":"%s"}' "$new_seq" "$digest" \
         | NODE_HTTP_BEARER_TOKEN="$state_floor_token" /usr/local/bin/uki-seal node-http-post "${api_base%/}/api/compute/${node_pub_id}/state-floor" 10 >/dev/null 2>&1; then

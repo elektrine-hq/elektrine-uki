@@ -26,6 +26,12 @@ PrivateTmp=yes
 ProtectControlGroups=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
+# Hide non-root sibling processes in /proc (CAP_SYS_PTRACE is excluded from
+# CapabilityBoundingSet). ProcSubset=pid is intentionally omitted because
+# maid-node verifies /proc/swaps, /proc/meminfo, /proc/mounts, /proc/net/*,
+# and /proc/sys/* for RAM_ONLY enforcement, WireGuard forwarding, and SEV-SNP
+# runtime_invariants.
+ProtectProc=invisible
 RestrictNamespaces=yes
 LockPersonality=yes
 RestrictSUIDSGID=yes

@@ -1483,6 +1483,212 @@ class TestSealedUkiBuildInvariants(unittest.TestCase):
         for flag in ("rdinit=/init", "init_on_alloc=1", "slab_nomerge", "oops=panic"):
             self.assertIn(f'"{flag}"', verify_src, msg=f"verify_uki_manifest.py missing required flag {flag!r}")
 
+    def test_monarch_state_min_seq_rollback_and_hardening_invariants(self) -> None:
+        # HIGH-16: monarch-state anti-rollback floor, fail-closed rejection, and
+        # first-boot vs restored MONARCH_FROST_REQUIRE_EXISTING_STATE=1 marker.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+
+            # 1. First-boot provisioning (no min-seq, no existing marker) does not fail
+            #    and does not emit /run/elektrine/monarch-anti-rollback.env.
+            ram_first = root / "ram-first"
+            ram_first.mkdir()
+            cmdline_empty = root / "cmdline-empty"
+            cmdline_empty.write_text("console=ttyS0\n", encoding="utf-8")
+            fake_seal_fail = root / "fake-seal-fail"
+            fake_seal_fail.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            fake_seal_fail.chmod(0o755)
+            st_first = root / "st-first"
+            res_first = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram_first}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline_empty}"\n'
+                f'UKI_SEAL_BIN="{fake_seal_fail}"\n'
+                'RAW_VAULT_DEV="/dev/nvme0n1"\n'
+                f'restore_raw_state_slots "{st_first}"\n'
+            )
+            self.assertEqual(res_first.returncode, 0, msg=res_first.stderr)
+            self.assertIn("monarch_state=missing-or-unreadable-raw", st_first.read_text(encoding="utf-8"))
+            self.assertFalse((ram_first / "run/elektrine/monarch-anti-rollback.env").exists())
+
+            # 2. Boot with elektrine.monarch_state_min_seq=7 passes --min-seq 7 and
+            #    fails closed with monarch_state=ROLLBACK_REJECTED on unseal failure.
+            ram_rb = root / "ram-rb"
+            ram_rb.mkdir()
+            cmdline_min = root / "cmdline-min"
+            cmdline_min.write_text("console=ttyS0 elektrine.monarch_state_min_seq=7\n", encoding="utf-8")
+            calls_log = root / "monarch-seal.calls"
+            fake_seal_log = root / "fake-seal-log"
+            fake_seal_log.write_text(
+                "#!/usr/bin/env bash\n"
+                f'echo "$*" >> "{calls_log}"\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_seal_log.chmod(0o755)
+            st_rb = root / "st-rb"
+            res_rb = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram_rb}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline_min}"\n'
+                f'UKI_SEAL_BIN="{fake_seal_log}"\n'
+                'RAW_VAULT_DEV="/dev/nvme0n1"\n'
+                f'restore_raw_state_slots "{st_rb}"\n'
+            )
+            self.assertNotEqual(res_rb.returncode, 0, msg="expected non-zero rc on monarch-state rollback")
+            self.assertIn("monarch_state=ROLLBACK_REJECTED", st_rb.read_text(encoding="utf-8"))
+            logged = calls_log.read_text(encoding="utf-8")
+            self.assertIn("--domain monarch-state", logged)
+            self.assertIn("--min-seq 7", logged)
+            self.assertFalse((ram_rb / "run/elektrine/monarch-anti-rollback.env").exists())
+
+            # 3. Successful unseal restores state and emits MONARCH_FROST_REQUIRE_EXISTING_STATE=1
+            #    into /run/elektrine/monarch-anti-rollback.env.
+            ram_ok = root / "ram-ok"
+            ram_ok.mkdir()
+            fake_seal_ok = root / "fake-seal-ok"
+            fake_seal_ok.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'cmd="$1"; shift\n'
+                'domain=""; dst=""; seqf=""\n'
+                'while [[ $# -gt 0 ]]; do\n'
+                '  case "$1" in\n'
+                '    --domain) domain="$2"; shift 2 ;;\n'
+                '    --dest-dir) dst="$2"; shift 2 ;;\n'
+                '    --seq-file) seqf="$2"; shift 2 ;;\n'
+                '    *) shift ;;\n'
+                '  esac\n'
+                'done\n'
+                'if [[ "$cmd" == "raw-unseal" && "$domain" == "monarch-state" ]]; then\n'
+                '  mkdir -p "$dst/var/lib/elektrine-monarch"\n'
+                '  printf \'{"version":2,"state_seq":7}\' > "$dst/var/lib/elektrine-monarch/kt_state.json"\n'
+                '  if [[ -n "$seqf" ]]; then mkdir -p "$(dirname "$seqf")"; printf "7\\n" > "$seqf"; fi\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 1\n',
+                encoding="utf-8",
+            )
+            fake_seal_ok.chmod(0o755)
+            st_ok = root / "st-ok"
+            res_ok = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram_ok}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline_min}"\n'
+                f'UKI_SEAL_BIN="{fake_seal_ok}"\n'
+                'RAW_VAULT_DEV="/dev/nvme0n1"\n'
+                f'restore_raw_state_slots "{st_ok}"\n'
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+            st_ok_txt = st_ok.read_text(encoding="utf-8")
+            self.assertIn("monarch_state=unsealed-raw", st_ok_txt)
+            self.assertIn("monarch_state_seq=7", st_ok_txt)
+            self.assertEqual(
+                (ram_ok / "var/lib/elektrine-monarch/kt_state.json").read_text(encoding="utf-8"),
+                '{"version":2,"state_seq":7}',
+            )
+            marker = ram_ok / "run/elektrine/monarch-anti-rollback.env"
+            self.assertTrue(marker.exists())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "MONARCH_FROST_REQUIRE_EXISTING_STATE=1\n")
+
+            # 4. Empty directory unseal under --min-seq must fail closed (anti-wipe).
+            ram_empty_dir = root / "ram-empty-dir"
+            ram_empty_dir.mkdir()
+            fake_seal_empty = root / "fake-seal-empty"
+            fake_seal_empty.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'cmd="$1"; shift\n'
+                'domain=""; dst=""\n'
+                'while [[ $# -gt 0 ]]; do\n'
+                '  case "$1" in\n'
+                '    --domain) domain="$2"; shift 2 ;;\n'
+                '    --dest-dir) dst="$2"; shift 2 ;;\n'
+                '    *) shift ;;\n'
+                '  esac\n'
+                'done\n'
+                'if [[ "$cmd" == "raw-unseal" && "$domain" == "monarch-state" ]]; then\n'
+                '  mkdir -p "$dst/var/lib/elektrine-monarch"\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 1\n',
+                encoding="utf-8",
+            )
+            fake_seal_empty.chmod(0o755)
+            st_empty_dir = root / "st-empty-dir"
+            res_empty_dir = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram_empty_dir}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline_min}"\n'
+                f'UKI_SEAL_BIN="{fake_seal_empty}"\n'
+                'RAW_VAULT_DEV="/dev/nvme0n1"\n'
+                f'restore_raw_state_slots "{st_empty_dir}"\n'
+            )
+            self.assertNotEqual(res_empty_dir.returncode, 0, msg="empty monarch-state dir must fail closed")
+            self.assertIn("monarch_state=ROLLBACK_REJECTED", st_empty_dir.read_text(encoding="utf-8"))
+
+            # 5. MONARCH_FROST_REQUIRE_EXISTING_STATE=1 in monarch.env passes sanitization
+            #    and fails closed when monarch-state slot is wiped even without cmdline min-seq.
+            ram_env_req = root / "ram-env-req"
+            (ram_env_req / "opt/elektrine-monarch").mkdir(parents=True)
+            monarch_src = root / "monarch-req.env"
+            monarch_src.write_text("MONARCH_FROST_REQUIRE_EXISTING_STATE=1\n", encoding="utf-8")
+            monarch_dst = ram_env_req / "opt/elektrine-monarch/monarch.env"
+            res_san = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'sanitize_env_file "{monarch_src}" "{monarch_dst}" 0600 "-" "$MONARCH_ENV_ALLOW_RE"\n'
+            )
+            self.assertEqual(res_san.returncode, 0, msg=res_san.stderr)
+            self.assertEqual(monarch_dst.read_text(encoding="utf-8"), "MONARCH_FROST_REQUIRE_EXISTING_STATE=1\n")
+
+            st_env_req = root / "st-env-req"
+            res_env_req = run_bash(
+                f'source "{MOUNT_SCRIPT}"\n'
+                f'ELEKTRINE_RAM_ROOT="{ram_env_req}"\n'
+                f'UKI_CMDLINE_FILE="{cmdline_empty}"\n'
+                f'UKI_SEAL_BIN="{fake_seal_fail}"\n'
+                'RAW_VAULT_DEV="/dev/nvme0n1"\n'
+                f'restore_raw_state_slots "{st_env_req}"\n'
+            )
+            self.assertNotEqual(res_env_req.returncode, 0)
+            self.assertIn("monarch_state=ROLLBACK_REJECTED", st_env_req.read_text(encoding="utf-8"))
+
+        # Static invariants for HIGH-16, MED-17, MED-18.
+        build_src = BUILD_ROOTFS.read_text(encoding="utf-8")
+        mount_src = MOUNT_SCRIPT.read_text(encoding="utf-8")
+        maid_unit = (REPO_ROOT / "scripts/maid/elektrine-maid-agent.service").read_text(encoding="utf-8")
+
+        self.assertIn("monarch_state=MISSING_RAW_VAULT_REJECTED", mount_src)
+        self.assertGreaterEqual(
+            build_src.count("EnvironmentFile=-/run/elektrine/monarch-anti-rollback.env"),
+            3,
+            "all elektrine-monarch units and drop-ins must load /run/elektrine/monarch-anti-rollback.env",
+        )
+
+        # MED-17: every elektrine-mta-inbound.service must isolate /run/elektrine/tls.
+        inbound_matches = list(
+            re.finditer(
+                r'cat > "\$\{ROOTFS\}/etc/systemd/system/elektrine-mta-inbound\.service" <<\'EOF\'\n(.*?)\nEOF',
+                build_src,
+                re.DOTALL,
+            )
+        )
+        self.assertGreaterEqual(len(inbound_matches), 2)
+        for m in inbound_matches:
+            self.assertIn(
+                "-/run/elektrine/tls",
+                m.group(1),
+                "elektrine-mta-inbound.service must exclude /run/elektrine/tls via InaccessiblePaths",
+            )
+
+        # MED-18: zero openssl dgst -hmac argv secret exposure; maid unit sets ProtectProc=invisible.
+        self.assertIsNone(
+            re.search(r"openssl\s+dgst[^\n]*-hmac", build_src),
+            "build-rootfs.sh must not pass HMAC secrets via openssl dgst -hmac argv",
+        )
+        self.assertIn('UKI_HMAC_KEY="$node_api_key" /usr/local/bin/uki-seal hmac-sha256', build_src)
+        self.assertIn("ProtectProc=invisible", maid_unit)
+
 
 if __name__ == "__main__":
     unittest.main()
