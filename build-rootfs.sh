@@ -921,7 +921,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
@@ -985,7 +984,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
@@ -1052,7 +1050,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 InaccessiblePaths=-/.uki -/opt/elektrine-mta -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/opt/elektrine/certs -/var/lib/elektrine-node-apps -/run/caddy -/run/caddy-control -/run/elektrine/tls -/run/elektrine/mx-tls -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/run/elektrine/caddy-acme.env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 
@@ -1100,7 +1097,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
@@ -1707,7 +1703,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
@@ -2016,7 +2011,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 InaccessiblePaths=-/.uki -/opt/elektrine-mta -/etc/elektrine-kt-witness.env -/var/lib/kt-witness -/var/lib/elektrine/dkim -/etc/elektrine/legacy-dkim -/etc/elektrine-edge -/run/elektrine-edge -/etc/elektrine-maid-agent.env -/etc/elektrine-maid-credentials.env -/run/elektrine-maid -/var/lib/elektrine-maid -/etc/elektrine-node -/etc/wireguard -/run/elektrine-wg -/opt/elektrine/certs -/var/lib/elektrine-node-apps -/run/caddy -/run/caddy-control -/run/elektrine/tls -/run/elektrine/mx-tls -/run/elektrine/node.env -/run/elektrine/attest-ed25519.pem -/run/elektrine/role-env -/run/elektrine/caddy-acme.env -/bin/sh -/bin/dash -/bin/bash -/usr/bin/sh -/usr/bin/dash -/usr/bin/bash -/usr/bin/perl -/usr/bin/awk -/usr/bin/mawk
 
@@ -2064,7 +2058,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
@@ -2275,7 +2268,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
@@ -2335,7 +2327,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 DevicePolicy=closed
 DeviceAllow=/dev/sev-guest rw
@@ -2443,7 +2434,6 @@ RestrictNamespaces=true
 LockPersonality=true
 RestrictSUIDSGID=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 
 [Install]
@@ -2490,7 +2480,6 @@ RestrictNamespaces=true
 LockPersonality=true
 RestrictSUIDSGID=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 
 [Install]
@@ -2534,7 +2523,6 @@ RestrictNamespaces=true
 LockPersonality=true
 RestrictSUIDSGID=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 
 [Install]
@@ -2577,7 +2565,6 @@ RestrictNamespaces=true
 LockPersonality=true
 RestrictSUIDSGID=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 
 [Install]
@@ -2622,7 +2609,6 @@ RestrictNamespaces=true
 LockPersonality=true
 RestrictSUIDSGID=true
 ProtectProc=invisible
-ProcSubset=pid
 PrivateIPC=yes
 
 [Install]
