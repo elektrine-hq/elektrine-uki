@@ -1362,21 +1362,60 @@ else
   printf 'FAIL: %s\n' "rotate_ephemeral_node_tls_cert_if_needed did not rotate expiring cert" >&2
 fi
 
-# 9g. monarch_oracle + mta_relay proxies /api/v1/blind/* and /status on :8443
+# 9g. monarch_oracle + mta_relay allowlists operational Monarch endpoints and blocks /metrics + admin/PSS/DKG paths on :8443
 monarch_caddy_dir="${TMP_ROOT}/caddy_monarch_mta"
 NODE_ROLES="mta_relay,monarch_oracle"
 NODE_ROLE_ENV_DIR="${TMP_ROOT}/role_env_monarch_mta" \
 NODE_TLS_DIR="$mta_only_tls_dir" \
 NODE_CADDY_SNIPPET_DIR="$monarch_caddy_dir" \
+NODE_CONTROL_CADDY_SNIPPET_DIR="$monarch_caddy_dir" \
 NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
 NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
   configure_role_runtime_env
-assert_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "/api/v1/blind/*" \
-  "monarch_oracle+mta_relay proxies /api/v1/blind/* to 127.0.0.1:18081"
-assert_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "/monarch/status" \
+monarch_mta_caddy="$(cat "${monarch_caddy_dir}/node-8443.caddy")"
+assert_contains "$monarch_mta_caddy" "/api/v1/blind/eval /api/v1/blind/eval-r255" \
+  "monarch_oracle+mta_relay explicitly allowlists blind eval endpoints to 127.0.0.1:18081"
+assert_not_contains "$monarch_mta_caddy" "/api/v1/blind/*" \
+  "monarch_oracle+mta_relay does not wildcard-proxy /api/v1/blind/*"
+assert_contains "$monarch_mta_caddy" "/monarch/status" \
   "monarch_oracle+mta_relay exposes Monarch status at /monarch/status without shadowing MTA /status"
-assert_not_contains "$(cat "${monarch_caddy_dir}/node-8443.caddy")" "@monarch_paths path /oracle /oracle/* /v1/oracle/* /status" \
+assert_not_contains "$monarch_mta_caddy" "@monarch_paths path /oracle /oracle/* /v1/oracle/* /status" \
   "monarch_oracle+mta_relay preserves /status for mta-outbound"
+for denied_path in \
+  "/metrics" \
+  "/api/v1/blind/r255/pss/*" \
+  "/api/v1/frost/unseal" \
+  "/api/v1/frost/seal" \
+  "/api/v1/frost/dkg/*" \
+  "/api/v1/p256/unseal" \
+  "/api/v1/p256/seal" \
+  "/api/v1/p256/pss/*" \
+  "/api/v1/rsa-dkim/unseal" \
+  "/api/v1/rsa-dkim/seal"; do
+  assert_contains "$monarch_mta_caddy" "$denied_path" \
+    "monarch_oracle+mta_relay blocks ${denied_path} on :8443"
+done
+
+# 9g2. monarch_oracle alone and kt_witness+monarch_oracle enforce explicit allowlist with default respond 403
+for monarch_combo in "monarch_oracle" "kt_witness,monarch_oracle"; do
+  combo_slug="${monarch_combo//,/_}"
+  combo_dir="${TMP_ROOT}/caddy_${combo_slug}"
+  NODE_ROLES="$monarch_combo"
+  NODE_ROLE_ENV_DIR="${TMP_ROOT}/role_env_${combo_slug}" \
+  NODE_TLS_DIR="$mta_only_tls_dir" \
+  NODE_CADDY_SNIPPET_DIR="$combo_dir" \
+  NODE_CONTROL_CADDY_SNIPPET_DIR="$combo_dir" \
+  NODE_SYNCED_TLS_CERT="${TMP_ROOT}/nonexistent/fullchain.pem" \
+  NODE_SYNCED_TLS_KEY="${TMP_ROOT}/nonexistent/privkey.pem" \
+    configure_role_runtime_env
+  combo_caddy="$(cat "${combo_dir}/node-8443.caddy")"
+  assert_contains "$combo_caddy" "@monarch_denied path /metrics /metrics/*" \
+    "${monarch_combo} blocks /metrics on :8443"
+  assert_contains "$combo_caddy" "@monarch_paths path /health /status /api/v1/ra/handshake" \
+    "${monarch_combo} explicitly allowlists operational Monarch endpoints on :8443"
+  assert_contains "$combo_caddy" $'  handle {\n    respond 403\n  }' \
+    "${monarch_combo} fails closed with default respond 403 on :8443"
+done
 
 # 9h. build_heartbeat_payload reports external NIC rx_bytes/tx_bytes and excludes virtual interfaces
 fake_net_dir="${TMP_ROOT}/fake_sys_net"

@@ -2337,6 +2337,8 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
 }
 
 "
+    local monarch_denied_paths="/metrics /metrics/* /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous /api/v1/blind/r255/pss/* /api/v1/frost/unseal /api/v1/frost/seal /api/v1/frost/dkg/* /api/v1/p256/unseal /api/v1/p256/seal /api/v1/p256/pss/* /api/v1/rsa-dkim/unseal /api/v1/rsa-dkim/seal"
+    local monarch_allowed_paths="/api/v1/ra/handshake /api/v1/blind/eval /api/v1/blind/eval-r255 /api/v1/blind/burner-encode /api/v1/blind/burner-decode /api/v1/blind/heartbeat /api/v1/frost/keys /api/v1/frost/commit /api/v1/frost/sign /api/v1/p256/keys /api/v1/p256/tweaked-pubkey /api/v1/p256/ecdh-share /api/v1/p256/sign/* /api/v1/p256/presign/* /api/v1/rsa-dkim/keys /api/v1/rsa-dkim/sign-partial"
     local caddy_snippet=""
     if [[ "$has_mta" -eq 1 && "$has_kt" -eq 1 && "$has_monarch" -eq 1 ]]; then
       caddy_snippet="${control_globals}https://:8443 {
@@ -2344,7 +2346,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
-  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
+  @monarch_denied path ${monarch_denied_paths}
   handle @monarch_denied {
     respond 403
   }
@@ -2352,7 +2354,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
-  @monarch_paths path /oracle /oracle/* /v1/oracle/* /api/v1/blind/*
+  @monarch_paths path ${monarch_allowed_paths}
   handle @monarch_paths {
     reverse_proxy 127.0.0.1:18081
   }
@@ -2370,6 +2372,10 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
+  @metrics_denied path /metrics /metrics/*
+  handle @metrics_denied {
+    respond 403
+  }
   @kt_paths path /add-checkpoint /pubkey /attestation /dns-witness
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
@@ -2384,11 +2390,11 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
-  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
+  @monarch_denied path ${monarch_denied_paths}
   handle @monarch_denied {
     respond 403
   }
-  @monarch_paths path /oracle /oracle/* /v1/oracle/* /api/v1/blind/*
+  @monarch_paths path ${monarch_allowed_paths}
   handle @monarch_paths {
     reverse_proxy 127.0.0.1:18081
   }
@@ -2406,7 +2412,7 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
-  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
+  @monarch_denied path ${monarch_denied_paths}
   handle @monarch_denied {
     respond 403
   }
@@ -2414,8 +2420,16 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   handle @kt_paths {
     reverse_proxy 127.0.0.1:8090
   }
-  handle {
+  @monarch_paths path /health /status ${monarch_allowed_paths}
+  handle @monarch_paths {
     reverse_proxy 127.0.0.1:18081
+  }
+  handle /monarch/status {
+    rewrite * /status
+    reverse_proxy 127.0.0.1:18081
+  }
+  handle {
+    respond 403
   }
 }"
     elif [[ "$has_mta" -eq 1 ]]; then
@@ -2424,7 +2438,13 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
-  reverse_proxy 127.0.0.1:18080
+  @metrics_denied path /metrics /metrics/*
+  handle @metrics_denied {
+    respond 403
+  }
+  handle {
+    reverse_proxy 127.0.0.1:18080
+  }
 }"
     elif [[ "$has_kt" -eq 1 ]]; then
       caddy_snippet="${control_globals}https://:8443 {
@@ -2432,7 +2452,13 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
-  reverse_proxy 127.0.0.1:8090
+  @metrics_denied path /metrics /metrics/*
+  handle @metrics_denied {
+    respond 403
+  }
+  handle {
+    reverse_proxy 127.0.0.1:8090
+  }
 }"
     else
       caddy_snippet="${control_globals}https://:8443 {
@@ -2440,12 +2466,20 @@ ELEKTRINE_HTTP_REQUIRE_HMAC=1"
   log {
     output discard
   }
-  @monarch_denied path /unseal /seal /api/v1/blind/unseal /api/v1/blind/seal /api/v1/blind/retire-previous
+  @monarch_denied path ${monarch_denied_paths}
   handle @monarch_denied {
     respond 403
   }
-  handle {
+  @monarch_paths path /health /status ${monarch_allowed_paths}
+  handle @monarch_paths {
     reverse_proxy 127.0.0.1:18081
+  }
+  handle /monarch/status {
+    rewrite * /status
+    reverse_proxy 127.0.0.1:18081
+  }
+  handle {
+    respond 403
   }
 }"
     fi
